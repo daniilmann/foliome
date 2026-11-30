@@ -648,28 +648,44 @@ function observationScript(origin: string): string {
     let previous = new WeakMap();
     let stopped = false, valid = true, manualSent = false;
     let root;
-    const events = ['beforeinput', 'input', 'change', 'paste', 'keydown', 'pointerdown', 'submit', 'click'];
+    const events = ['beforeinput', 'input', 'change', 'paste', 'keydown', 'submit', 'click'];
     const visible = el => el.checkVisibility({ opacityProperty: true, visibilityProperty: true }) &&
       Array.from(el.getClientRects()).some(rect => rect.width > 0 && rect.height > 0);
-    const loginActive = () => {
+    const loginControl = el => {
+      if (!(el instanceof HTMLInputElement) || el.type === 'hidden') return false;
+      if (el.type === 'password') return visible(el);
+      if (!control(el)) return false;
+      const tokens = el.autocomplete.toLowerCase().split(/[\t\n\f\r ]+/).filter(Boolean);
+      if (tokens.at(-1) === 'webauthn') tokens.pop();
+      const field = tokens.pop();
+      if (tokens.at(-1) === 'shipping' || tokens.at(-1) === 'billing') tokens.pop();
+      if (tokens.length === 1 && tokens[0].startsWith('section-')) tokens.pop();
+      return tokens.length === 0 && ['current-password', 'new-password', 'one-time-code'].includes(field) &&
+        visible(el);
+    };
+    const frameVisible = () => {
       for (let frame = window; frame !== top; frame = frame.parent) {
         const owner = frame.frameElement;
         if (!owner) throw new Error();
         if (!visible(owner)) return false;
       }
+      return true;
+    };
+    const loginActive = () => {
+      if (!frameVisible()) return false;
       let active = false;
       walk(el => {
-        if (active || !(el instanceof HTMLInputElement) || el.type === 'hidden') return;
-        const tokens = el.autocomplete.toLowerCase().split(/[\t\n\f\r ]+/).filter(Boolean);
-        if (tokens.at(-1) === 'webauthn') tokens.pop();
-        const field = tokens.pop();
-        if (tokens.at(-1) === 'shipping' || tokens.at(-1) === 'billing') tokens.pop();
-        if (tokens.length === 1 && tokens[0].startsWith('section-')) tokens.pop();
-        active = (el.type === 'password' ||
-          control(el) && tokens.length === 0 && ['current-password', 'new-password', 'one-time-code'].includes(field)) &&
-          visible(el);
+        if (!active) active = loginControl(el);
       });
       return active;
+    };
+    const manualLoginAction = event => {
+      if (!event.isTrusted) return false;
+      if (event.type === 'input') return loginControl(event.composedPath()[0]);
+      // requestSubmit() can dispatch a trusted event without user activation.
+      const form = event.target;
+      return event.type === 'submit' && form instanceof HTMLFormElement && navigator.userActivation.isActive &&
+        Array.from(form.elements).some(el => loginControl(el) && !el.matches(':disabled'));
     };
     const observe = el => {
       const editable = el.isContentEditable && !el.parentElement?.isContentEditable;
@@ -715,7 +731,7 @@ function observationScript(origin: string): string {
     };
     function handle(event) {
       const type = event.type;
-      if (event.isTrusted && !manualSent && !['click', 'submit'].includes(type)) {
+      if (!stopped && valid && !manualSent && manualLoginAction(event) && frameVisible()) {
         manualSent = true;
         report({ type: 'manual' });
       }

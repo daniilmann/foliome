@@ -1,6 +1,6 @@
 # Foliome 1.0.3
 
-Preparation waits for sign-in readiness before handing work to the executor. If sign-in is still in progress, the owner window explains what to finish and keeps the preparation open. The normal handoff still takes one confirmation.
+Finish signing in in the source window, then confirm once in the owner window. If Foliome still sees sign-in controls or has not observed a sign-in action, the owner window explains where to finish and keeps the preparation open. Some sources can display the same page while sign-in is pending and after it completes. In that case Foliome relies on your confirmation.
 
 This first local release includes a trusted kernel for preparation sessions and controlled page reads, filtered text and PNG snapshots, an owner interface, an executor channel, and decision records. It also includes installation and update components and synthetic stand and boundary tests.
 
