@@ -1,6 +1,6 @@
 # Foliome: controlled local access
 
-This fork develops a trusted local application for controlled reading of a source in Chrome. Its kernel mediates preparation sessions, filters page snapshots, controls permitted reads, and records decisions. An owner interface and an isolated executor channel are included. The current implementation is an early local candidate, not a complete financial synchronization product.
+This fork develops a trusted local application for controlled reading of a source in Chrome. Its kernel mediates preparation sessions, filters page snapshots, controls permitted reads, and records decisions. An owner interface and an isolated executor channel are included. Preparation keeps the executor disconnected while the browser observes a pending sign-in. Finish sign-in in the source window, then use the existing continuation action. The current implementation is an early local candidate, not a complete financial synchronization product.
 
 The first-install command below prepares the local application, the system boundary, and a Codex sign-in for the local executor. End-to-end acceptance uses a synthetic source in the owner's session on the intended Mac. Failure and interruption cases run in tests or CI with synthetic state. Bank integrations, scheduled collection, transaction accounting, and the legacy dashboard are not part of the trusted application. The retained legacy source is not the trusted execution path; its standalone dashboard dependency manifests are not included.
 
