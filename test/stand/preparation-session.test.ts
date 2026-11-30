@@ -145,7 +145,7 @@ test(
 );
 
 test(
-  'нативный DOMSnapshot Chrome отказывает при активном коде и закрытом компоненте',
+  'нативный DOMSnapshot Chrome проверяет активный код, закрытый компонент и наблюдаемый открытый редактор',
   { timeout: 60_000 },
   async () => {
     const { prepareDomCollector } =
@@ -162,6 +162,13 @@ test(
           document.getElementById('example').attachShadow({ mode: 'closed' }).innerHTML = '<p>Synthetic text</p>';
         </script>`,
         ],
+        [
+          'open-editor',
+          `<div id="example"><span>SyntheticProjection</span></div><script>
+          document.getElementById('example').attachShadow({ mode: 'open' }).innerHTML =
+            '<div contenteditable="true">SyntheticShadowValue<slot></slot></div>';
+        </script>`,
+        ],
       ]) {
         const page = await context.newPage();
         const cdp = await context.newCDPSession(page);
@@ -172,7 +179,7 @@ test(
               methods.push(method);
               // Bypass only the early verdicts in this fixture to exercise the
               // final check against the actual Chrome response.
-              if (method === 'DOM.getDocument') return { root: {} };
+              if (method === 'DOM.getDocument' && state !== 'open-editor') return { root: {} };
               const response: unknown = await cdp.send(
                 method as Parameters<typeof cdp.send>[0],
                 params,
@@ -207,7 +214,15 @@ test(
           await input.pressSequentially('synthetic');
           await waitForManualLogin(collector);
           await input.evaluate((field) => field.remove());
-          await assert.rejects(collector.finishLoginObservation(), { message: 'internal' });
+          if (state === 'open-editor') {
+            assert.equal(await collector.finishLoginObservation(), 'finished');
+            assert.equal(
+              collector.eventAddress(`${origin}/SyntheticShadowValue/SyntheticProjection`).path,
+              '/[секрет]/SyntheticProjection',
+            );
+          } else {
+            await assert.rejects(collector.finishLoginObservation(), { message: 'internal' });
+          }
           assert.equal(methods.at(-1), 'DOMSnapshot.captureSnapshot');
         } finally {
           await collector.close();

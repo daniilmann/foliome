@@ -71,7 +71,12 @@ function rare(value: unknown, length: number): Map<number, unknown> {
   return entries;
 }
 
-export type ExpectedDocument = { url: string; parent: string | null; backendNodeId: number };
+export type ExpectedDocument = {
+  url: string;
+  parent: string | null;
+  backendNodeId: number;
+  coveredNodes: Map<number, { parentId: number | null; openHost: boolean }>;
+};
 type ObservedField = { value: string; kind: 'login' | 'password' | 'code' };
 
 function fieldKind(type: string, autocomplete: string): ObservedField['kind'] {
@@ -264,14 +269,26 @@ function assertSnapshot(
       const parentEditable = ancestor !== -1 && editable[ancestor];
       const insideEditor = ancestor !== -1 && inEditor[ancestor];
       const inShadow = shadowRoots.has(node);
+      const backendId = backendIds[node];
+      const parentBackendId = backendIds[ancestor];
+      const covered = typeof backendId === 'number' ? match.coveredNodes.get(backendId) : undefined;
+      const coveredParent =
+        typeof parentBackendId === 'number' ? match.coveredNodes.get(parentBackendId) : undefined;
+      const flatBoundary =
+        (covered !== undefined && covered.parentId !== parentBackendId) ||
+        coveredParent?.openHost === true ||
+        (ancestor !== -1 &&
+          (inShadow !== shadowRoots.has(ancestor) ||
+            string(names[ancestor]).toUpperCase() === 'SLOT'));
       const explicitlyEditable =
         editAttribute === '' || editAttribute === 'true' || editAttribute === 'plaintext-only';
-      const editor = explicitlyEditable && !inShadow && !parentEditable;
+      const editor =
+        explicitlyEditable && (!parentEditable || flatBoundary || (inShadow && !covered));
       editable.push(
-        !inShadow && (explicitlyEditable || (editAttribute !== 'false' && parentEditable)),
+        explicitlyEditable || (!flatBoundary && editAttribute !== 'false' && parentEditable),
       );
       inEditor.push(insideEditor || editor);
-      flattened.push(inShadow || tag === 'SLOT');
+      flattened.push(inShadow || tag === 'SLOT' || flatBoundary || covered?.openHost === true);
       if (editor) editorStarts.set(node, editorText.length);
       if (insideEditor && !inShadow && (type === 3 || type === 4)) {
         const text = string(nodeValues[node]);
@@ -317,17 +334,22 @@ function assertSnapshot(
     if (rootElements !== 1) throw new Error();
 
     // The light-DOM editor's textContent is the concatenation of its text nodes.
-    // A flat-tree shadow/slot boundary can change that sequence. Leave those
-    // editors to the isolated observer, which can read the original DOM.
+    // A flat-tree shadow/slot boundary can change that sequence. The final
+    // isolated scan covers the original tree of editors seen in preflight.
     for (let node = length - 1; node > 0; node--) {
       const start = editorStarts.get(node);
-      if (start !== undefined && !flattened[node]) {
-        let value = '';
-        for (let part = start; part < textEnds[node]; part++) {
-          if (value.length + editorText[part].length > fieldValueLimit) throw new Error();
-          value += editorText[part];
+      if (start !== undefined) {
+        if (flattened[node]) {
+          const id = backendIds[node];
+          if (typeof id !== 'number' || !match.coveredNodes.has(id)) throw new Error();
+        } else {
+          let value = '';
+          for (let part = start; part < textEnds[node]; part++) {
+            if (value.length + editorText[part].length > fieldValueLimit) throw new Error();
+            value += editorText[part];
+          }
+          remember({ value, kind: 'login' });
         }
-        remember({ value, kind: 'login' });
       }
       const parent = index(parents[node], node);
       textEnds[parent] = Math.max(textEnds[parent], textEnds[node]);

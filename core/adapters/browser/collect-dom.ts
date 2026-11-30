@@ -703,8 +703,12 @@ function observationScript(origin: string): string {
         Array.from(submitter.form.elements).some(el => loginControl(el, true) && !el.matches(':disabled'));
     };
     const observe = el => {
-      const editable = el.isContentEditable && !el.parentElement?.isContentEditable;
-      if (!editable && !control(el)) return;
+      const fieldControl = control(el);
+      // The native snapshot can report declarative editors without a rendered box.
+      const editable = !el.parentElement?.isContentEditable &&
+        (el.isContentEditable || !fieldControl &&
+          (el.contentEditable === 'true' || el.contentEditable === 'plaintext-only'));
+      if (!editable && !fieldControl) return;
       const value = editable ? el.textContent : el.value;
       const kind = el.type === 'password' ? 'password' :
         el.autocomplete === 'one-time-code' ? 'code' : 'login';
@@ -721,7 +725,12 @@ function observationScript(origin: string): string {
       const scopes = [document];
       let visited = 0;
       for (let i = 0; i < scopes.length; i++) {
-        const walker = document.createTreeWalker(scopes[i], NodeFilter.SHOW_ELEMENT);
+        const scope = scopes[i];
+        if (!observedScopes.has(scope)) {
+          observer.observe(scope, { subtree: true, childList: true, attributes: true, characterData: true });
+          observedScopes.add(scope);
+        }
+        const walker = document.createTreeWalker(scope, NodeFilter.SHOW_ELEMENT);
         for (let el = walker.nextNode(); el; el = walker.nextNode()) {
           if (++visited > 20000) throw new Error();
           if (el.shadowRoot) scopes.push(el.shadowRoot);
@@ -774,8 +783,8 @@ function observationScript(origin: string): string {
       report({ type: 'resumed' });
       scan();
     }
+    const observedScopes = new WeakSet();
     const observer = new MutationObserver(scan);
-    observer.observe(document, { subtree: true, childList: true, attributes: true });
     const timer = setInterval(scan, 100);
     function stop() {
       stopped = true;
@@ -2003,27 +2012,67 @@ async function prepare(
           };
           await verify(initial, null);
 
-          async function checkShadows() {
+          async function checkShadows(expected?: ReadonlyMap<string, ExpectedDocument>) {
             if (closed || overflow) throw new Error();
             const dom = await cdp.send('DOM.getDocument', { depth: -1, pierce: true });
             if (!record(dom) || !record(dom.root)) throw new Error();
-            const pending: unknown[] = [dom.root];
+            // A backend ID is useful only in the same document generation as the scan.
+            function coverage(frameId: string, document: unknown) {
+              const entry = expected?.get(frameId);
+              if (
+                !entry ||
+                !record(document) ||
+                document.nodeType !== 9 ||
+                document.backendNodeId !== entry.backendNodeId
+              )
+                return undefined;
+              return entry;
+            }
+            const pending = [
+              {
+                node: dom.root as unknown,
+                frameId: initial.frame.id,
+                document: coverage(initial.frame.id, dom.root),
+                parentId: null as number | null,
+              },
+            ];
             let nodes = 0;
             while (pending.length) {
-              const node = pending.pop();
+              const { node, frameId, document, parentId } = pending.pop()!;
               if (!record(node) || ++nodes > 20000 || node.shadowRootType === 'closed')
                 throw new Error();
+              const id = positiveId(node.backendNodeId) ? node.backendNodeId : null;
+              const openHost =
+                Array.isArray(node.shadowRoots) &&
+                node.shadowRoots.some((root) => record(root) && root.shadowRootType === 'open');
+              if (document && id !== null && node.nodeType === 1) {
+                if (document.coveredNodes.has(id)) throw new Error();
+                document.coveredNodes.set(id, { parentId, openHost });
+              }
               for (const child of Array.isArray(node.children) ? node.children : [])
-                pending.push(child);
+                pending.push({ node: child, frameId, document, parentId: id });
               for (const root of Array.isArray(node.shadowRoots) ? node.shadowRoots : []) {
-                if (!record(root) || root.shadowRootType !== 'user-agent') pending.push(root);
+                if (!record(root) || root.shadowRootType !== 'user-agent') {
+                  pending.push({
+                    node: root,
+                    frameId,
+                    document: record(root) && root.shadowRootType === 'open' ? document : undefined,
+                    parentId: null,
+                  });
+                }
               }
               if (
                 typeof node.frameId === 'string' &&
-                frameParents.has(node.frameId) &&
+                frameParents.get(node.frameId) === frameId &&
                 node.contentDocument
-              )
-                pending.push(node.contentDocument);
+              ) {
+                pending.push({
+                  node: node.contentDocument,
+                  frameId: node.frameId,
+                  document: coverage(node.frameId, node.contentDocument),
+                  parentId: null,
+                });
+              }
             }
           }
           function assertDocumentsCurrent(finalized: boolean) {
@@ -2060,9 +2109,9 @@ async function prepare(
             const parent = frameParents.get(context.frameId);
             if (parent === undefined) throw new Error();
             const backendNodeId = await loginDocumentBackendId(cdp, id);
-            expected.set(context.frameId, { url, parent, backendNodeId });
+            expected.set(context.frameId, { url, parent, backendNodeId, coveredNodes: new Map() });
           }
-          await checkShadows();
+          await checkShadows(expected);
           await checkDocuments(true);
           const [root] = visited;
           const fieldsAtCheckpoint = fieldRevision;

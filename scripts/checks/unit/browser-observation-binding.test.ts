@@ -526,6 +526,11 @@ for (const state of [
   'no-action',
   'first-login-active',
   'first-field-changed',
+  'known-open-editor',
+  'known-slot-editor',
+  'open-editor-changed',
+  'uncovered-open-editor',
+  'different-preflight-document',
   'child-login-active',
   'hidden-child',
   'missing-child',
@@ -539,17 +544,28 @@ for (const state of [
     const ids = samples.map(({ context }) => context);
     const identity = documentCommands(ids);
     const uniqueIds = ids.map((id) => `world-${id}`);
+    const rootBackendId = documentBackendId(ids[0]);
+    const openEditor = state.includes('open-editor') || state === 'different-preflight-document';
+    const slotEditor = state === 'known-slot-editor';
+    const editorBackendId = rootBackendId * 100 + (slotEditor ? 6 : 5);
+    const editor = { isContentEditable: true, textContent: 'SyntheticOriginal' };
+    const shadow = {};
+    const host = { shadowRoot: state === 'uncovered-open-editor' ? undefined : shadow };
+    const subscriptions = new Map<object, MutationObserverInit>();
+    const editorValues: string[] = [];
     let bindingRemoved = false;
     let lateFieldDelivered = false;
     let lateCheckpointCompleted = false;
     const report = (executionContextId: number, payload: string) => {
       if (bindingRemoved) return;
+      const event = JSON.parse(payload);
+      if (event.type === 'field' && (openEditor || slotEditor)) editorValues.push(event.value);
       cdp.events.emit('Runtime.bindingCalled', {
         name: '__foliomeLoginObservation',
         executionContextId,
         payload,
       });
-      if (captures === 1 && JSON.parse(payload).type === 'field') lateFieldDelivered = true;
+      if (captures === 1 && event.type === 'field') lateFieldDelivered = true;
     };
     const fields: LoginField[][] = [[], []];
     const scan: Array<() => void> = [];
@@ -562,8 +578,13 @@ for (const state of [
         location: new URL(index === 0 ? url : childUrl),
         document: {
           documentElement: {},
-          createTreeWalker() {
-            const remaining = [...fields[index]];
+          createTreeWalker(scope: object) {
+            const remaining: object[] = [...fields[index]];
+            if (index === 0 && scope === shadow && openEditor) remaining.push(editor);
+            if (index === 0 && scope !== shadow && (openEditor || slotEditor)) {
+              remaining.push(host);
+              if (slotEditor) remaining.push(editor);
+            }
             return { nextNode: () => remaining.shift() };
           },
         },
@@ -574,7 +595,10 @@ for (const state of [
           constructor(callback: () => void) {
             scan[index] = callback;
           }
-          observe() {}
+          observe(scope: object, options: MutationObserverInit) {
+            assert.equal(subscriptions.has(scope), false);
+            subscriptions.set(scope, options);
+          }
           disconnect() {
             disconnected++;
           }
@@ -601,6 +625,41 @@ for (const state of [
         async send(method, params) {
           const documentResponse = identity.send(method, params);
           if (documentResponse) return documentResponse;
+          if (method === 'DOM.getDocument' && (openEditor || slotEditor)) {
+            const node = { nodeType: 1, backendNodeId: editorBackendId };
+            const shadowRoot = {
+              nodeType: 11,
+              backendNodeId: rootBackendId * 100 + 50,
+              shadowRootType: 'open',
+              children: openEditor ? [node] : [],
+            };
+            return {
+              root: {
+                nodeType: 9,
+                backendNodeId: rootBackendId + (state === 'different-preflight-document' ? 1 : 0),
+                children: [
+                  {
+                    nodeType: 1,
+                    backendNodeId: rootBackendId * 100 + 1,
+                    children: [
+                      {
+                        nodeType: 1,
+                        backendNodeId: rootBackendId * 100 + 2,
+                        children: [
+                          {
+                            nodeType: 1,
+                            backendNodeId: rootBackendId * 100 + 4,
+                            shadowRoots: host.shadowRoot ? [shadowRoot] : [],
+                            children: slotEditor ? [node] : [],
+                          },
+                        ],
+                      },
+                    ],
+                  },
+                ],
+              },
+            };
+          }
           if (method === 'Page.getFrameTree')
             return {
               frameTree: {
@@ -644,6 +703,27 @@ for (const state of [
                 root,
               );
             }
+            if (state === 'open-editor-changed') {
+              assert.deepEqual(
+                { ...subscriptions.get(shadow) },
+                {
+                  subtree: true,
+                  childList: true,
+                  attributes: true,
+                  characterData: true,
+                },
+              );
+              editor.textContent = 'SyntheticUpdated';
+              scan[0]();
+              lateCheckpointCompleted = runInContext(
+                'globalThis.__foliomeLogin.checkpoint()',
+                root,
+              );
+            }
+            if (state === 'uncovered-open-editor') {
+              assert.equal(subscriptions.has(shadow), false);
+              host.shadowRoot = shadow;
+            }
             const frames: Parameters<typeof nativeSnapshot>[0] = [
               {
                 id: 'root',
@@ -659,6 +739,19 @@ for (const state of [
                       : {}),
                     ...(state === 'hidden-child' ? { styles: null } : {}),
                   },
+                  ...(openEditor || slotEditor
+                    ? [
+                        { name: 'DIV', parent: 2, attrs: { contenteditable: 'true' } },
+                        ...(slotEditor ? [{ name: 'SLOT', parent: 4, shadow: 'open' }] : []),
+                        {
+                          name: 'DIV',
+                          parent: slotEditor ? 5 : 4,
+                          shadow: slotEditor ? undefined : 'open',
+                          attrs: { contenteditable: 'true' },
+                        },
+                        { name: '#text', parent: slotEditor ? 6 : 5, nodeValue: 'SyntheticFlat' },
+                      ]
+                    : []),
                 ],
               },
             ];
@@ -707,8 +800,20 @@ for (const state of [
         assert.equal(historyReads, 0);
         assert.equal(captures, 0);
       } else {
-        if (state === 'clear' || state === 'hidden-child') {
+        if (
+          state === 'clear' ||
+          state === 'hidden-child' ||
+          state === 'known-open-editor' ||
+          state === 'known-slot-editor'
+        ) {
           assert.equal(await collector.finishLoginObservation(), 'finished');
+          if (openEditor || slotEditor) {
+            assert.deepEqual(editorValues, ['SyntheticOriginal']);
+            assert.equal(
+              collector.eventAddress(new URL('/SyntheticOriginal/SyntheticFlat', url).href).path,
+              '/[секрет]/SyntheticFlat',
+            );
+          }
           assert.equal(bindingRemoved, false);
           assert.equal(disconnected, 0);
           assert.equal(cdp.events.listenerCount('Runtime.bindingCalled'), 0);
@@ -722,10 +827,12 @@ for (const state of [
         }
         assert.equal(historyReads, 1);
         assert.equal(captures, 1);
-        if (state === 'first-field-changed') {
+        if (state === 'first-field-changed' || state === 'open-editor-changed') {
           assert.equal(lateFieldDelivered, true);
           assert.equal(lateCheckpointCompleted, true);
         }
+        if (state === 'open-editor-changed')
+          assert.deepEqual(editorValues, ['SyntheticOriginal', 'SyntheticUpdated']);
       }
     } finally {
       await collector.close();
