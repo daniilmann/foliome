@@ -21,17 +21,29 @@ function snapshotFrom(response: any) {
     .find((value: any) => value && Number.isSafeInteger(value.snapshot));
 }
 
+function assertNativeLoginEvidence(sends: { method: string; params?: Record<string, unknown> }[]) {
+  const capture = sends.findLastIndex(({ method }) => method === 'DOMSnapshot.captureSnapshot');
+  assert.ok(capture >= 0);
+  const cleanup = ({ method, params }: (typeof sends)[number]) =>
+    method === 'Page.removeScriptToEvaluateOnNewDocument' ||
+    method === 'Runtime.removeBinding' ||
+    (method === 'Runtime.evaluate' && params?.expression === 'globalThis.__foliomeLogin?.stop()');
+  assert.equal(sends.slice(0, capture).some(cleanup), false);
+  assert.equal(sends.slice(capture + 1).every(cleanup), true);
+}
+
 test(
   'отказывает до открытия и после ручного входа проверяет первое задание по каналу первый нумерованный фильтрованный снимок и переход к readText без доступа к секретам',
   { timeout: 60_000 },
   async () => {
-    await stand(async ({ runtime, connect, login, db, secret }: any) => {
+    await stand(async ({ runtime, connect, login, db, secret, sends }: any) => {
       const client = await connect();
       assert.equal(errorCode(await client.call('current_task')), 'session-unavailable');
       assert.equal(errorCode(await client.call('snapshot')), 'session-unavailable');
       await runtime.open();
       assert.equal(errorCode(await client.call('current_task')), 'session-unavailable');
       await login();
+      assertNativeLoginEvidence(sends);
       const task = await client.call('current_task');
       assert.deepEqual(JSON.parse(task.result.content[0].text), {
         type: 'preparation',
@@ -97,8 +109,97 @@ test(
       assert.deepEqual(await fixture.runtime.observeSnapshot(), loginStep);
       assert.equal(fixture.sourcePage(), page);
 
+      const childUrl = new URL('/synthetic-hidden', page.url()).href;
+      await page.route(childUrl, (route: import('playwright-core').Route) =>
+        route.fulfill({ contentType: 'text/html', body: '<input type="password">' }),
+      );
+      const navigated = page.waitForEvent('framenavigated', {
+        predicate: (frame: import('playwright-core').Frame) => frame.url() === childUrl,
+      });
+      await page.locator('body').evaluate((body: HTMLElement, url: string) => {
+        const iframe = document.createElement('iframe');
+        iframe.style.display = 'none';
+        iframe.src = url;
+        body.append(iframe);
+      }, childUrl);
+      await navigated;
+      fixture.clearSends();
       await fixture.login();
+      assertNativeLoginEvidence(fixture.sends);
       assert.equal((await fixture.runtime.observeSnapshot()).ok, true);
+    });
+  },
+);
+
+test(
+  'нативный DOMSnapshot Chrome отказывает при активном коде и закрытом компоненте',
+  { timeout: 60_000 },
+  async () => {
+    const { prepareDomCollector } =
+      require('../../core/adapters/browser/collect-dom.ts') as typeof import('../../core/adapters/browser/collect-dom.ts');
+    await stand(async (fixture: any) => {
+      await fixture.runtime.open();
+      const context: import('playwright-core').BrowserContext = fixture.sourcePage().context();
+      const origin = 'https://cabinet.invalid';
+      for (const [state, markup] of [
+        ['code', '<input autocomplete="one-time-code">'],
+        [
+          'closed',
+          `<div id="example"></div><script>
+          document.getElementById('example').attachShadow({ mode: 'closed' }).innerHTML = '<p>Synthetic text</p>';
+        </script>`,
+        ],
+      ]) {
+        const page = await context.newPage();
+        const cdp = await context.newCDPSession(page);
+        const methods: string[] = [];
+        const collector = await prepareDomCollector(
+          {
+            async send(method, params) {
+              methods.push(method);
+              // Bypass only the early verdicts in this fixture to exercise the
+              // final check against the actual Chrome response.
+              if (method === 'DOM.getDocument') return { root: {} };
+              const response: unknown = await cdp.send(
+                method as Parameters<typeof cdp.send>[0],
+                params,
+              );
+              if (
+                method === 'Runtime.evaluate' &&
+                String(params?.expression).endsWith('?.loginActive() : null')
+              ) {
+                if (!response || typeof response !== 'object' || !('result' in response))
+                  throw new Error('missing synthetic preflight response');
+                assert.deepEqual(response.result, { type: 'boolean', value: state === 'code' });
+                return { result: { value: false } };
+              }
+              return response;
+            },
+            on: cdp.on.bind(cdp),
+            off: cdp.off.bind(cdp),
+            detach: cdp.detach.bind(cdp),
+          },
+          { sourceHost: 'cabinet.invalid' },
+        );
+        try {
+          const address = `${origin}/native/${state}`;
+          await page.route(address, (route) =>
+            route.fulfill({
+              contentType: 'text/html',
+              body: `<input id="manual" type="password">${markup}`,
+            }),
+          );
+          await page.goto(address);
+          const input = page.locator('#manual');
+          await input.fill('synthetic');
+          await input.evaluate((field) => field.remove());
+          await assert.rejects(collector.finishLoginObservation(), { message: 'internal' });
+          assert.equal(methods.at(-1), 'DOMSnapshot.captureSnapshot');
+        } finally {
+          await collector.close();
+          await page.close();
+        }
+      }
     });
   },
 );

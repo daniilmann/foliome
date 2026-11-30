@@ -1,7 +1,10 @@
 import type { ActionFacts } from '../../domain/action-verdict.ts';
+import type { ExpectedDocument } from './login-snapshot.ts';
 
 const { filterTextSnapshot, filterEventAddress, detectPaintMasks } =
   require('../../domain/snapshot-filter.ts') as typeof import('../../domain/snapshot-filter.ts');
+const { assertLoginSnapshot, loginSnapshotStyles } =
+  require('./login-snapshot.ts') as typeof import('./login-snapshot.ts');
 const { createHmac, randomBytes } = require('node:crypto') as typeof import('node:crypto');
 
 const readLimit = 32 * 1024;
@@ -14,14 +17,20 @@ const frameChangeEvents = [
   'Page.navigatedWithinDocument',
 ] as const;
 type FrameChange = (typeof frameChangeEvents)[number];
+type CdpContext = {
+  id: number;
+  name: string;
+  origin: string;
+  uniqueId?: string;
+  auxData?: { frameId?: string };
+};
+type NamedContext = { frameId: string; origin: string; uniqueId?: string };
 type Cdp = {
   send(method: string, params?: Record<string, unknown>): Promise<unknown>;
   detach(): Promise<void>;
   on(
     event: 'Runtime.executionContextCreated',
-    listener: (event: {
-      context: { id: number; name: string; origin: string; auxData?: { frameId?: string } };
-    }) => void,
+    listener: (event: { context: CdpContext }) => void,
   ): unknown;
   on(
     event: 'Runtime.executionContextDestroyed',
@@ -39,9 +48,7 @@ type Cdp = {
   on(event: FrameChange, listener: () => void): unknown;
   off(
     event: 'Runtime.executionContextCreated',
-    listener: (event: {
-      context: { id: number; name: string; origin: string; auxData?: { frameId?: string } };
-    }) => void,
+    listener: (event: { context: CdpContext }) => void,
   ): unknown;
   off(
     event: 'Runtime.executionContextDestroyed',
@@ -706,7 +713,7 @@ function observationScript(origin: string): string {
       previous.set(el, { value, kind });
       if (!value) return;
       if (value.length > 16384) throw new Error();
-      // Keep track locally once the binding is about to be removed.
+      // Invalidate the isolated document's prepared checkpoint.
       if (finishing) finishing.changed = true;
       report({ type: 'field', value, kind });
     };
@@ -786,21 +793,20 @@ function observationScript(origin: string): string {
         return loginActive();
       },
       prepareFinish(id) {
-        if (this.loginActive()) return false;
+        if (!document.documentElement || !checkpoint()) return false;
         finishing = { id, root, changed: false };
         return true;
       },
       readyDocument() {
         if (!finishing || finishing.root !== document.documentElement ||
-            !scan() || finishing.changed || loginActive()) return undefined;
+            !scan() || finishing.changed) return undefined;
         return finishing.id;
       },
       stop,
-      finishedAndClear(documents) {
+      finishHistory(documents) {
         if (window !== top) return false;
         const expected = new Map(documents);
         const frames = [window];
-        const ready = [];
         for (let i = 0; i < frames.length; i++) {
           const frame = frames[i];
           let href;
@@ -812,13 +818,10 @@ function observationScript(origin: string): string {
           const id = observation?.readyDocument();
           if (id === undefined || expected.get(id) !== href) return false;
           expected.delete(id);
-          ready.push(observation);
           if (frames.length + frame.length > 256) return false;
           for (let child = 0; child < frame.length; child++) frames.push(frame[child]);
         }
-        if (expected.size) return false;
-        for (const observation of ready) observation.stop();
-        return true;
+        return expected.size === 0;
       },
     };
     report({ type: 'started' });
@@ -1077,6 +1080,35 @@ async function inspectNode(
     return result.result.value;
   } finally {
     await bounded(() => cdp.send('Runtime.releaseObject', { objectId }));
+  }
+}
+async function loginDocumentBackendId(cdp: Cdp, contextId: number): Promise<number> {
+  const evaluated = await cdp.send('Runtime.evaluate', {
+    expression: 'document',
+    contextId,
+    returnByValue: false,
+  });
+  if (
+    !record(evaluated) ||
+    evaluated.exceptionDetails ||
+    !record(evaluated.result) ||
+    typeof evaluated.result.objectId !== 'string' ||
+    !evaluated.result.objectId
+  )
+    throw new Error();
+  const { objectId } = evaluated.result;
+  try {
+    const described = await cdp.send('DOM.describeNode', { objectId });
+    if (
+      !record(described) ||
+      !record(described.node) ||
+      described.node.nodeType !== 9 ||
+      !positiveId(described.node.backendNodeId)
+    )
+      throw new Error();
+    return described.node.backendNodeId;
+  } finally {
+    await cdp.send('Runtime.releaseObject', { objectId });
   }
 }
 async function verifyWorld(cdp: Cdp, world: ParticipatingWorld): Promise<void> {
@@ -1498,10 +1530,11 @@ async function prepare(
   const descriptorKey = randomBytes(32);
   let closed = false;
   let scriptId: string | undefined;
-  const contexts = new Map<number, { frameId: string; origin: string }>();
+  const contexts = new Map<number, NamedContext>();
   const frameUrls = new Map<string, string>();
   let frameRevision = 0;
   const history = new Map<string, Secret>();
+  let fieldRevision = 0;
   let historySize = 0,
     overflow = false,
     manualInputSeen = false,
@@ -1521,13 +1554,15 @@ async function prepare(
     history.set(key, secret);
     historySize += secret.value.length;
   };
-  const contextCreated = ({
-    context,
-  }: {
-    context: { id: number; name: string; origin: string; auxData?: { frameId?: string } };
-  }) => {
-    if (context.name === worldName && context.auxData?.frameId && trustedPage(context.origin))
-      contexts.set(context.id, { frameId: context.auxData.frameId, origin: context.origin });
+  const contextCreated = ({ context }: { context: CdpContext }) => {
+    if (context.name === worldName && context.auxData?.frameId && trustedPage(context.origin)) {
+      frameRevision++;
+      contexts.set(context.id, {
+        frameId: context.auxData.frameId,
+        origin: context.origin,
+        uniqueId: context.uniqueId,
+      });
+    }
   };
   const forgetDocument = (id: number) => {
     if (!observationFinished && loginDocuments.get(id) === false) overflow = true;
@@ -1535,9 +1570,10 @@ async function prepare(
   };
   const contextDestroyed = ({ executionContextId }: { executionContextId: number }) => {
     forgetDocument(executionContextId);
-    contexts.delete(executionContextId);
+    if (contexts.delete(executionContextId)) frameRevision++;
   };
   const contextsCleared = () => {
+    if (contexts.size) frameRevision++;
     for (const id of loginDocuments.keys()) forgetDocument(id);
     contexts.clear();
   };
@@ -1584,6 +1620,7 @@ async function prepare(
         typeof data.value === 'string' &&
         (data.kind === 'login' || data.kind === 'password' || data.kind === 'code')
       ) {
+        fieldRevision++;
         loginDocuments.set(id, false);
         remember({ value: data.value, kind: data.kind });
       } else overflow = true;
@@ -1913,15 +1950,12 @@ async function prepare(
             throw new Error();
           let count = 0;
           let activeLogin = false;
-          const visited = new Map<
-            number,
-            { context: { frameId: string; origin: string }; url: string }
-          >();
+          const visited = new Map<number, { context: NamedContext; url: string }>();
 
           async function checkDocument(
             contextId: number,
             url: string,
-            method: 'checkpoint' | 'loginActive' | 'prepareFinish' | 'finishedAndClear',
+            method: 'checkpoint' | 'loginActive' | 'prepareFinish' | 'finishHistory',
             argument?: number | [number, string][],
           ): Promise<boolean> {
             if (closed || overflow) throw new Error();
@@ -1941,7 +1975,8 @@ async function prepare(
             return checked.result.value;
           }
 
-          const verify = async (frame: FrameTree): Promise<void> => {
+          const frameParents = new Map<string, string | null>();
+          const verify = async (frame: FrameTree, parent: string | null): Promise<void> => {
             if (closed || overflow || ++count > 256) throw new Error();
             const url = new URL(frame.frame.url);
             if (url.protocol !== 'https:' || url.origin !== sourceOrigin) return;
@@ -1958,10 +1993,11 @@ async function prepare(
             if (finish) activeLogin ||= observed;
             else if (!observed) throw new Error();
             visited.set(contextId, { context, url: url.href });
-            for (const child of frame.childFrames ?? []) await verify(child);
+            if (frameParents.has(frame.frame.id)) throw new Error();
+            frameParents.set(frame.frame.id, parent);
+            for (const child of frame.childFrames ?? []) await verify(child, frame.frame.id);
           };
-          await verify(initial);
-          const frames = new Set([...visited.values()].map(({ context }) => context.frameId));
+          await verify(initial, null);
 
           async function checkShadows() {
             if (closed || overflow) throw new Error();
@@ -1980,7 +2016,7 @@ async function prepare(
               }
               if (
                 typeof node.frameId === 'string' &&
-                frames.has(node.frameId) &&
+                frameParents.has(node.frameId) &&
                 node.contentDocument
               )
                 pending.push(node.contentDocument);
@@ -1990,7 +2026,7 @@ async function prepare(
             if (
               closed ||
               overflow ||
-              (finish && frameRevision !== revisionAtConfirmation) ||
+              (finish && (observationFinished || frameRevision !== revisionAtConfirmation)) ||
               [...visited].some(
                 ([id, { context }]) =>
                   contexts.get(id) !== context ||
@@ -2012,34 +2048,65 @@ async function prepare(
           await checkDocuments();
           if (!finish) return;
           if (activeLogin || !manualAtConfirmation) return 'login-pending';
-          if (!scriptId) throw new Error();
-          for (const [id, { url }] of visited) {
+          const identifier = scriptId;
+          if (!identifier) throw new Error();
+          const expected = new Map<string, ExpectedDocument>();
+          for (const [id, { url, context }] of visited) {
             if (!(await checkDocument(id, url, 'prepareFinish', id))) throw new Error();
+            const parent = frameParents.get(context.frameId);
+            if (parent === undefined) throw new Error();
+            const backendNodeId = await loginDocumentBackendId(cdp, id);
+            expected.set(context.frameId, { url, parent, backendNodeId });
           }
-          await cdp.send('Page.removeScriptToEvaluateOnNewDocument', { identifier: scriptId });
-          scriptId = undefined;
-          await cdp.send('Runtime.removeBinding', { name: bindingName });
           await checkShadows();
           await checkDocuments(true);
           const [root] = visited;
-          // Read all participating documents in one renderer task. Each observer keeps
-          // its field history live until that task validates and stops all observers.
+          const fieldsAtCheckpoint = fieldRevision;
           if (
             !root ||
             !(await checkDocument(
               root[0],
               root[1].url,
-              'finishedAndClear',
+              'finishHistory',
               [...visited].map(([id, { url }]) => [id, url]),
             ))
           )
             throw new Error();
           assertDocumentsCurrent(true);
+          const snapshot = await cdp.send('DOMSnapshot.captureSnapshot', {
+            computedStyles: loginSnapshotStyles,
+          });
+          assertDocumentsCurrent(true);
+          if (fieldRevision !== fieldsAtCheckpoint) throw new Error();
+          assertLoginSnapshot(snapshot, expected, initial.frame.id, sourceOrigin);
           observationFinished = true;
           removeListeners();
           loginDocuments.clear();
           contexts.clear();
           frameUrls.clear();
+          // Let the caller commit admission before the browser cleanup starts.
+          setImmediate(() => {
+            if (closed) return;
+            void bounded(async () => {
+              await cdp.send('Page.removeScriptToEvaluateOnNewDocument', { identifier });
+              scriptId = undefined;
+              if (closed) return;
+              await cdp.send('Runtime.removeBinding', { name: bindingName });
+              if (closed) return;
+              await Promise.all(
+                [...visited.values()].map(({ context }) => {
+                  if (!context.uniqueId) return;
+                  return cdp.send('Runtime.evaluate', {
+                    expression: 'globalThis.__foliomeLogin?.stop()',
+                    uniqueContextId: context.uniqueId,
+                    returnByValue: true,
+                  });
+                }),
+              );
+            }).catch(() => {
+              // Closing the source or detaching the CDP session is the fallback.
+            });
+          });
           return 'finished';
         });
       } catch {

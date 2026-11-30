@@ -199,12 +199,126 @@ test('закрытие во время подтверждения DOM не во�
   }
 });
 
-for (const change of ['none', 'active-login', 'context-lost', 'frame-changed'] as const) {
+type SnapshotNode = {
+  name: string;
+  parent: number;
+  attrs?: Record<string, string>;
+  styles?: [string, string, string] | null;
+  bounds?: [number, number, number, number];
+  shadow?: string;
+  child?: number;
+};
+
+function nativeSnapshot(
+  frames: { id: string; url: string; backendNodeId: number; nodes?: SnapshotNode[] }[],
+) {
+  const strings: string[] = [];
+  const intern = (value: string) => {
+    if (!value) return -1;
+    const known = strings.indexOf(value);
+    if (known >= 0) return known;
+    return strings.push(value) - 1;
+  };
+  const documents = frames.map(({ id, url, backendNodeId, nodes = [] }) => {
+    const table: SnapshotNode[] = [
+      { name: '#document', parent: -1 },
+      { name: 'HTML', parent: 0 },
+      { name: 'BODY', parent: 1 },
+      ...nodes,
+    ];
+    function rare(select: (node: SnapshotNode) => number | undefined) {
+      const index: number[] = [];
+      const value: number[] = [];
+      for (const [i, node] of table.entries()) {
+        const entry = select(node);
+        if (entry === undefined) continue;
+        index.push(i);
+        value.push(entry);
+      }
+      return { index, value };
+    }
+    const layout = table.flatMap((node, i) => (node.styles === null ? [] : [{ node, i }]));
+    return {
+      frameId: intern(id),
+      documentURL: intern(url),
+      nodes: {
+        parentIndex: table.map(({ parent }) => parent),
+        nodeName: table.map(({ name }) => intern(name)),
+        nodeType: table.map((_, i) => (i === 0 ? 9 : 1)),
+        backendNodeId: table.map((_, i) => (i === 0 ? backendNodeId : backendNodeId * 100 + i)),
+        attributes: table.map(({ attrs = {} }) => Object.entries(attrs).flat().map(intern)),
+        shadowRootType: rare(({ shadow }) => (shadow === undefined ? undefined : intern(shadow))),
+        inputValue: rare(({ name }) => (name === 'INPUT' ? -1 : undefined)),
+        contentDocumentIndex: rare(({ child }) => child),
+      },
+      layout: {
+        nodeIndex: layout.map(({ i }) => i),
+        styles: layout.map(({ node, i }) =>
+          i === 0 ? [] : (node.styles ?? ['visible', '1', 'visible']).map(intern),
+        ),
+        bounds: layout.map(({ node }) => node.bounds ?? [0, 0, 10, 10]),
+      },
+    };
+  });
+  return { documents, strings };
+}
+
+const password: SnapshotNode = { name: 'INPUT', parent: 2, attrs: { type: 'password' } };
+const documentBackendId = (contextId: number) => contextId + 1000;
+
+function documentCommands(contextIds: number[]) {
+  const objects = new Map<string, number>();
+  const described: number[] = [];
+  return {
+    objects,
+    described,
+    send(method: string, params?: Record<string, unknown>) {
+      if (method === 'Runtime.evaluate' && params?.expression === 'document') {
+        const id = Number(params.contextId);
+        assert.ok(contextIds.includes(id));
+        assert.equal(params.returnByValue, false);
+        const objectId = `document-${id}`;
+        objects.set(objectId, id);
+        return { result: { objectId } };
+      }
+      if (method === 'DOM.describeNode' || method === 'Runtime.releaseObject') {
+        const objectId = String(params?.objectId);
+        const id = objects.get(objectId);
+        assert.ok(id);
+        if (method === 'DOM.describeNode') {
+          described.push(id);
+          return { node: { nodeType: 9, backendNodeId: documentBackendId(id) } };
+        }
+        objects.delete(objectId);
+        return {};
+      }
+    },
+  };
+}
+
+for (const change of [
+  'none',
+  'active-login',
+  'active-code',
+  'closed-root',
+  'preflight-closed-root',
+  'hidden-inputs',
+  'layout-skipped',
+  'malformed',
+  'missing',
+  'url-mismatch',
+  'id-mismatch',
+  'backend-id-mismatch',
+  'context-lost',
+  'context-replaced',
+  'frame-changed',
+] as const) {
   test(`финальная передача управления учитывает состояние браузера: ${change}`, async () => {
     const { prepareDomCollector } = await import('../../../core/adapters/browser/collect-dom.ts');
     const cdp = port();
     cdp.document.resolve({ root: {} });
     const contextId = samples[0].context;
+    const identity = documentCommands([contextId]);
     const report = (type: string) =>
       cdp.events.emit('Runtime.bindingCalled', {
         name: '__foliomeLoginObservation',
@@ -212,17 +326,79 @@ for (const change of ['none', 'active-login', 'context-lost', 'frame-changed'] a
         payload: JSON.stringify({ type }),
       });
     let bindingRemoved = false;
-    let activeLogin = false;
+    const confirmationCalls: string[] = [];
     const collector = await prepareDomCollector(
       {
         ...cdp,
         async send(method, params) {
+          confirmationCalls.push(method);
+          const documentResponse = identity.send(method, params);
+          if (documentResponse) return documentResponse;
           if (method === 'Runtime.removeBinding') {
             bindingRemoved = true;
             return {};
           }
-          if (method === 'Page.getFrameTree' && bindingRemoved && change === 'active-login')
-            activeLogin = true;
+          if (method === 'DOM.getDocument' && change === 'preflight-closed-root')
+            return { root: { children: [{ shadowRoots: [{ shadowRootType: 'closed' }] }] } };
+          if (method === 'DOMSnapshot.captureSnapshot') {
+            assert.equal(bindingRemoved, false);
+            assert.deepEqual(identity.described, [contextId]);
+            assert.equal(identity.objects.size, 0);
+            assert.deepEqual(params, {
+              computedStyles: ['visibility', 'opacity', 'content-visibility'],
+            });
+            if (change === 'context-lost')
+              cdp.events.emit('Runtime.executionContextDestroyed', {
+                executionContextId: contextId,
+              });
+            if (change === 'context-replaced')
+              cdp.events.emit('Runtime.executionContextCreated', {
+                context: {
+                  id: contextId + 1,
+                  name: 'foliome-dom-collector',
+                  origin: new URL(url).origin,
+                  auxData: { frameId: 'root' },
+                },
+              });
+            if (change === 'frame-changed')
+              cdp.events.emit('Page.navigatedWithinDocument', { frameId: 'root', url });
+            const nodes: SnapshotNode[] = [];
+            if (change === 'active-login') nodes.push(password);
+            if (change === 'active-code')
+              nodes.push({
+                ...password,
+                attrs: { autocomplete: 'section-verify one-time-code webauthn' },
+              });
+            if (change === 'closed-root') nodes.push({ name: 'P', parent: 2, shadow: 'closed' });
+            if (change === 'hidden-inputs')
+              nodes.push(
+                { ...password, styles: null },
+                { ...password, styles: ['hidden', '1', 'visible'] },
+                { ...password, bounds: [20, 20, 0, 10] },
+                { name: 'DIV', parent: 2, styles: ['visible', '0', 'visible'] },
+                { ...password, parent: 6 },
+              );
+            if (change === 'layout-skipped')
+              nodes.push(
+                { name: 'DIV', parent: 2, styles: ['visible', '1', 'auto'] },
+                { ...password, parent: 3, styles: null },
+              );
+            const snapshot = nativeSnapshot(
+              change === 'missing'
+                ? []
+                : [
+                    {
+                      id: change === 'id-mismatch' ? 'unknown' : 'root',
+                      url: change === 'url-mismatch' ? url + '/different' : url,
+                      backendNodeId:
+                        documentBackendId(contextId) + (change === 'backend-id-mismatch' ? 1 : 0),
+                      nodes,
+                    },
+                  ],
+            );
+            if (change === 'malformed') snapshot.documents[0].layout.styles.pop();
+            return snapshot;
+          }
           if (method === 'Runtime.evaluate') {
             assert.equal(params?.contextId, contextId);
             const expression = String(params?.expression);
@@ -235,17 +411,9 @@ for (const change of ['none', 'active-login', 'context-lost', 'frame-changed'] a
               return { result: { value: true } };
             }
             assert.ok(
-              expression.endsWith(
-                `?.finishedAndClear(${JSON.stringify([[contextId, url]])}) : null`,
-              ),
+              expression.endsWith(`?.finishHistory(${JSON.stringify([[contextId, url]])}) : null`),
             );
-            if (change === 'context-lost')
-              cdp.events.emit('Runtime.executionContextDestroyed', {
-                executionContextId: contextId,
-              });
-            if (change === 'frame-changed')
-              cdp.events.emit('Page.navigatedWithinDocument', { frameId: 'root', url });
-            return { result: { value: !activeLogin } };
+            return { result: { value: true } };
           }
           return cdp.send(method, params);
         },
@@ -263,9 +431,13 @@ for (const change of ['none', 'active-login', 'context-lost', 'frame-changed'] a
       });
       report('started');
       report('manual');
-      if (change === 'none') assert.equal(await collector.finishLoginObservation(), 'finished');
+      if (change === 'none' || change === 'hidden-inputs')
+        assert.equal(await collector.finishLoginObservation(), 'finished');
       else await assert.rejects(collector.finishLoginObservation(), { message: 'internal' });
-      assert.equal(bindingRemoved, true);
+      assert.equal(
+        confirmationCalls.at(-1),
+        change === 'preflight-closed-root' ? 'DOM.getDocument' : 'DOMSnapshot.captureSnapshot',
+      );
     } finally {
       await collector.close();
     }
@@ -288,13 +460,27 @@ class LoginField {
   }
 }
 
-for (const state of ['clear', 'no-action', 'first-login-active', 'first-field-changed'] as const) {
+for (const state of [
+  'clear',
+  'no-action',
+  'first-login-active',
+  'first-field-changed',
+  'child-login-active',
+  'hidden-child',
+  'missing-child',
+  'missing-child-link',
+  'child-backend-id-mismatch',
+] as const) {
   test(`единая проверка двух документов перед передачей управления: ${state}`, async () => {
     const { prepareDomCollector } = await import('../../../core/adapters/browser/collect-dom.ts');
     const cdp = port();
     cdp.document.resolve({ root: {} });
     const ids = samples.map(({ context }) => context);
+    const identity = documentCommands(ids);
+    const uniqueIds = ids.map((id) => `world-${id}`);
     let bindingRemoved = false;
+    let lateFieldDelivered = false;
+    let lateCheckpointCompleted = false;
     const report = (executionContextId: number, payload: string) => {
       if (bindingRemoved) return;
       cdp.events.emit('Runtime.bindingCalled', {
@@ -302,14 +488,17 @@ for (const state of ['clear', 'no-action', 'first-login-active', 'first-field-ch
         executionContextId,
         payload,
       });
+      if (captures === 1 && JSON.parse(payload).type === 'field') lateFieldDelivered = true;
     };
     const fields: LoginField[][] = [[], []];
     const scan: Array<() => void> = [];
     let disconnected = 0;
-    let finalReads = 0;
+    let historyReads = 0;
+    let captures = 0;
+    const childUrl = new URL('/child', url).href;
     const worlds = ids.map((id, index) =>
       createContext({
-        location: new URL(url),
+        location: new URL(index === 0 ? url : childUrl),
         document: {
           documentElement: {},
           createTreeWalker() {
@@ -349,11 +538,13 @@ for (const state of ['clear', 'no-action', 'first-login-active', 'first-field-ch
       {
         ...cdp,
         async send(method, params) {
+          const documentResponse = identity.send(method, params);
+          if (documentResponse) return documentResponse;
           if (method === 'Page.getFrameTree')
             return {
               frameTree: {
                 frame: { id: 'root', url },
-                childFrames: [{ frame: { id: 'child', url } }],
+                childFrames: [{ frame: { id: 'child', url: childUrl } }],
               },
             };
           if (method === 'Page.addScriptToEvaluateOnNewDocument') {
@@ -361,6 +552,7 @@ for (const state of ['clear', 'no-action', 'first-login-active', 'first-field-ch
               cdp.events.emit('Runtime.executionContextCreated', {
                 context: {
                   id: ids[index],
+                  uniqueId: uniqueIds[index],
                   name: params?.worldName,
                   origin: new URL(url).origin,
                   auxData: { frameId },
@@ -370,17 +562,65 @@ for (const state of ['clear', 'no-action', 'first-login-active', 'first-field-ch
             }
           }
           if (method === 'Runtime.removeBinding') {
+            assert.equal(captures, 1);
+            assert.equal(cdp.events.listenerCount('Runtime.bindingCalled'), 0);
             bindingRemoved = true;
+            return {};
+          }
+          if (method === 'DOMSnapshot.captureSnapshot') {
+            captures++;
+            assert.equal(bindingRemoved, false);
+            assert.equal(disconnected, 0);
+            assert.deepEqual(identity.described, ids);
+            assert.equal(identity.objects.size, 0);
             if (state === 'first-field-changed') {
               fields[0].push(new LoginField('text', 'synthetic'));
               scan[0]();
               fields[0].pop();
+              // A new checkpoint can mark the document ready again before the response.
+              lateCheckpointCompleted = runInContext(
+                'globalThis.__foliomeLogin.checkpoint()',
+                root,
+              );
             }
-            return {};
+            const frames: Parameters<typeof nativeSnapshot>[0] = [
+              {
+                id: 'root',
+                url,
+                backendNodeId: documentBackendId(ids[0]),
+                nodes: [
+                  ...(state === 'first-login-active' ? [password] : []),
+                  {
+                    name: 'IFRAME',
+                    parent: 2,
+                    ...(state !== 'missing-child' && state !== 'missing-child-link'
+                      ? { child: 1 }
+                      : {}),
+                    ...(state === 'hidden-child' ? { styles: null } : {}),
+                  },
+                ],
+              },
+            ];
+            if (state !== 'missing-child')
+              frames.push({
+                id: 'child',
+                url: childUrl,
+                backendNodeId:
+                  documentBackendId(ids[1]) + (state === 'child-backend-id-mismatch' ? 1 : 0),
+                nodes: state === 'child-login-active' || state === 'hidden-child' ? [password] : [],
+              });
+            return nativeSnapshot(frames);
           }
           if (method === 'Runtime.evaluate') {
-            const index = ids.indexOf(Number(params?.contextId));
             const expression = String(params?.expression);
+            if (expression === 'globalThis.__foliomeLogin?.stop()') {
+              assert.equal(bindingRemoved, true);
+              assert.equal(params?.contextId, undefined);
+              const index = uniqueIds.indexOf(String(params?.uniqueContextId));
+              assert.ok(index >= 0);
+              return { result: { value: runInContext(expression, worlds[index]) } };
+            }
+            const index = ids.indexOf(Number(params?.contextId));
             assert.ok(index >= 0);
             if (
               index === 1 &&
@@ -388,8 +628,8 @@ for (const state of ['clear', 'no-action', 'first-login-active', 'first-field-ch
               state === 'first-login-active'
             )
               fields[0].push(new LoginField('password'));
-            if (expression.includes('?.finishedAndClear(')) {
-              finalReads++;
+            if (expression.includes('?.finishHistory(')) {
+              historyReads++;
               assert.equal(index, 0);
             }
             return { result: { value: runInContext(expression, worlds[index]) } };
@@ -403,16 +643,28 @@ for (const state of ['clear', 'no-action', 'first-login-active', 'first-field-ch
       if (state !== 'no-action') report(ids[0], JSON.stringify({ type: 'manual' }));
       if (state === 'no-action') {
         assert.equal(await collector.finishLoginObservation(), 'login-pending');
-        assert.equal(finalReads, 0);
+        assert.equal(historyReads, 0);
+        assert.equal(captures, 0);
       } else {
-        if (state === 'clear') {
+        if (state === 'clear' || state === 'hidden-child') {
           assert.equal(await collector.finishLoginObservation(), 'finished');
-          assert.equal(disconnected, 2);
+          assert.equal(bindingRemoved, false);
+          assert.equal(disconnected, 0);
           assert.equal(cdp.events.listenerCount('Runtime.bindingCalled'), 0);
+          await new Promise<void>((resolve) => setImmediate(resolve));
+          assert.equal(bindingRemoved, true);
+          assert.equal(disconnected, 2);
         } else {
           await assert.rejects(collector.finishLoginObservation(), { message: 'internal' });
+          assert.equal(bindingRemoved, false);
+          assert.equal(disconnected, 0);
         }
-        assert.equal(finalReads, 1);
+        assert.equal(historyReads, 1);
+        assert.equal(captures, 1);
+        if (state === 'first-field-changed') {
+          assert.equal(lateFieldDelivered, true);
+          assert.equal(lateCheckpointCompleted, true);
+        }
       }
     } finally {
       await collector.close();
