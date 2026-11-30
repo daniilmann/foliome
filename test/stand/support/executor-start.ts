@@ -13,6 +13,22 @@ const owner = 'https://foliome-owner.invalid';
 const sourceUrl = 'https://cabinet.invalid/overview';
 const secretMarker = 'synthetic-private-error';
 const timeout = 10_000;
+const loginForm = `<form id="synthetic-login">
+  <input type="password" aria-label="Synthetic password" required>
+  <button>Sign in to synthetic source</button>
+</form><script>
+  document.getElementById('synthetic-login').addEventListener('submit', (event) => {
+    event.preventDefault();
+    event.currentTarget.remove();
+  });
+</script>`;
+
+async function completeSyntheticSignIn(page: import('playwright-core').Page) {
+  const password = page.getByLabel('Synthetic password');
+  await password.fill('synthetic-password');
+  await page.getByRole('button', { name: 'Sign in to synthetic source' }).click();
+  await password.waitFor({ state: 'detached' });
+}
 
 async function eventually(check: () => Promise<boolean> | boolean, message: string) {
   const deadline = Date.now() + timeout;
@@ -103,7 +119,7 @@ async function stand(overrides: any, run: (fixture: any) => Promise<void>) {
             ) {
               await route.fulfill({
                 contentType: 'text/html',
-                body: '<!doctype html><title>Synthetic source</title><input type="password" aria-label="Synthetic password"><p>Synthetic visible text</p><a href="/next?unknown=synthetic-query-marker">Next</a><form method="post" action="/submit?unknown=synthetic-query-marker"><input name="payload" value="synthetic-body-marker"><button>Submit synthetic</button></form>',
+                body: `<!doctype html><title>Synthetic source</title>${url.pathname === '/overview' ? loginForm : ''}<p>Synthetic visible text</p><a href="/next?unknown=synthetic-query-marker">Next</a><form method="post" action="/submit?unknown=synthetic-query-marker"><input name="payload" value="synthetic-body-marker"><button>Submit synthetic</button></form>`,
               });
             } else if (
               url.origin === 'https://cabinet.invalid' &&
@@ -219,10 +235,12 @@ async function stand(overrides: any, run: (fixture: any) => Promise<void>) {
 }
 
 export declare const executorStand: typeof stand;
+export declare const finishSyntheticLogin: typeof completeSyntheticSignIn;
 export declare const ownerOrigin: typeof owner;
 export declare const privateMarker: typeof secretMarker;
 export declare const waitUntil: typeof eventually;
 exports.executorStand = stand;
+exports.finishSyntheticLogin = completeSyntheticSignIn;
 exports.ownerOrigin = owner;
 exports.privateMarker = secretMarker;
 exports.waitUntil = eventually;

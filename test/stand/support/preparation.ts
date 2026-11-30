@@ -70,7 +70,7 @@ async function runStand(run: (f: any) => Promise<void>) {
   let failCollect = false;
   let failClose = false;
   let collector: Collector | undefined;
-  let sourcePage: any;
+  let sourcePage: import('playwright-core').Page;
   let replaceOnObserve = false;
   let snapshotObserveCalls = 0;
   let successfulReads = 0;
@@ -170,7 +170,12 @@ async function runStand(run: (f: any) => Promise<void>) {
       context: ownerContext,
       page: ownerPage,
       rows: () => runtime.rows(),
-      onLoginComplete: (id: string) => runtime.confirmLogin(id),
+      async onLoginComplete(id: string) {
+        const result: boolean | 'confirmed' | 'login-pending' | 'refused' =
+          await runtime.confirmLogin(id);
+        if (result === 'login-pending') return result;
+        return result === true || result === 'confirmed';
+      },
     });
     server = createAdmittedChannel({
       expectedUid: process.getuid!(),
@@ -216,8 +221,14 @@ async function runStand(run: (f: any) => Promise<void>) {
       };
     }
     async function login() {
-      await sourcePage.getByLabel('Synthetic password').fill(secret);
+      const password = sourcePage.locator(
+        'input[type="password"][aria-label="Synthetic password"]',
+      );
+      await password.fill(secret);
       await runtime.observeSnapshot();
+      // Complete the synthetic sign-in while preserving the page supplied by the scenario.
+      await password.evaluate((field) => field.remove());
+      await password.waitFor({ state: 'detached' });
       controller.begin({ sessionId: fixtureScope.sessionId, nonce: 'synthetic-nonce' });
       await ownerPage.goto(`${ownerOrigin}/`);
       await ownerPage.getByRole('button', { name: 'Вход завершён, продолжить' }).click();

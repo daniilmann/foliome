@@ -2,6 +2,7 @@ const assert = require('node:assert/strict');
 const test = require('node:test');
 const {
   executorStand,
+  finishSyntheticLogin,
   ownerOrigin,
   privateMarker,
   waitUntil,
@@ -13,7 +14,7 @@ function unavailable(response: any) {
 }
 
 async function confirmOwner(kernel: any, calls: any[]) {
-  await kernel.sourcePage().getByLabel('Synthetic password').fill('synthetic-password');
+  await finishSyntheticLogin(kernel.sourcePage());
   const ownerPage = kernel.ownerPage();
   await ownerPage.goto(`${ownerOrigin}/`);
   const form = ownerPage.locator('form');

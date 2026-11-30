@@ -4,7 +4,12 @@ const { createConnection } = require('node:net');
 const { DatabaseSync } = require('node:sqlite');
 const { mkdir, writeFile } = require('node:fs/promises');
 const { join } = require('node:path');
-const { executorStand, ownerOrigin, waitUntil } = require('./support/executor-start.ts');
+const {
+  executorStand,
+  finishSyntheticLogin,
+  ownerOrigin,
+  waitUntil,
+} = require('./support/executor-start.ts');
 
 const marker = 'synthetic-private-error';
 
@@ -13,7 +18,7 @@ async function openAndConfirm(kernel: any, calls: any[]) {
   const count = calls.length;
   await owner.goto(`${ownerOrigin}/`);
   await owner.getByRole('button', { name: 'Открыть подготовку', exact: true }).click();
-  await kernel.sourcePage().getByLabel('Synthetic password').fill('synthetic-password');
+  await finishSyntheticLogin(kernel.sourcePage());
   const confirmation = owner.getByRole('button', { name: 'Вход завершён, продолжить' });
   await confirmation.click();
   await waitUntil(() => calls.length === count + 1, 'worker did not start');
