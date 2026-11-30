@@ -1,6 +1,9 @@
 const assert = require('node:assert/strict');
 const test = require('node:test');
 const { stand, scope, instruction, owner } = require('./support/preparation.ts');
+const {
+  setTimeout: delay,
+}: typeof import('node:timers/promises') = require('node:timers/promises');
 
 function errorCode(response: any) {
   assert.equal(response.result?.isError, true);
@@ -30,6 +33,16 @@ function assertNativeLoginEvidence(sends: { method: string; params?: Record<stri
     (method === 'Runtime.evaluate' && params?.expression === 'globalThis.__foliomeLogin?.stop()');
   assert.equal(sends.slice(0, capture).some(cleanup), false);
   assert.equal(sends.slice(capture + 1).every(cleanup), true);
+}
+
+async function waitForManualLogin(collector: {
+  loginObservations(): { manualInputSeen: boolean };
+}) {
+  const deadline = performance.now() + 5_000;
+  while (!collector.loginObservations().manualInputSeen) {
+    assert.ok(performance.now() < deadline, 'manual login observation was not delivered');
+    await delay(20);
+  }
 }
 
 test(
@@ -99,11 +112,11 @@ test(
       const page = fixture.sourcePage();
       await page
         .locator('input[type="password"][aria-label="Synthetic password"]')
-        .fill(fixture.secret);
+        .pressSequentially(fixture.secret);
       const collector = fixture.collector();
+      await waitForManualLogin(collector);
       const loginStep = { ok: false, code: 'login-step' };
       assert.deepEqual(await fixture.runtime.observeSnapshot(), loginStep);
-      assert.equal(collector.loginObservations().manualInputSeen, true);
 
       assert.equal(await collector.finishLoginObservation(), 'login-pending');
       assert.deepEqual(await fixture.runtime.observeSnapshot(), loginStep);
@@ -191,7 +204,8 @@ test(
           );
           await page.goto(address);
           const input = page.locator('#manual');
-          await input.fill('synthetic');
+          await input.pressSequentially('synthetic');
+          await waitForManualLogin(collector);
           await input.evaluate((field) => field.remove());
           await assert.rejects(collector.finishLoginObservation(), { message: 'internal' });
           assert.equal(methods.at(-1), 'DOMSnapshot.captureSnapshot');

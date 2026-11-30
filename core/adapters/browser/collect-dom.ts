@@ -3,7 +3,7 @@ import type { ExpectedDocument } from './login-snapshot.ts';
 
 const { filterTextSnapshot, filterEventAddress, detectPaintMasks } =
   require('../../domain/snapshot-filter.ts') as typeof import('../../domain/snapshot-filter.ts');
-const { assertLoginSnapshot, loginSnapshotStyles } =
+const { assertLoginSnapshot, loginSnapshotStyles, loginFieldValueLimit } =
   require('./login-snapshot.ts') as typeof import('./login-snapshot.ts');
 const { createHmac, randomBytes } = require('node:crypto') as typeof import('node:crypto');
 
@@ -712,7 +712,7 @@ function observationScript(origin: string): string {
       if (last?.value === value && last?.kind === kind) return;
       previous.set(el, { value, kind });
       if (!value) return;
-      if (value.length > 16384) throw new Error();
+      if (value.length > ${loginFieldValueLimit}) throw new Error();
       // Invalidate the isolated document's prepared checkpoint.
       if (finishing) finishing.changed = true;
       report({ type: 'field', value, kind });
@@ -1547,7 +1547,11 @@ async function prepare(
     if (observationFinished || !secret.value) return;
     const key = secret.kind + '\0' + secret.value;
     if (history.has(key)) return;
-    if (history.size >= 4096 || historySize + secret.value.length > 1024 * 1024) {
+    if (
+      secret.value.length > loginFieldValueLimit ||
+      history.size >= 4096 ||
+      historySize + secret.value.length > 1024 * 1024
+    ) {
       overflow = true;
       return;
     }
@@ -2078,7 +2082,8 @@ async function prepare(
           });
           assertDocumentsCurrent(true);
           if (fieldRevision !== fieldsAtCheckpoint) throw new Error();
-          assertLoginSnapshot(snapshot, expected, initial.frame.id, sourceOrigin);
+          assertLoginSnapshot(snapshot, expected, initial.frame.id, sourceOrigin, remember);
+          if (overflow) throw new Error();
           observationFinished = true;
           removeListeners();
           loginDocuments.clear();

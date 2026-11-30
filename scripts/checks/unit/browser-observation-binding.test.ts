@@ -207,6 +207,9 @@ type SnapshotNode = {
   bounds?: [number, number, number, number];
   shadow?: string;
   child?: number;
+  inputValue?: string;
+  textValue?: string;
+  nodeValue?: string;
 };
 
 function nativeSnapshot(
@@ -244,11 +247,17 @@ function nativeSnapshot(
       nodes: {
         parentIndex: table.map(({ parent }) => parent),
         nodeName: table.map(({ name }) => intern(name)),
-        nodeType: table.map((_, i) => (i === 0 ? 9 : 1)),
+        nodeType: table.map(({ name }, i) => (i === 0 ? 9 : name === '#text' ? 3 : 1)),
+        nodeValue: table.map(({ nodeValue }) => intern(nodeValue ?? '')),
         backendNodeId: table.map((_, i) => (i === 0 ? backendNodeId : backendNodeId * 100 + i)),
         attributes: table.map(({ attrs = {} }) => Object.entries(attrs).flat().map(intern)),
         shadowRootType: rare(({ shadow }) => (shadow === undefined ? undefined : intern(shadow))),
-        inputValue: rare(({ name }) => (name === 'INPUT' ? -1 : undefined)),
+        inputValue: rare(({ name, inputValue }) =>
+          name === 'INPUT' ? intern(inputValue ?? '') : undefined,
+        ),
+        textValue: rare(({ name, textValue }) =>
+          name === 'TEXTAREA' ? intern(textValue ?? '') : undefined,
+        ),
         contentDocumentIndex: rare(({ child }) => child),
       },
       layout: {
@@ -303,6 +312,8 @@ for (const change of [
   'closed-root',
   'preflight-closed-root',
   'hidden-inputs',
+  'native-field-history',
+  'native-history-overflow',
   'layout-skipped',
   'malformed',
   'missing',
@@ -378,6 +389,42 @@ for (const change of [
                 { name: 'DIV', parent: 2, styles: ['visible', '0', 'visible'] },
                 { ...password, parent: 6 },
               );
+            if (change === 'native-field-history')
+              nodes.push(
+                {
+                  name: 'INPUT',
+                  parent: 2,
+                  attrs: { autocomplete: 'username' },
+                  inputValue: 'SampleUser',
+                },
+                { ...password, styles: null, inputValue: 'SamplePassword' },
+                {
+                  name: 'INPUT',
+                  parent: 2,
+                  attrs: { autocomplete: ' ONE-TIME-CODE ' },
+                  styles: null,
+                  inputValue: 'SampleCode',
+                },
+                { name: 'TEXTAREA', parent: 2, textValue: 'SampleTextarea' },
+                { name: 'DIV', parent: 2, attrs: { contenteditable: 'plaintext-only' } },
+                { name: '#text', parent: 7, nodeValue: 'Sample' },
+                { name: 'SPAN', parent: 7 },
+                { name: '#text', parent: 9, nodeValue: 'Editor' },
+                { name: '#text', parent: 2, nodeValue: 'OrdinaryText' },
+                {
+                  name: 'INPUT',
+                  parent: 2,
+                  attrs: { type: 'hidden' },
+                  inputValue: 'OrdinaryValue',
+                },
+              );
+            if (change === 'native-history-overflow')
+              for (let i = 0; i < 65; i++)
+                nodes.push({
+                  name: 'TEXTAREA',
+                  parent: 2,
+                  textValue: String(i).padEnd(16384, 'x'),
+                });
             if (change === 'layout-skipped')
               nodes.push(
                 { name: 'DIV', parent: 2, styles: ['visible', '1', 'auto'] },
@@ -431,9 +478,23 @@ for (const change of [
       });
       report('started');
       report('manual');
-      if (change === 'none' || change === 'hidden-inputs')
+      assert.equal(collector.loginObservations().hasKnownSecret, false);
+      if (change === 'none' || change === 'hidden-inputs' || change === 'native-field-history')
         assert.equal(await collector.finishLoginObservation(), 'finished');
       else await assert.rejects(collector.finishLoginObservation(), { message: 'internal' });
+      if (change === 'native-field-history') {
+        assert.equal(collector.loginObservations().hasKnownSecret, true);
+        const address = new URL(
+          '/sampleuser/SamplePassword/SampleCode/sampletextarea/sampleeditor',
+          url,
+        );
+        assert.equal(
+          collector.eventAddress(address.href).path,
+          '/[секрет]/[секрет]/[секрет]/[секрет]/[секрет]',
+        );
+        const ordinary = new URL('/samplepassword/samplecode/OrdinaryText/OrdinaryValue', url);
+        assert.equal(collector.eventAddress(ordinary.href).path, ordinary.pathname);
+      }
       assert.equal(
         confirmationCalls.at(-1),
         change === 'preflight-closed-root' ? 'DOM.getDocument' : 'DOMSnapshot.captureSnapshot',

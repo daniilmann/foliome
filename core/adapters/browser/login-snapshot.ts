@@ -1,6 +1,7 @@
 // The snapshot is used only inside the private CDP adapter. Its strings include
 // page text and field values, so callers receive neither the data nor parse errors.
 const computedStyles = ['visibility', 'opacity', 'content-visibility'];
+const fieldValueLimit = 16384;
 
 const nonTextInputTypes = new Set([
   'hidden',
@@ -71,6 +72,14 @@ function rare(value: unknown, length: number): Map<number, unknown> {
 }
 
 export type ExpectedDocument = { url: string; parent: string | null; backendNodeId: number };
+type ObservedField = { value: string; kind: 'login' | 'password' | 'code' };
+
+function fieldKind(type: string, autocomplete: string): ObservedField['kind'] {
+  if (type === 'password') return 'password';
+  // The scanner reads the IDL property, which normalizes ASCII case and space.
+  return /^[\t\n\f\r ]*one-time-code[\t\n\f\r ]*$/i.test(autocomplete) ? 'code' : 'login';
+}
+
 type Style = {
   visible: boolean;
   transparent: boolean;
@@ -83,6 +92,7 @@ function assertSnapshot(
   expected: ReadonlyMap<string, ExpectedDocument>,
   rootId: string,
   origin: string,
+  remember: (field: ObservedField) => void,
 ): void {
   const snapshot = object(response);
   const documents = array(snapshot.documents);
@@ -140,10 +150,14 @@ function assertSnapshot(
 
     // Blink emits this column even when empty. Markers describe the containing
     // shadow root of a flattened node. The separate preflight can see empty roots.
-    for (const value of rare(nodes.shadowRootType, length).values()) {
+    const shadowRoots = rare(nodes.shadowRootType, length);
+    for (const value of shadowRoots.values()) {
       if (string(value) !== 'open') throw new Error();
     }
     const inputValues = rare(nodes.inputValue, length);
+    const textValues = rare(nodes.textValue, length);
+    const nodeValues = array(nodes.nodeValue);
+    if (nodeValues.length !== length) throw new Error();
     const children = rare(nodes.contentDocumentIndex, length);
     const layout = object(document.layout);
     const nodeIndex = array(layout.nodeIndex);
@@ -200,6 +214,12 @@ function assertSnapshot(
     const obscuresDescendants: boolean[] = [];
     const unknownDescendantStyle: boolean[] = [];
     const maySkipLayout: boolean[] = [];
+    const editable: boolean[] = [];
+    const inEditor: boolean[] = [];
+    const editorStarts = new Map<number, number>();
+    const textEnds: number[] = [];
+    const flattened: boolean[] = [];
+    const editorText: string[] = [];
     for (const [node, raw] of names.entries()) {
       const name = string(raw);
       const type = types[node];
@@ -228,6 +248,7 @@ function assertSnapshot(
       if (attrs.length % 2 !== 0 || (type !== 1 && attrs.length)) throw new Error();
       let inputType = '';
       let autocomplete = '';
+      let editAttribute: string | undefined;
       const attrNames = new Set<string>();
       for (let attr = 0; attr < attrs.length; attr += 2) {
         const name = string(attrs[attr]);
@@ -236,7 +257,27 @@ function assertSnapshot(
         attrNames.add(name);
         if (name === 'type') inputType = value.toLowerCase();
         if (name === 'autocomplete') autocomplete = value;
+        if (name === 'contenteditable') editAttribute = value.toLowerCase();
       }
+
+      const tag = name.toUpperCase();
+      const parentEditable = ancestor !== -1 && editable[ancestor];
+      const insideEditor = ancestor !== -1 && inEditor[ancestor];
+      const inShadow = shadowRoots.has(node);
+      const explicitlyEditable =
+        editAttribute === '' || editAttribute === 'true' || editAttribute === 'plaintext-only';
+      const editor = explicitlyEditable && !inShadow && !parentEditable;
+      editable.push(
+        !inShadow && (explicitlyEditable || (editAttribute !== 'false' && parentEditable)),
+      );
+      inEditor.push(insideEditor || editor);
+      flattened.push(inShadow || tag === 'SLOT');
+      if (editor) editorStarts.set(node, editorText.length);
+      if (insideEditor && !inShadow && (type === 3 || type === 4)) {
+        const text = string(nodeValues[node]);
+        if (text) editorText.push(text);
+      }
+      textEnds.push(editorText.length);
 
       function visible(): boolean {
         if (!frameVisible || obscured) return false;
@@ -249,28 +290,49 @@ function assertSnapshot(
         return true;
       }
 
+      const input = type === 1 && tag === 'INPUT';
+      const textarea = type === 1 && tag === 'TEXTAREA';
       if (inputValues.has(node)) {
-        if (type !== 1 || name.toUpperCase() !== 'INPUT') throw new Error();
-        // Validate the reference without reading the raw value.
-        const value = inputValues.get(node);
-        if (value !== -1) index(value, strings.length);
+        if (!input) throw new Error();
+        const value = string(inputValues.get(node));
         if (loginInput(inputType, autocomplete) && visible()) throw new Error();
-      } else if (
-        type === 1 &&
-        name.toUpperCase() === 'INPUT' &&
-        loginInput(inputType, autocomplete)
-      ) {
+        if (!nonTextInputTypes.has(inputType))
+          remember({ value, kind: fieldKind(inputType, autocomplete) });
+      } else if (input && !nonTextInputTypes.has(inputType)) {
+        throw new Error();
+      }
+      if (textValues.has(node)) {
+        if (!textarea) throw new Error();
+        remember({ value: string(textValues.get(node)), kind: fieldKind('', autocomplete) });
+      } else if (textarea) {
         throw new Error();
       }
 
       if (children.has(node)) {
         const child = index(children.get(node), entries.length);
-        if (type !== 1 || !['IFRAME', 'FRAME', 'OBJECT', 'EMBED'].includes(name.toUpperCase()))
-          throw new Error();
+        if (type !== 1 || !['IFRAME', 'FRAME', 'OBJECT', 'EMBED'].includes(tag)) throw new Error();
         if (new URL(entries[child].url).origin === origin) verify(child, id, visible());
       }
     }
     if (rootElements !== 1) throw new Error();
+
+    // The light-DOM editor's textContent is the concatenation of its text nodes.
+    // A flat-tree shadow/slot boundary can change that sequence. Leave those
+    // editors to the isolated observer, which can read the original DOM.
+    for (let node = length - 1; node > 0; node--) {
+      const start = editorStarts.get(node);
+      if (start !== undefined && !flattened[node]) {
+        let value = '';
+        for (let part = start; part < textEnds[node]; part++) {
+          if (value.length + editorText[part].length > fieldValueLimit) throw new Error();
+          value += editorText[part];
+        }
+        remember({ value, kind: 'login' });
+      }
+      const parent = index(parents[node], node);
+      textEnds[parent] = Math.max(textEnds[parent], textEnds[node]);
+      flattened[parent] ||= flattened[node];
+    }
   }
 
   const root = entries.findIndex(({ id }) => id === rootId);
@@ -284,5 +346,7 @@ function assertSnapshot(
 
 export declare const assertLoginSnapshot: typeof assertSnapshot;
 export declare const loginSnapshotStyles: typeof computedStyles;
+export declare const loginFieldValueLimit: typeof fieldValueLimit;
 exports.assertLoginSnapshot = assertSnapshot;
 exports.loginSnapshotStyles = computedStyles;
+exports.loginFieldValueLimit = fieldValueLimit;
