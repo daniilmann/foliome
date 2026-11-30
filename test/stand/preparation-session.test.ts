@@ -79,6 +79,31 @@ test(
 );
 
 test(
+  'сохраняет подготовку при активном поле входа и продолжает после завершения входа',
+  { timeout: 60_000 },
+  async () => {
+    await stand(async (fixture: any) => {
+      await fixture.runtime.open();
+      const page = fixture.sourcePage();
+      await page
+        .locator('input[type="password"][aria-label="Synthetic password"]')
+        .fill(fixture.secret);
+      const collector = fixture.collector();
+      const loginStep = { ok: false, code: 'login-step' };
+      assert.deepEqual(await fixture.runtime.observeSnapshot(), loginStep);
+      assert.equal(collector.loginObservations().manualInputSeen, true);
+
+      assert.equal(await collector.finishLoginObservation(), 'login-pending');
+      assert.deepEqual(await fixture.runtime.observeSnapshot(), loginStep);
+      assert.equal(fixture.sourcePage(), page);
+
+      await fixture.login();
+      assert.equal((await fixture.runtime.observeSnapshot()).ok, true);
+    });
+  },
+);
+
+test(
   'закрывает окно и отказывает старому и новому соединениям пока исполнитель работает',
   { timeout: 60_000 },
   async () => {
