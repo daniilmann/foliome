@@ -173,19 +173,21 @@ function create(ports: Ports, scope: Scope) {
       throw error;
     }
   }
-  async function confirmLogin(id: string): Promise<boolean> {
+  async function confirmLogin(id: string): Promise<'confirmed' | 'login-pending' | 'refused'> {
     const session = current;
     if (!session?.ready || session.confirmed || session.busy || id !== session.sessionId)
-      return false;
+      return 'refused';
     session.busy = true;
     try {
-      await ports.browser.finishLoginObservation();
-      if (current !== session) return false;
+      const observed = await ports.browser.finishLoginObservation();
+      if (current !== session) return 'refused';
+      if (observed === 'login-pending') return observed;
+      if (observed !== 'finished') throw new Error('internal');
       session.confirmed = true;
-      return true;
+      return 'confirmed';
     } catch {
       revoke(session);
-      return false;
+      return 'refused';
     } finally {
       session.busy = false;
     }
@@ -274,6 +276,8 @@ function create(ports: Ports, scope: Scope) {
     const session = current;
     if (!session?.ready) return unavailable();
     if (!session.confirmed) {
+      if (session.busy) return { ok: false as const, code: 'login-step' as const };
+      session.busy = true;
       try {
         await ports.browser.checkpointLogin?.();
         if (current !== session) return unavailable();
@@ -281,6 +285,8 @@ function create(ports: Ports, scope: Scope) {
       } catch {
         revoke(session);
         return { ok: false as const, code: 'internal' as const };
+      } finally {
+        session.busy = false;
       }
       return { ok: false as const, code: 'login-step' as const };
     }

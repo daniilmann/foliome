@@ -626,7 +626,7 @@ const documentObservation = `(() => {
 const bindingName = '__foliomeLoginObservation';
 // Only this adapter-owned script can call the binding in the named isolated world.
 function observationScript(origin: string): string {
-  return `(() => {
+  return String.raw`(() => {
     if (location.protocol !== 'https:' || location.origin !== ${JSON.stringify(origin)} ||
         globalThis.__foliomeLogin) return;
     try {
@@ -640,6 +640,28 @@ function observationScript(origin: string): string {
     let stopped = false, valid = true, manualSent = false;
     let root;
     const events = ['beforeinput', 'input', 'change', 'paste', 'keydown', 'pointerdown', 'submit', 'click'];
+    const visible = el => el.checkVisibility({ opacityProperty: true, visibilityProperty: true }) &&
+      Array.from(el.getClientRects()).some(rect => rect.width > 0 && rect.height > 0);
+    const loginActive = () => {
+      for (let frame = window; frame !== top; frame = frame.parent) {
+        const owner = frame.frameElement;
+        if (!owner) throw new Error();
+        if (!visible(owner)) return false;
+      }
+      let active = false;
+      walk(el => {
+        if (active || !(el instanceof HTMLInputElement) || el.type === 'hidden') return;
+        const tokens = el.autocomplete.toLowerCase().split(/[\t\n\f\r ]+/).filter(Boolean);
+        if (tokens.at(-1) === 'webauthn') tokens.pop();
+        const field = tokens.pop();
+        if (tokens.at(-1) === 'shipping' || tokens.at(-1) === 'billing') tokens.pop();
+        if (tokens.length === 1 && tokens[0].startsWith('section-')) tokens.pop();
+        active = (el.type === 'password' ||
+          control(el) && tokens.length === 0 && ['current-password', 'new-password', 'one-time-code'].includes(field)) &&
+          visible(el);
+      });
+      return active;
+    };
     const observe = el => {
       const editable = el.isContentEditable && !el.parentElement?.isContentEditable;
       if (!editable && !control(el)) return;
@@ -653,6 +675,18 @@ function observationScript(origin: string): string {
       if (value.length > 16384) throw new Error();
       report({ type: 'field', value, kind });
     };
+    function walk(visit) {
+      const scopes = [document];
+      let visited = 0;
+      for (let i = 0; i < scopes.length; i++) {
+        const walker = document.createTreeWalker(scopes[i], NodeFilter.SHOW_ELEMENT);
+        for (let el = walker.nextNode(); el; el = walker.nextNode()) {
+          if (++visited > 20000) throw new Error();
+          if (el.shadowRoot) scopes.push(el.shadowRoot);
+          visit(el);
+        }
+      }
+    }
     const scan = () => {
       if (stopped || !valid) return false;
       try {
@@ -662,16 +696,7 @@ function observationScript(origin: string): string {
           addEventListener('pagehide', hide, true);
           addEventListener('pageshow', show, true);
         }
-        const scopes = [document];
-        let visited = 0;
-        for (let i = 0; i < scopes.length; i++) {
-          const walker = document.createTreeWalker(scopes[i], NodeFilter.SHOW_ELEMENT);
-          for (let el = walker.nextNode(); el; el = walker.nextNode()) {
-            if (++visited > 20000) throw new Error();
-            if (el.shadowRoot) scopes.push(el.shadowRoot);
-            observe(el);
-          }
-        }
+        walk(observe);
         return true;
       } catch {
         valid = false;
@@ -710,8 +735,12 @@ function observationScript(origin: string): string {
     const timer = setInterval(scan, 100);
     globalThis.__foliomeLogin = {
       checkpoint,
+      loginActive() {
+        if (!document.documentElement || !checkpoint()) throw new Error();
+        return loginActive();
+      },
       finish() {
-        if (!document.documentElement || !scan()) return false;
+        if (this.loginActive()) return false;
         stopped = true;
         previous = new WeakMap();
         clearInterval(timer);
@@ -720,6 +749,9 @@ function observationScript(origin: string): string {
         removeEventListener('pagehide', hide, true);
         removeEventListener('pageshow', show, true);
         return true;
+      },
+      finishedAndClear() {
+        return stopped && valid && !!document.documentElement && !loginActive();
       },
     };
     report({ type: 'started' });
@@ -1470,8 +1502,10 @@ async function prepare(
     try {
       const data: unknown = JSON.parse(event.payload);
       if (!record(data)) throw new Error();
-      if (data.type === 'started' || data.type === 'resumed') loginDocuments.set(id, false);
-      else if (data.type === 'checkpoint') loginDocuments.set(id, true);
+      if (data.type === 'started' || data.type === 'resumed') {
+        contexts.set(id, { ...context });
+        loginDocuments.set(id, false);
+      } else if (data.type === 'checkpoint') loginDocuments.set(id, true);
       else if (data.type === 'manual') manualInputSeen = true;
       else if (
         data.type === 'field' &&
@@ -1792,9 +1826,10 @@ async function prepare(
       });
       return { candidates };
     }
-    async function verifyLogin(finish: boolean) {
+    async function verifyLogin(finish: boolean): Promise<'finished' | 'login-pending' | undefined> {
+      const manualAtConfirmation = manualInputSeen;
       try {
-        await bounded(async () => {
+        return await bounded(async () => {
           const response = await cdp.send('Page.getFrameTree');
           if (!record(response)) throw new Error();
           const initial = tree(response.frameTree);
@@ -1802,7 +1837,33 @@ async function prepare(
           if (!trustedPage(initial.frame.url) || new URL(initial.frame.url).origin !== sourceOrigin)
             throw new Error();
           let count = 0;
-          const visited = new Map<number, string>();
+          let activeLogin = false;
+          const visited = new Map<
+            number,
+            { context: { frameId: string; origin: string }; url: string }
+          >();
+
+          async function checkDocument(
+            contextId: number,
+            url: string,
+            method: 'checkpoint' | 'loginActive' | 'finish' | 'finishedAndClear',
+          ): Promise<boolean> {
+            if (closed || overflow) throw new Error();
+            const checked = await cdp.send('Runtime.evaluate', {
+              expression: `location.href === ${JSON.stringify(url)} ? globalThis.__foliomeLogin?.${method}() : null`,
+              contextId,
+              returnByValue: true,
+            });
+            if (
+              !record(checked) ||
+              checked.exceptionDetails ||
+              !record(checked.result) ||
+              typeof checked.result.value !== 'boolean'
+            )
+              throw new Error();
+            return checked.result.value;
+          }
+
           const verify = async (frame: FrameTree): Promise<void> => {
             if (closed || overflow || ++count > 256) throw new Error();
             const url = new URL(frame.frame.url);
@@ -1811,61 +1872,78 @@ async function prepare(
               ([id, known]) => known.frameId === frame.frame.id && loginDocuments.has(id),
             );
             if (entries.length !== 1) throw new Error();
-            const [contextId] = entries[0];
-            const method = finish ? 'finish' : 'checkpoint';
-            const checked = await cdp.send('Runtime.evaluate', {
-              expression: `location.href === ${JSON.stringify(url.href)} && globalThis.__foliomeLogin?.${method}() === true`,
+            const [contextId, context] = entries[0];
+            const observed = await checkDocument(
               contextId,
-              returnByValue: true,
-            });
-            if (
-              !record(checked) ||
-              checked.exceptionDetails ||
-              !record(checked.result) ||
-              checked.result.value !== true
-            )
-              throw new Error();
-            visited.set(contextId, frame.frame.id);
+              url.href,
+              finish ? 'loginActive' : 'checkpoint',
+            );
+            if (finish) activeLogin ||= observed;
+            else if (!observed) throw new Error();
+            visited.set(contextId, { context, url: url.href });
             for (const child of frame.childFrames ?? []) await verify(child);
           };
           await verify(initial);
-          const frames = new Set(visited.values());
-          const dom = await cdp.send('DOM.getDocument', { depth: -1, pierce: true });
-          if (!record(dom) || !record(dom.root)) throw new Error();
-          const pending: unknown[] = [dom.root];
-          let nodes = 0;
-          while (pending.length) {
-            const node = pending.pop();
-            if (!record(node) || ++nodes > 20000 || node.shadowRootType === 'closed')
-              throw new Error();
-            for (const child of Array.isArray(node.children) ? node.children : [])
-              pending.push(child);
-            for (const root of Array.isArray(node.shadowRoots) ? node.shadowRoots : []) {
-              if (!record(root) || root.shadowRootType !== 'user-agent') pending.push(root);
+          const frames = new Set([...visited.values()].map(({ context }) => context.frameId));
+
+          async function checkShadows() {
+            if (closed || overflow) throw new Error();
+            const dom = await cdp.send('DOM.getDocument', { depth: -1, pierce: true });
+            if (!record(dom) || !record(dom.root)) throw new Error();
+            const pending: unknown[] = [dom.root];
+            let nodes = 0;
+            while (pending.length) {
+              const node = pending.pop();
+              if (!record(node) || ++nodes > 20000 || node.shadowRootType === 'closed')
+                throw new Error();
+              for (const child of Array.isArray(node.children) ? node.children : [])
+                pending.push(child);
+              for (const root of Array.isArray(node.shadowRoots) ? node.shadowRoots : []) {
+                if (!record(root) || root.shadowRootType !== 'user-agent') pending.push(root);
+              }
+              if (
+                typeof node.frameId === 'string' &&
+                frames.has(node.frameId) &&
+                node.contentDocument
+              )
+                pending.push(node.contentDocument);
             }
+          }
+          async function checkDocuments(finalized = false) {
+            const check = await cdp.send('Page.getFrameTree');
             if (
-              typeof node.frameId === 'string' &&
-              frames.has(node.frameId) &&
-              node.contentDocument
+              closed ||
+              overflow ||
+              !record(check) ||
+              JSON.stringify(tree(check.frameTree)) !== JSON.stringify(initial) ||
+              [...visited].some(
+                ([id, { context }]) =>
+                  contexts.get(id) !== context ||
+                  !loginDocuments.has(id) ||
+                  (finalized && loginDocuments.get(id) !== true),
+              )
             )
-              pending.push(node.contentDocument);
+              throw new Error();
           }
-          if (finish) {
-            if (scriptId)
-              await cdp.send('Page.removeScriptToEvaluateOnNewDocument', { identifier: scriptId });
-            scriptId = undefined;
-            await cdp.send('Runtime.removeBinding', { name: bindingName });
+
+          await checkShadows();
+          await checkDocuments();
+          if (!finish) return;
+          if (activeLogin || !manualAtConfirmation) return 'login-pending';
+          // Once cleanup starts, a changed observation invalidates the preparation.
+          if (!scriptId) throw new Error();
+          for (const [id, { url }] of visited) {
+            if (!(await checkDocument(id, url, 'finish'))) throw new Error();
           }
-          const check = await cdp.send('Page.getFrameTree');
-          if (
-            closed ||
-            overflow ||
-            !record(check) ||
-            JSON.stringify(tree(check.frameTree)) !== JSON.stringify(initial) ||
-            [...visited].some(([id, frameId]) => contexts.get(id)?.frameId !== frameId)
-          )
-            throw new Error();
-          // The binding reports from each verified document precede its evaluation reply.
+          await cdp.send('Page.removeScriptToEvaluateOnNewDocument', { identifier: scriptId });
+          scriptId = undefined;
+          await cdp.send('Runtime.removeBinding', { name: bindingName });
+          await checkShadows();
+          for (const [id, { url }] of visited) {
+            if (!(await checkDocument(id, url, 'finishedAndClear'))) throw new Error();
+          }
+          await checkDocuments(true);
+          return 'finished';
         });
       } catch {
         overflow = true;
@@ -1890,14 +1968,18 @@ async function prepare(
         if (closed || overflow) throw new Error('internal');
         if (!observationFinished) await verifyLogin(false);
       },
-      async finishLoginObservation() {
+      async finishLoginObservation(): Promise<'finished' | 'login-pending'> {
         if (closed || overflow || observationFinished) throw new Error('internal');
-        await verifyLogin(true);
+        const observed = await verifyLogin(true);
+        if (closed || overflow) throw new Error('internal');
+        if (observed === 'login-pending') return observed;
+        if (observed !== 'finished') throw new Error('internal');
         observationFinished = true;
         removeListeners();
         loginDocuments.clear();
         contexts.clear();
         frameUrls.clear();
+        return observed;
       },
       async collectText(snapshot: number): Promise<unknown> {
         const { facts } = await collect(snapshot);

@@ -11,6 +11,7 @@ const { technicalLogLevels } =
 
 type Row = Parameters<typeof renderProtocol>[0][number];
 type Pending = Readonly<{ sessionId: string; nonce: string }>;
+type LoginResult = boolean | 'login-pending';
 type Request = {
   url(): string;
   method(): string;
@@ -44,7 +45,7 @@ type Options = Readonly<{
   context: Context;
   page: Page;
   rows: (() => readonly Row[]) & { subscribe?: (listener: () => void) => () => void };
-  onLoginComplete: (sessionId: string) => boolean | Promise<boolean>;
+  onLoginComplete: (sessionId: string) => LoginResult | Promise<LoginResult>;
   onOpen?: () => Promise<void>;
   logEvents?: () => readonly LogProtocolRow[];
   onRelease?: (sha: string) => Promise<boolean>;
@@ -135,6 +136,8 @@ async function attach({
   });
   const usedNonces = new Set<string>();
   let pending: Pending | null = null;
+  let loginPending = false;
+  let preparation = 0;
   let closed = false;
   let updating = false;
   let dirty = false;
@@ -183,7 +186,7 @@ async function attach({
         ? onOpen && !engaged && !opening && !applying
           ? `<form method="post" action="${openEndpoint}"><button type="submit">Открыть подготовку</button></form>`
           : ''
-        : `<form method="post" action="${endpoint}"><input type="hidden" name="sessionId" value="${escapeAttribute(pending.sessionId)}"><input type="hidden" name="nonce" value="${escapeAttribute(pending.nonce)}"><button type="submit">Вход завершён, продолжить</button></form>`;
+        : `${loginPending ? '<p>Завершите вход в окне источника и продолжите.</p>' : ''}<form method="post" action="${endpoint}"><input type="hidden" name="sessionId" value="${escapeAttribute(pending.sessionId)}"><input type="hidden" name="nonce" value="${escapeAttribute(pending.nonce)}"><button type="submit">Вход завершён, продолжить</button></form>`;
     const diagnostics = onLogLevel ? `<a href="${logLevelEndpoint}">Технический журнал</a>` : '';
     return `<!doctype html><html lang="ru"><head><meta charset="utf-8"><title>Протокол</title></head><body>${table}${form}<p>${escapeAttribute(status)}</p><p>${escapeAttribute(releaseStatus)}</p>${[...releases.values()].map(renderRelease).join('')}${diagnostics}</body></html>`;
   }
@@ -226,7 +229,9 @@ async function attach({
   }
 
   function begin(value: Pending): void {
+    preparation++;
     pending = null;
+    loginPending = false;
     confirmation.close();
     try {
       if (closed) return;
@@ -400,10 +405,16 @@ async function attach({
         )
           throw new Error('refused');
         posting = true;
+        const attempt = preparation;
         pending = null;
         const result = confirmation.handle({ method: 'POST', path: endpoint, frame, origin, body });
         if (result === null || closed) throw new Error('refused');
-        if (!(await onLoginComplete(result.sessionId)) || closed) throw new Error('refused');
+        const outcome = await onLoginComplete(result.sessionId);
+        if (closed || attempt !== preparation) throw new Error('refused');
+        if (outcome === 'login-pending') {
+          begin({ sessionId: result.sessionId, nonce: randomUUID() });
+          loginPending = true;
+        } else if (outcome !== true) throw new Error('refused');
         dirty = false;
         await route.fulfill({ status: 200, headers, body: render() });
         return;
@@ -424,6 +435,7 @@ async function attach({
     close,
     refresh,
     cancel() {
+      preparation++;
       pending = null;
       engaged = false;
       confirmation.close();

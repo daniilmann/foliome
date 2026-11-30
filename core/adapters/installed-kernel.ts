@@ -494,8 +494,10 @@ async function createInstalled(options: Options) {
         : undefined,
       async onLoginComplete(sessionId) {
         const token = generation;
-        if (closed || !(await runtime!.confirmLogin(sessionId)) || closed || token !== generation)
-          return false;
+        if (closed) return false;
+        const result = await runtime!.confirmLogin(sessionId);
+        if (closed || token !== generation || result === 'refused') return false;
+        if (result === 'login-pending') return result;
         workers++;
         void (async () => {
           let observation: Observation | undefined;
