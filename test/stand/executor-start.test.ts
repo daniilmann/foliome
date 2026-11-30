@@ -13,26 +13,31 @@ function unavailable(response: any) {
   assert.equal(response.result?.content?.[0]?.text, 'session-unavailable');
 }
 
-async function confirmOwner(kernel: any, calls: any[]) {
-  await finishSyntheticLogin(kernel.sourcePage());
-  const ownerPage = kernel.ownerPage();
-  await ownerPage.goto(`${ownerOrigin}/`);
-  const form = ownerPage.locator('form');
-  await waitUntil(async () => (await form.count()) === 1, 'owner confirmation form missing');
-  assert.equal(calls.length, 0, 'executor must not start before the owner POST');
+async function submitOwnerConfirmation(ownerPage: import('playwright-core').Page) {
   const [response] = await Promise.all([
     ownerPage.waitForResponse(
-      (response: any) =>
+      (response) =>
         response.request().method() === 'POST' &&
         response.url() === `${ownerOrigin}/preparation/login-complete`,
       { timeout: 10_000 },
     ),
-    form.getByRole('button', { name: 'Вход завершён, продолжить' }).click(),
+    ownerPage
+      .locator('form')
+      .getByRole('button', { name: 'Вход завершён, продолжить', exact: true })
+      .click({ timeout: 10_000 }),
   ]);
   assert.equal(response.status(), 200);
   const request = response.request();
   assert.equal((await request.allHeaders()).origin, ownerOrigin);
   assert.equal(request.frame(), ownerPage.mainFrame());
+}
+
+async function confirmOwner(kernel: any, calls: any[]) {
+  await finishSyntheticLogin(kernel.sourcePage());
+  const ownerPage = kernel.ownerPage();
+  await ownerPage.goto(`${ownerOrigin}/`);
+  assert.equal(calls.length, 0, 'executor must not start before the owner POST');
+  await submitOwnerConfirmation(ownerPage);
 }
 
 async function openBeforeConfirmation(kernel: any, calls: any[], connect: any) {
@@ -161,6 +166,48 @@ test(
         ]);
         unavailable(await client.call('current_task'));
         unavailable(await (await connect()).call('current_task'));
+      }),
+    );
+    await t.test('owner can continue only after signing in to the source', async () =>
+      executorStand({}, async ({ kernel, calls, connect }: any) => {
+        const { client, confirmations } = await openBeforeConfirmation(kernel, calls, connect);
+        const ownerPage = kernel.ownerPage();
+        const sourcePage = kernel.sourcePage();
+        const password = sourcePage.getByLabel('Synthetic password');
+        await password.waitFor({ state: 'visible', timeout: 5_000 });
+
+        await submitOwnerConfirmation(ownerPage);
+        assert.equal(confirmations.length, 1);
+        assert.ok(
+          await ownerPage
+            .getByText('Завершите вход в окне источника и продолжите.', { exact: true })
+            .isVisible(),
+          'owner must be prompted to finish signing in',
+        );
+        unavailable(await client.call('current_task'));
+        unavailable(await client.call('snapshot'));
+        assert.ok(await password.isVisible(), 'source sign-in form must remain visible');
+        assert.equal(calls.length, 0, 'executor must not start while sign-in is pending');
+
+        await finishSyntheticLogin(sourcePage);
+        assert.equal(confirmations.length, 1, 'source sign-in must not confirm on behalf of owner');
+        assert.equal(calls.length, 0, 'executor must wait for the owner confirmation');
+        await submitOwnerConfirmation(ownerPage);
+        await waitUntil(async () => {
+          const response = await client.call('current_task');
+          if (response.result?.isError === true) {
+            unavailable(response);
+            return false;
+          }
+          assert.deepEqual(JSON.parse(response.result.content[0].text), {
+            type: 'preparation',
+            sourceId: 'synthetic-source',
+            instruction: 'Inspect the synthetic overview',
+          });
+          return true;
+        }, 'task must become available after the owner confirms the completed sign-in');
+        assert.equal(confirmations.length, 2);
+        assert.equal(calls.length, 1, 'one successful confirmation must start the executor once');
       }),
     );
     for (const closing of ['source', 'owner'] as const) {
