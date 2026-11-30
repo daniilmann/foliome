@@ -31,10 +31,34 @@ class Form {
   }
 }
 
+class Button {
+  readonly form: Form;
+  readonly type: string;
+  readonly visible: boolean;
+  readonly disabled: boolean;
+  constructor(form: Form, type = 'submit', visible = true, disabled = false) {
+    this.form = form;
+    this.type = type;
+    this.visible = visible;
+    this.disabled = disabled;
+  }
+  checkVisibility() {
+    return this.visible;
+  }
+  getClientRects() {
+    return [{ width: 10, height: 10 }];
+  }
+  matches(selector: string) {
+    return selector === ':disabled' && this.disabled;
+  }
+}
+
+class EditEvent {}
+
 async function observe(
   run: (fixture: {
     password: Input;
-    dispatch: (type: string, target: object, trusted?: boolean) => void;
+    dispatch: (type: string, target: object, trusted?: boolean, edit?: boolean) => void;
     scan: () => void;
     activation: { isActive: boolean };
     manual: () => boolean;
@@ -73,7 +97,8 @@ async function observe(
             navigator: { userActivation: activation },
             HTMLInputElement: Input,
             HTMLTextAreaElement: class {},
-            HTMLFormElement: Form,
+            HTMLButtonElement: Button,
+            InputEvent: EditEvent,
             NodeFilter: { SHOW_ELEMENT: 1 },
             document: {
               documentElement: {},
@@ -111,8 +136,11 @@ async function observe(
   try {
     run({
       password,
-      dispatch(type, target, isTrusted = true) {
-        listeners.get(type)?.({ type, target, isTrusted, composedPath: () => [target] });
+      dispatch(type, target, isTrusted = true, edit = type === 'input') {
+        const event = edit ? new EditEvent() : {};
+        listeners.get(type)?.(
+          Object.assign(event, { type, target, isTrusted, composedPath: () => [target] }),
+        );
       },
       scan,
       activation,
@@ -123,8 +151,31 @@ async function observe(
   }
 }
 
-test('ручной вход отмечается после доверенного редактирования видимого поля входа', async () => {
-  await observe(({ password, dispatch, scan, manual }) => {
+for (const [type, autocomplete] of [
+  ['password', ''],
+  ['text', 'section-signin one-time-code'],
+  ['text', 'username'],
+]) {
+  test(`ручной вход отмечается после доверенного ввода в поле ${autocomplete || type}`, async () => {
+    await observe(({ dispatch, manual }) => {
+      const field = new Input(type, autocomplete);
+      field.value = 'synthetic';
+      dispatch('input', field);
+      assert.equal(manual(), true);
+    });
+  });
+}
+
+test('ручной вход отмечается при доверенном действии на видимой кнопке отправки', async () => {
+  await observe(({ dispatch, manual }) => {
+    dispatch('click', new Button(new Form([new Input('text', 'username')])));
+    assert.equal(manual(), true);
+  });
+});
+
+test('косвенные признаки и неподходящие элементы сами по себе не отмечают ручной вход', async () => {
+  await observe(({ password, dispatch, scan, activation, manual }) => {
+    const form = new Form([password]);
     password.value = 'synthetic';
     scan();
     dispatch('pointerdown', {});
@@ -133,25 +184,15 @@ test('ручной вход отмечается после доверенног
     dispatch('input', new Input('text'));
     dispatch('input', new Input('password', '', false));
     dispatch('input', password, false);
-    assert.equal(manual(), false);
-    dispatch('input', password);
-    assert.equal(manual(), true);
-  });
-  await observe(({ dispatch, manual }) => {
-    dispatch('input', new Input('text', 'section-signin one-time-code'));
-    assert.equal(manual(), true);
-  });
-});
-
-test('ручной вход отмечается при отправке формы входа с действием пользователя', async () => {
-  await observe(({ password, dispatch, activation, manual }) => {
-    const form = new Form([password]);
+    dispatch('input', password, true, false);
     dispatch('submit', form);
     activation.isActive = true;
-    dispatch('submit', form, false);
-    dispatch('submit', new Form([new Input('text')]));
-    assert.equal(manual(), false);
     dispatch('submit', form);
-    assert.equal(manual(), true);
+    dispatch('click', new Button(form, 'button'));
+    dispatch('click', new Button(form, 'submit', false));
+    dispatch('click', new Button(form, 'submit', true, true));
+    dispatch('click', new Button(form), false);
+    dispatch('click', new Button(new Form([new Input('text')])));
+    assert.equal(manual(), false);
   });
 });

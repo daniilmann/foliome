@@ -226,7 +226,7 @@ test(
                   });
                   await page.getByRole('button', { name: 'Virtual key' }).click();
                   assert.deepEqual(await collector.loginObservations(), {
-                    manualInputSeen: true,
+                    manualInputSeen: false,
                     hasKnownSecret: false,
                   });
                 }

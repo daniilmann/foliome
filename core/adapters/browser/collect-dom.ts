@@ -647,11 +647,12 @@ function observationScript(origin: string): string {
       ['text', 'password', 'email', 'tel', 'url', 'search', 'number'].includes(el.type);
     let previous = new WeakMap();
     let stopped = false, valid = true, manualSent = false;
+    let finishing;
     let root;
     const events = ['beforeinput', 'input', 'change', 'paste', 'keydown', 'submit', 'click'];
     const visible = el => el.checkVisibility({ opacityProperty: true, visibilityProperty: true }) &&
       Array.from(el.getClientRects()).some(rect => rect.width > 0 && rect.height > 0);
-    const loginControl = el => {
+    const loginControl = (el, includeUsername = false) => {
       if (!(el instanceof HTMLInputElement) || el.type === 'hidden') return false;
       if (el.type === 'password') return visible(el);
       if (!control(el)) return false;
@@ -660,7 +661,8 @@ function observationScript(origin: string): string {
       const field = tokens.pop();
       if (tokens.at(-1) === 'shipping' || tokens.at(-1) === 'billing') tokens.pop();
       if (tokens.length === 1 && tokens[0].startsWith('section-')) tokens.pop();
-      return tokens.length === 0 && ['current-password', 'new-password', 'one-time-code'].includes(field) &&
+      return tokens.length === 0 && (['current-password', 'new-password', 'one-time-code'].includes(field) ||
+        includeUsername && field === 'username') &&
         visible(el);
     };
     const frameVisible = () => {
@@ -681,11 +683,17 @@ function observationScript(origin: string): string {
     };
     const manualLoginAction = event => {
       if (!event.isTrusted) return false;
-      if (event.type === 'input') return loginControl(event.composedPath()[0]);
-      // requestSubmit() can dispatch a trusted event without user activation.
-      const form = event.target;
-      return event.type === 'submit' && form instanceof HTMLFormElement && navigator.userActivation.isActive &&
-        Array.from(form.elements).some(el => loginControl(el) && !el.matches(':disabled'));
+      const path = event.composedPath();
+      if (event.type === 'input' && event instanceof InputEvent) {
+        const el = path[0];
+        return loginControl(el, true) && !el.readOnly && !el.matches(':disabled');
+      }
+      if (event.type !== 'click') return false;
+      const submitter = path.find(el =>
+        el instanceof HTMLButtonElement && el.type === 'submit' ||
+        el instanceof HTMLInputElement && ['submit', 'image'].includes(el.type));
+      return !!submitter?.form && !submitter.matches(':disabled') && visible(submitter) &&
+        Array.from(submitter.form.elements).some(el => loginControl(el, true) && !el.matches(':disabled'));
     };
     const observe = el => {
       const editable = el.isContentEditable && !el.parentElement?.isContentEditable;
@@ -698,6 +706,8 @@ function observationScript(origin: string): string {
       previous.set(el, { value, kind });
       if (!value) return;
       if (value.length > 16384) throw new Error();
+      // Keep track locally once the binding is about to be removed.
+      if (finishing) finishing.changed = true;
       report({ type: 'field', value, kind });
     };
     function walk(visit) {
@@ -749,34 +759,66 @@ function observationScript(origin: string): string {
       return true;
     }
     function hide() {
+      if (finishing) finishing.changed = true;
       checkpoint();
     }
     function show() {
+      if (finishing) finishing.changed = true;
       report({ type: 'resumed' });
       scan();
     }
     const observer = new MutationObserver(scan);
     observer.observe(document, { subtree: true, childList: true, attributes: true });
     const timer = setInterval(scan, 100);
+    function stop() {
+      stopped = true;
+      previous = new WeakMap();
+      clearInterval(timer);
+      observer.disconnect();
+      for (const type of events) removeEventListener(type, handle, true);
+      removeEventListener('pagehide', hide, true);
+      removeEventListener('pageshow', show, true);
+    }
     globalThis.__foliomeLogin = {
       checkpoint,
       loginActive() {
         if (!document.documentElement || !checkpoint()) throw new Error();
         return loginActive();
       },
-      finish() {
+      prepareFinish(id) {
         if (this.loginActive()) return false;
-        stopped = true;
-        previous = new WeakMap();
-        clearInterval(timer);
-        observer.disconnect();
-        for (const type of events) removeEventListener(type, handle, true);
-        removeEventListener('pagehide', hide, true);
-        removeEventListener('pageshow', show, true);
+        finishing = { id, root, changed: false };
         return true;
       },
-      finishedAndClear() {
-        return stopped && valid && !!root && root === document.documentElement && !loginActive();
+      readyDocument() {
+        if (!finishing || finishing.root !== document.documentElement ||
+            !scan() || finishing.changed || loginActive()) return undefined;
+        return finishing.id;
+      },
+      stop,
+      finishedAndClear(documents) {
+        if (window !== top) return false;
+        const expected = new Map(documents);
+        const frames = [window];
+        const ready = [];
+        for (let i = 0; i < frames.length; i++) {
+          const frame = frames[i];
+          let href;
+          try {
+            if (frame.location.origin !== location.origin) continue;
+            href = frame.location.href;
+          } catch { continue; }
+          const observation = frame.__foliomeLogin;
+          const id = observation?.readyDocument();
+          if (id === undefined || expected.get(id) !== href) return false;
+          expected.delete(id);
+          ready.push(observation);
+          if (frames.length + frame.length > 256) return false;
+          for (let child = 0; child < frame.length; child++) frames.push(frame[child]);
+        }
+        if (expected.size) return false;
+        for (const observation of ready) observation.stop();
+        return true;
       },
     };
     report({ type: 'started' });
@@ -1879,11 +1921,13 @@ async function prepare(
           async function checkDocument(
             contextId: number,
             url: string,
-            method: 'checkpoint' | 'loginActive' | 'finish' | 'finishedAndClear',
+            method: 'checkpoint' | 'loginActive' | 'prepareFinish' | 'finishedAndClear',
+            argument?: number | [number, string][],
           ): Promise<boolean> {
             if (closed || overflow) throw new Error();
+            const args = argument === undefined ? '' : JSON.stringify(argument);
             const checked = await cdp.send('Runtime.evaluate', {
-              expression: `location.href === ${JSON.stringify(url)} ? globalThis.__foliomeLogin?.${method}() : null`,
+              expression: `location.href === ${JSON.stringify(url)} ? globalThis.__foliomeLogin?.${method}(${args}) : null`,
               contextId,
               returnByValue: true,
             });
@@ -1968,21 +2012,28 @@ async function prepare(
           await checkDocuments();
           if (!finish) return;
           if (activeLogin || !manualAtConfirmation) return 'login-pending';
-          // Once cleanup starts, a changed observation invalidates the preparation.
           if (!scriptId) throw new Error();
           for (const [id, { url }] of visited) {
-            if (!(await checkDocument(id, url, 'finish'))) throw new Error();
+            if (!(await checkDocument(id, url, 'prepareFinish', id))) throw new Error();
           }
           await cdp.send('Page.removeScriptToEvaluateOnNewDocument', { identifier: scriptId });
           scriptId = undefined;
           await cdp.send('Runtime.removeBinding', { name: bindingName });
           await checkShadows();
           await checkDocuments(true);
-          const clear = await Promise.all(
-            [...visited].map(([id, { url }]) => checkDocument(id, url, 'finishedAndClear')),
-          );
-          if (!clear.every(Boolean)) throw new Error();
-          // Commit from the live reads and the events received since the tree was sampled.
+          const [root] = visited;
+          // Read all participating documents in one renderer task. Each observer keeps
+          // its field history live until that task validates and stops all observers.
+          if (
+            !root ||
+            !(await checkDocument(
+              root[0],
+              root[1].url,
+              'finishedAndClear',
+              [...visited].map(([id, { url }]) => [id, url]),
+            ))
+          )
+            throw new Error();
           assertDocumentsCurrent(true);
           observationFinished = true;
           removeListeners();
