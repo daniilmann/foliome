@@ -78,6 +78,7 @@ function port() {
   let documents = 0;
   const events = new EventEmitter();
   return {
+    events,
     entered,
     document,
     on: events.on.bind(events),
@@ -196,3 +197,72 @@ test('закрытие во время подтверждения DOM не во�
     await collector.close();
   }
 });
+
+for (const change of ['none', 'active-login', 'context-lost', 'frame-changed'] as const) {
+  test(`финальная передача управления учитывает состояние браузера: ${change}`, async () => {
+    const { prepareDomCollector } = await import('../../../core/adapters/browser/collect-dom.ts');
+    const cdp = port();
+    cdp.document.resolve({ root: {} });
+    const contextId = samples[0].context;
+    const report = (type: string) =>
+      cdp.events.emit('Runtime.bindingCalled', {
+        name: '__foliomeLoginObservation',
+        executionContextId: contextId,
+        payload: JSON.stringify({ type }),
+      });
+    let bindingRemoved = false;
+    let activeLogin = false;
+    const collector = await prepareDomCollector(
+      {
+        ...cdp,
+        async send(method, params) {
+          if (method === 'Runtime.removeBinding') {
+            bindingRemoved = true;
+            return {};
+          }
+          if (method === 'Page.getFrameTree' && bindingRemoved && change === 'active-login')
+            activeLogin = true;
+          if (method === 'Runtime.evaluate') {
+            assert.equal(params?.contextId, contextId);
+            const expression = String(params?.expression);
+            if (expression.endsWith('?.loginActive() : null')) {
+              report('checkpoint');
+              return { result: { value: false } };
+            }
+            if (expression.endsWith('?.finish() : null')) {
+              report('checkpoint');
+              return { result: { value: true } };
+            }
+            assert.ok(expression.endsWith('?.finishedAndClear() : null'));
+            if (change === 'context-lost')
+              cdp.events.emit('Runtime.executionContextDestroyed', {
+                executionContextId: contextId,
+              });
+            if (change === 'frame-changed')
+              cdp.events.emit('Page.navigatedWithinDocument', { frameId: 'root', url });
+            return { result: { value: !activeLogin } };
+          }
+          return cdp.send(method, params);
+        },
+      },
+      { sourceHost: 'source.example' },
+    );
+    try {
+      cdp.events.emit('Runtime.executionContextCreated', {
+        context: {
+          id: contextId,
+          name: 'foliome-dom-collector',
+          origin: new URL(url).origin,
+          auxData: { frameId: 'root' },
+        },
+      });
+      report('started');
+      report('manual');
+      if (change === 'none') assert.equal(await collector.finishLoginObservation(), 'finished');
+      else await assert.rejects(collector.finishLoginObservation(), { message: 'internal' });
+      assert.equal(bindingRemoved, true);
+    } finally {
+      await collector.close();
+    }
+  });
+}

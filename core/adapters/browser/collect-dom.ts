@@ -7,6 +7,13 @@ const { createHmac, randomBytes } = require('node:crypto') as typeof import('nod
 const readLimit = 32 * 1024;
 const readTruncation = ' «обрезано»';
 
+const frameChangeEvents = [
+  'Page.documentOpened',
+  'Page.frameAttached',
+  'Page.frameDetached',
+  'Page.navigatedWithinDocument',
+] as const;
+type FrameChange = (typeof frameChangeEvents)[number];
 type Cdp = {
   send(method: string, params?: Record<string, unknown>): Promise<unknown>;
   detach(): Promise<void>;
@@ -29,6 +36,7 @@ type Cdp = {
     event: 'Page.frameNavigated',
     listener: (event: { frame: { id: string; url: string } }) => void,
   ): unknown;
+  on(event: FrameChange, listener: () => void): unknown;
   off(
     event: 'Runtime.executionContextCreated',
     listener: (event: {
@@ -48,6 +56,7 @@ type Cdp = {
     event: 'Page.frameNavigated',
     listener: (event: { frame: { id: string; url: string } }) => void,
   ): unknown;
+  off(event: FrameChange, listener: () => void): unknown;
 };
 type FrameTree = { frame: { id: string; url: string }; childFrames?: FrameTree[] };
 type FrameFact = { index: number; host: string; foreign: boolean; unavailable: boolean };
@@ -751,7 +760,7 @@ function observationScript(origin: string): string {
         return true;
       },
       finishedAndClear() {
-        return stopped && valid && !!document.documentElement && !loginActive();
+        return stopped && valid && !!root && root === document.documentElement && !loginActive();
       },
     };
     report({ type: 'started' });
@@ -1433,6 +1442,7 @@ async function prepare(
   let scriptId: string | undefined;
   const contexts = new Map<number, { frameId: string; origin: string }>();
   const frameUrls = new Map<string, string>();
+  let frameRevision = 0;
   const history = new Map<string, Secret>();
   let historySize = 0,
     overflow = false,
@@ -1486,7 +1496,11 @@ async function prepare(
       return false;
     }
   };
+  const frameChanged = () => {
+    frameRevision++;
+  };
   const frameNavigated = ({ frame }: { frame: { id: string; url: string } }) => {
+    frameChanged();
     frameUrls.set(frame.id, frame.url);
   };
   const bindingCalled = (event: { name: string; payload: string; executionContextId: number }) => {
@@ -1526,6 +1540,7 @@ async function prepare(
     cdp.off('Runtime.executionContextsCleared', contextsCleared);
     cdp.off('Runtime.bindingCalled', bindingCalled);
     cdp.off('Page.frameNavigated', frameNavigated);
+    for (const event of frameChangeEvents) cdp.off(event, frameChanged);
   };
   try {
     if (!config || !Array.isArray(config.approvedHosts ?? [])) throw new Error();
@@ -1544,6 +1559,7 @@ async function prepare(
     cdp.on('Runtime.executionContextsCleared', contextsCleared);
     cdp.on('Runtime.bindingCalled', bindingCalled);
     cdp.on('Page.frameNavigated', frameNavigated);
+    for (const event of frameChangeEvents) cdp.on(event, frameChanged);
     await bounded(() => cdp.send('Page.enable'));
     const initial = await bounded(() => cdp.send('Page.getFrameTree'));
     if (!record(initial)) throw new Error();
@@ -1828,6 +1844,7 @@ async function prepare(
     }
     async function verifyLogin(finish: boolean): Promise<'finished' | 'login-pending' | undefined> {
       const manualAtConfirmation = manualInputSeen;
+      const revisionAtConfirmation = frameRevision;
       try {
         return await bounded(async () => {
           const response = await cdp.send('Page.getFrameTree');
@@ -1909,13 +1926,11 @@ async function prepare(
                 pending.push(node.contentDocument);
             }
           }
-          async function checkDocuments(finalized = false) {
-            const check = await cdp.send('Page.getFrameTree');
+          function assertDocumentsCurrent(finalized: boolean) {
             if (
               closed ||
               overflow ||
-              !record(check) ||
-              JSON.stringify(tree(check.frameTree)) !== JSON.stringify(initial) ||
+              (finish && frameRevision !== revisionAtConfirmation) ||
               [...visited].some(
                 ([id, { context }]) =>
                   contexts.get(id) !== context ||
@@ -1924,6 +1939,13 @@ async function prepare(
               )
             )
               throw new Error();
+          }
+
+          async function checkDocuments(finalized = false) {
+            const check = await cdp.send('Page.getFrameTree');
+            if (!record(check) || JSON.stringify(tree(check.frameTree)) !== JSON.stringify(initial))
+              throw new Error();
+            assertDocumentsCurrent(finalized);
           }
 
           await checkShadows();
@@ -1939,10 +1961,18 @@ async function prepare(
           scriptId = undefined;
           await cdp.send('Runtime.removeBinding', { name: bindingName });
           await checkShadows();
-          for (const [id, { url }] of visited) {
-            if (!(await checkDocument(id, url, 'finishedAndClear'))) throw new Error();
-          }
           await checkDocuments(true);
+          const clear = await Promise.all(
+            [...visited].map(([id, { url }]) => checkDocument(id, url, 'finishedAndClear')),
+          );
+          if (!clear.every(Boolean)) throw new Error();
+          // Commit from the live reads and the events received since the tree was sampled.
+          assertDocumentsCurrent(true);
+          observationFinished = true;
+          removeListeners();
+          loginDocuments.clear();
+          contexts.clear();
+          frameUrls.clear();
           return 'finished';
         });
       } catch {
@@ -1972,13 +2002,7 @@ async function prepare(
         if (closed || overflow || observationFinished) throw new Error('internal');
         const observed = await verifyLogin(true);
         if (closed || overflow) throw new Error('internal');
-        if (observed === 'login-pending') return observed;
-        if (observed !== 'finished') throw new Error('internal');
-        observationFinished = true;
-        removeListeners();
-        loginDocuments.clear();
-        contexts.clear();
-        frameUrls.clear();
+        if (observed === undefined) throw new Error('internal');
         return observed;
       },
       async collectText(snapshot: number): Promise<unknown> {
