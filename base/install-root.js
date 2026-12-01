@@ -301,7 +301,7 @@ async function installedMain() {
 if (require.main === module) {
   installedMain().catch((error) => {
     const code =
-      /^(boundary-(entry|permissions|base|account|config|pf(?:-busy)?|ssh|program|state|refused)|release-(verification|stage|materialization|invalid|observation)|restore-failed|network|network-timeout|ci-awaiting|self-check(?:-timeout|-unavailable)?|incompatible)$/.test(
+      /^(boundary-(entry|permissions|base|account|config|pf(?:-busy|-effects)?|ssh|program|state|refused)|release-(verification|stage|materialization|invalid|observation)|restore-failed|network|network-timeout|ci-awaiting|self-check(?:-timeout|-unavailable)?|incompatible)$/.test(
         error.message,
       )
         ? error.message

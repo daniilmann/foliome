@@ -32,6 +32,8 @@ const programs = new Set([
   '/bin/chmod',
   '/bin/launchctl',
   '/bin/ls',
+  '/usr/bin/curl',
+  '/usr/sbin/netstat',
   '/sbin/pfctl',
   '/usr/bin/dscl',
   '/usr/bin/id',
@@ -52,13 +54,24 @@ function hasCleanInstallerEnvironment() {
 }
 
 /** @typedef {{input?: Buffer | string, limit?: number, timeout?: number, uid?: number,
- *             gid?: number, absent?: number, denied?: RegExp, quiet?: boolean}} RunOptions */
+ *             gid?: number, absent?: number, denied?: RegExp, quiet?: boolean,
+ *             accepted?: number[]}} RunOptions */
 /** @param {string} program @param {string[]} args @param {RunOptions} [options]
  *  @returns {Promise<Buffer | null>} */
 function run(
   program,
   args,
-  { input, limit = 65536, timeout = 10000, uid, gid, absent, denied, quiet = false } = {},
+  {
+    input,
+    limit = 65536,
+    timeout = 10000,
+    uid,
+    gid,
+    absent,
+    denied,
+    quiet = false,
+    accepted = [],
+  } = {},
 ) {
   if (!programs.has(program)) throw Error('boundary-program');
   return new Promise((resolve, reject) => {
@@ -97,7 +110,8 @@ function run(
         denied?.test(Buffer.concat([...output, ...errors]).toString('utf8'))
       )
         resolve(null);
-      else if (code === 0 && total <= limit) resolve(Buffer.concat(output));
+      else if ((code === 0 || (code !== null && accepted.includes(code))) && total <= limit)
+        resolve(Buffer.concat(output));
       else reject(Error('boundary-program'));
     });
     if (child.stdin) {
@@ -886,6 +900,18 @@ function verifyPfRules(expected, live) {
   return true;
 }
 
+/** @param {string} listing */
+function parsePfTables(listing) {
+  const names = [];
+  for (const line of listing.replace(/\n$/, '').split('\n')) {
+    if (!line && !listing) return [];
+    const match = /^c-a-r-\t([a-zA-Z0-9_]+)(?:\tcom\.apple\/foliome)?$/.exec(line);
+    if (!match || names.includes(match[1])) throw Error('boundary-pf');
+    names.push(match[1]);
+  }
+  return names;
+}
+
 async function livePfPolicy() {
   const snapshot = await pfSnapshot();
   const siblings = await output('/sbin/pfctl', ['-a', 'com.apple', '-s', 'Anchors']);
@@ -901,11 +927,9 @@ async function livePfPolicy() {
   if (await output('/sbin/pfctl', ['-a', anchor, '-s', 'nat'])) throw Error('boundary-pf');
   const listing = await output('/sbin/pfctl', ['-v', '-a', anchor, '-s', 'Tables']);
   const tables = {};
-  for (const line of listing ? listing.split('\n') : []) {
-    const match = /^c-a-r-\s+([a-zA-Z0-9_]+)$/.exec(line.trim());
-    if (!match || Object.hasOwn(tables, match[1])) throw Error('boundary-pf');
-    const entries = await output('/sbin/pfctl', ['-a', anchor, '-t', match[1], '-T', 'show']);
-    tables[match[1]] = entries ? entries.split('\n').map((entry) => entry.trim()) : [];
+  for (const name of parsePfTables(listing)) {
+    const entries = await output('/sbin/pfctl', ['-a', anchor, '-t', name, '-T', 'show']);
+    tables[name] = entries ? entries.split('\n').map((entry) => entry.trim()) : [];
   }
   return { ...snapshot, tables };
 }
@@ -1003,12 +1027,143 @@ async function probeAsOwner(owner, runImpl = run) {
   throw Error('boundary-pf');
 }
 
-/** @param {string} key @param {{name: string}} agent @param {{uid: number, gid: number}} owner
- * @param {{output: typeof output, livePfPolicy: typeof livePfPolicy, probeAsOwner: typeof probeAsOwner}} [deps] */
-async function checkLiveBoundary(key, agent, owner, deps = { output, livePfPolicy, probeAsOwner }) {
+/** @param {string} listing */
+function physicalGateway(listing) {
+  const lines = listing.trim().split('\n');
+  const header = lines.findIndex((line) =>
+    /^Destination\s+Gateway\s+Flags\s+Netif(?:\s+Expire)?\s*$/.test(line),
+  );
+  if (header < 0 || !lines.slice(0, header).some((line) => line.trim() === 'Internet:'))
+    throw Error('boundary-pf-effects');
+  let vpn = false;
+  let gateway = null;
+  for (const line of lines.slice(header + 1)) {
+    const fields = line.trim().split(/\s+/);
+    if (
+      fields.length < 4 ||
+      fields.length > 5 ||
+      !/^[A-Za-z0-9]+$/.test(fields[2]) ||
+      !/^[A-Za-z][A-Za-z0-9]*$/.test(fields[3]) ||
+      (fields.length === 5 && !/^(?:\d+|!)$/.test(fields[4]))
+    )
+      throw Error('boundary-pf-effects');
+    if (fields[0] !== 'default') continue;
+    if (!fields[2].includes('U')) throw Error('boundary-pf-effects');
+    if (/^utun\d+$/.test(fields[3])) {
+      vpn = true;
+    } else if (/^en\d+$/.test(fields[3])) {
+      const address = fields[1];
+      const octets = address.split('.').map(Number);
+      if (
+        gateway !== null ||
+        net.isIP(address) !== 4 ||
+        !(
+          octets[0] === 10 ||
+          (octets[0] === 172 && octets[1] >= 16 && octets[1] <= 31) ||
+          (octets[0] === 192 && octets[1] === 168) ||
+          (octets[0] === 169 && octets[1] === 254)
+        )
+      )
+        throw Error('boundary-pf-effects');
+      gateway = address;
+    } else throw Error('boundary-pf-effects');
+  }
+  if (!vpn && gateway === null) throw Error('boundary-pf-effects');
+  return gateway;
+}
+
+/** @param {{uid: number, gid: number}} owner @param {{uid: number, gid: number}} agent
+ * @param {typeof run} [runImpl] */
+async function checkPfEffects(owner, agent, runImpl = run) {
+  for (const person of [owner, agent]) {
+    if (
+      !person ||
+      !Number.isSafeInteger(person.uid) ||
+      person.uid <= 0 ||
+      !Number.isSafeInteger(person.gid) ||
+      person.gid <= 0
+    )
+      throw Error('boundary-pf-effects');
+  }
+  if (owner.uid === agent.uid) throw Error('boundary-pf-effects');
+  try {
+    const probe = async (person, url, negative = false) => {
+      const result = await runImpl(
+        '/usr/bin/curl',
+        [
+          '-q',
+          '--silent',
+          '--output',
+          '/dev/null',
+          '--proxy',
+          '',
+          '--noproxy',
+          '*',
+          ...(negative ? ['--connect-timeout', '5', '--max-time', '10'] : []),
+          '--write-out',
+          '%{exitcode} %{http_code} %{time_namelookup} %{time_connect}',
+          url,
+        ],
+        {
+          uid: person.uid,
+          gid: person.gid,
+          timeout: negative ? 12000 : 0,
+          limit: 256,
+          accepted: [7, 28],
+        },
+      );
+      const match = /^(\d+) (\d{3}) (\d+\.\d+) (\d+\.\d+)$/.exec(result?.toString('utf8') ?? '');
+      if (!match) throw Error('boundary-pf-effects');
+      return {
+        code: Number(match[1]),
+        status: Number(match[2]),
+        dns: Number(match[3]),
+        connect: Number(match[4]),
+      };
+    };
+    const positive = await probe(owner, 'https://iana.org/');
+    if (positive.code !== 0 || positive.status < 200 || positive.status >= 400)
+      throw Error('boundary-pf-effects');
+    const openai = await probe(agent, 'https://api.openai.com/v1/models');
+    if (openai.code !== 0 || openai.status !== 401) throw Error('boundary-pf-effects');
+    const denied = async (url, requireDns) => {
+      const result = await probe(agent, url, true);
+      if (
+        ![7, 28].includes(result.code) ||
+        result.status !== 0 ||
+        result.connect !== 0 ||
+        (requireDns && result.dns <= 0)
+      )
+        throw Error('boundary-pf-effects');
+    };
+    await denied('https://iana.org/', true);
+    await denied('telnet://127.0.0.1:22', false);
+    const routes = await runImpl('/usr/sbin/netstat', ['-rn', '-f', 'inet'], {
+      uid: agent.uid,
+      gid: agent.gid,
+      timeout: 10000,
+      limit: 65536,
+    });
+    if (!routes) throw Error('boundary-pf-effects');
+    const gateway = physicalGateway(routes.toString('utf8'));
+    if (gateway) await denied('telnet://' + gateway + ':443', false);
+  } catch {
+    throw Error('boundary-pf-effects');
+  }
+}
+
+/** @param {string} key @param {{name: string, uid: number, gid: number}} agent @param {{uid: number, gid: number}} owner
+ * @param {{output: typeof output, livePfPolicy: typeof livePfPolicy, checkPfEffects: typeof checkPfEffects, probeAsOwner: typeof probeAsOwner}} [deps] */
+async function checkLiveBoundary(
+  key,
+  agent,
+  owner,
+  deps = { output, livePfPolicy, checkPfEffects, probeAsOwner },
+) {
   const expected = await deps.output('/sbin/pfctl', ['-n', '-v', '-a', anchor, '-f', pfFile]);
   const live = await deps.livePfPolicy();
   if (!verifyPfRules(expected, live)) throw Error('boundary-pf');
+  await deps.checkPfEffects(owner, agent);
   const result = await deps.probeAsOwner(owner);
   if (result === 'busy') throw Error('boundary-pf-busy');
   if (result !== 'refused') throw Error('boundary-pf');
@@ -1054,6 +1209,8 @@ module.exports = {
   base,
   canary,
   probeAsOwner,
+  parsePfTables,
+  checkPfEffects,
   verifyPfRules,
   checkLiveBoundary,
   dirMode,

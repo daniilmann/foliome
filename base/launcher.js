@@ -540,6 +540,7 @@ function ownerCode(error) {
       'release-verification',
       'release-invalid',
       'boundary-failed',
+      'boundary-pf-effects',
       'boundary-refused',
       'restore-failed',
       ...retryable,
@@ -859,6 +860,7 @@ async function askAdministrator(sha) {
         'boundary-entry',
         'boundary-permissions',
         'boundary-base',
+        'boundary-pf-effects',
         'self-check',
         'incompatible',
       ].includes(code)
