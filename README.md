@@ -27,7 +27,7 @@ Prepare `~/foliome-first-install.json` in the owner's private home with mode `06
 }
 ```
 
-Optionally prepare `~/foliome-archives` as a private directory (mode `0700`) containing exactly the release archives named `node`, `codex`, and `playwrightCore` (regular files, mode `0600`). If that directory is present, all three must be valid; a missing or invalid member stops installation. If absent, the installer downloads the archives under the owner account. Keep the originals for retries.
+Optionally prepare `~/foliome-archives` as a private directory (mode `0700`) containing the release archives named `node`, `codex`, and `playwrightCore` (regular files, mode `0600`). Each must be nonempty and no larger than 128 MiB, 256 MiB, and 32 MiB respectively. If that directory is present, all three must be valid; a missing or invalid member stops installation. If absent, the installer downloads the archives under the owner account. Keep the originals for retries.
 
 Replace `APPROVED_INITIAL_SHA` in the command below. Enter the administrator password at the Terminal prompt. Then open the official device sign-in link shown by Codex and complete sign-in in the browser. The command opens Foliome when sign-in succeeds.
 
@@ -44,7 +44,18 @@ cd /
 work=$(/usr/bin/mktemp -d /private/tmp/foliome-first.XXXXXXXX)
 trap '/bin/rm -rf -- "$work"' 0
 trap 'exit 1' HUP INT TERM
-if [ -e "$3" ] || [ -L "$3" ]; then /bin/cp -pR -- "$3" "$work/archives"; fi
+if [ -e "$3" ] || [ -L "$3" ]; then
+  [ ! -L "$3" ] && [ -d "$3" ] && [ "$(/usr/bin/stat -f %Lp "$3")" = 700 ] || exit 1
+  /bin/mkdir -m 700 "$work/archives"
+  for name in node codex playwrightCore; do
+    case "$name" in node) limit=134217728 ;; codex) limit=268435456 ;; playwrightCore) limit=33554432 ;; esac
+    file=$3/$name
+    [ ! -L "$file" ] && [ -f "$file" ] && [ "$(/usr/bin/stat -f %Lp "$file")" = 600 ] || exit 1
+    size=$(/usr/bin/stat -f %z "$file")
+    [ "$size" -gt 0 ] && [ "$size" -le "$limit" ] || exit 1
+    /bin/cp -p -- "$file" "$work/archives/$name"
+  done
+fi
 git_object_store() {
   /usr/bin/git --no-optional-locks --no-replace-objects -C "$work" \
     -c core.hooksPath=/dev/null -c protocol.allow=never -c protocol.https.allow=always \
