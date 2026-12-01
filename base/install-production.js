@@ -545,7 +545,7 @@ async function asUser(person, mode, sha, input) {
   });
 }
 
-async function checkInstalled(plan, host, agent) {
+async function checkInstalled(plan, host, agent, owner) {
   await lintProfiles();
   for (const file of plan.files.filter((item) => item.uid === 0)) {
     await authorize(file.path);
@@ -557,7 +557,7 @@ async function checkInstalled(plan, host, agent) {
     await requireAcl(file.path, file.acl ?? []);
   }
   if ((await verifyHostKey(hostFile)) !== host) throw Error('boundary-refused');
-  return checkLiveBoundary(host, agent);
+  return checkLiveBoundary(host, agent, owner);
 }
 
 async function apply(sha, initialInstall, scratch, journal, accounts) {
@@ -708,7 +708,7 @@ async function apply(sha, initialInstall, scratch, journal, accounts) {
     if (!(await fs.readFile(plan.paths.codex)).equals(runtime.codex)) throw Error('boundary-base');
     await lintProfiles();
     await startSsh(lastSsh);
-    const live = await checkInstalled(plan, host, agent);
+    const live = await checkInstalled(plan, host, agent, owner);
     await requireAcl(path.join(root, 'channel'), ['user:executor allow search']);
     if (!handoff) {
       await asUser(agent, 'prepare-executor', sha);

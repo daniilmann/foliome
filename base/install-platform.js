@@ -889,7 +889,12 @@ function verifyPfRules(expected, live) {
 async function livePfPolicy() {
   const snapshot = await pfSnapshot();
   const siblings = await output('/sbin/pfctl', ['-a', 'com.apple', '-s', 'Anchors']);
-  if (!siblings.split('\n').some((name) => name === 'foliome' || name === anchor))
+  if (
+    !siblings.split('\n').some((line) => {
+      const name = line.trim();
+      return name === 'foliome' || name === anchor;
+    })
+  )
     throw Error('boundary-pf');
   const children = await output('/sbin/pfctl', ['-a', anchor, '-s', 'Anchors']);
   if (children) throw Error('boundary-pf');
@@ -976,12 +981,37 @@ async function canary() {
     );
 }
 
-/** @param {string} key @param {{name: string}} agent */
-async function checkLiveBoundary(key, agent) {
-  const expected = await output('/sbin/pfctl', ['-n', '-v', '-a', anchor, '-f', pfFile]);
-  const live = await livePfPolicy();
+/** @param {{uid: number, gid: number}} owner @param {typeof run} [runImpl] */
+async function probeAsOwner(owner, runImpl = run) {
+  if (
+    !Number.isSafeInteger(owner.uid) ||
+    owner.uid <= 0 ||
+    !Number.isSafeInteger(owner.gid) ||
+    owner.gid <= 0
+  )
+    throw Error('boundary-pf');
+  const result = await runImpl(
+    path.join(base, 'node'),
+    [path.join(base, 'install-platform.js'), 'pf-probe'],
+    {
+      uid: owner.uid,
+      gid: owner.gid,
+    },
+  );
+  if (result?.equals(Buffer.from('refused'))) return 'refused';
+  if (result?.equals(Buffer.from('busy'))) return 'busy';
+  throw Error('boundary-pf');
+}
+
+/** @param {string} key @param {{name: string}} agent @param {{uid: number, gid: number}} owner
+ * @param {{output: typeof output, livePfPolicy: typeof livePfPolicy, probeAsOwner: typeof probeAsOwner}} [deps] */
+async function checkLiveBoundary(key, agent, owner, deps = { output, livePfPolicy, probeAsOwner }) {
+  const expected = await deps.output('/sbin/pfctl', ['-n', '-v', '-a', anchor, '-f', pfFile]);
+  const live = await deps.livePfPolicy();
   if (!verifyPfRules(expected, live)) throw Error('boundary-pf');
-  await canary();
+  const result = await deps.probeAsOwner(owner);
+  if (result === 'busy') throw Error('boundary-pf-busy');
+  if (result !== 'refused') throw Error('boundary-pf');
   const effective = await output('/usr/sbin/sshd', ['-T', '-f', sshMain]);
   const lines = effective.split('\n');
   for (const expected of [
@@ -1023,6 +1053,7 @@ module.exports = {
   authorize,
   base,
   canary,
+  probeAsOwner,
   verifyPfRules,
   checkLiveBoundary,
   dirMode,
@@ -1054,3 +1085,23 @@ module.exports = {
   stat,
   verifyHostKey,
 };
+
+if (require.main === module) {
+  if (
+    process.argv.length !== 3 ||
+    process.argv[2] !== 'pf-probe' ||
+    process.getuid() === 0 ||
+    process.geteuid() !== process.getuid() ||
+    process.getgid() === 0 ||
+    process.getegid() !== process.getgid()
+  )
+    process.exitCode = 1;
+  else
+    canary().then(
+      () => process.stdout.write('refused'),
+      (error) => {
+        if (error.message === 'boundary-pf-busy') process.stdout.write('busy');
+        else process.exitCode = 1;
+      },
+    );
+}
