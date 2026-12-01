@@ -330,23 +330,45 @@ function socketConfiguration(ownerUid: number, executorName: string) {
       throw Error('boundary-permissions');
   };
 }
-async function canary(): Promise<string> {
+async function canaryImpl(): Promise<string> {
   return new Promise((resolve) => {
-    const socket = net.createConnection({ host: '192.0.2.1', port: 49151 });
+    const server = net.createServer((socket) => socket.destroy());
+    let socket: import('node:net').Socket | undefined;
     let done = false;
     const finish = (result: string) => {
       if (done) return;
       done = true;
-      socket.destroy();
+      clearTimeout(timer);
+      socket?.destroy();
+      server.close();
       resolve(result);
     };
-    socket.setTimeout(1000, () => finish('timeout'));
-    socket.once('connect', () => finish('connected'));
-    socket.once('error', (error) =>
-      finish((error as NodeJS.ErrnoException).code === 'ECONNREFUSED' ? 'refused' : 'unavailable'),
-    );
+    const timer = setTimeout(() => finish('timeout'), 1000);
+    server.on('error', () => finish('unavailable'));
+    try {
+      server.listen({ host: '127.0.0.1', port: 49151, exclusive: true }, () => {
+        if (done || !server.listening) return finish('unavailable');
+        try {
+          socket = net.createConnection({ host: '127.0.0.1', port: 49151 });
+          socket.setTimeout(1000, () => finish('timeout'));
+          socket.once('connect', () => finish('connected'));
+          socket.once('error', (error) =>
+            finish(
+              (error as NodeJS.ErrnoException).code === 'ECONNREFUSED' && server.listening
+                ? 'refused'
+                : 'unavailable',
+            ),
+          );
+        } catch {
+          finish('unavailable');
+        }
+      });
+    } catch {
+      finish('unavailable');
+    }
   });
 }
+
 async function runInstalledImpl(run: typeof runProgram) {
   if (process.platform !== 'darwin') return { ok: false as const, code: 'boundary-config' };
   const owner = os.userInfo();
@@ -417,7 +439,7 @@ async function runInstalledImpl(run: typeof runProgram) {
         channel: channelEntry,
         socket,
         adminMembers: match[1].trim().split(/\s+/),
-        canary: await canary(),
+        canary: await canaryImpl(),
       });
     };
     type Chrome = Awaited<ReturnType<Options['launchChrome']>>;
@@ -542,14 +564,17 @@ async function runInstalledImpl(run: typeof runProgram) {
     return { ok: false as const, code: 'boundary-config' };
   }
 }
+export declare const canary: typeof canaryImpl;
 export declare const runInstalled: typeof runInstalledImpl;
 export declare const openSystemSocket: typeof openSocket;
 export declare const createSocketConfiguration: typeof socketConfiguration;
 declare const exports: {
+  canary: typeof canaryImpl;
   runInstalled: typeof runInstalledImpl;
   openSystemSocket: typeof openSocket;
   createSocketConfiguration: typeof socketConfiguration;
 };
+exports.canary = canaryImpl;
 exports.runInstalled = runInstalledImpl;
 exports.openSystemSocket = openSocket;
 exports.createSocketConfiguration = socketConfiguration;

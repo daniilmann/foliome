@@ -1,4 +1,6 @@
-# Foliome 1.0.9
+# Foliome 1.0.10
+
+The installer and executor launch now verify the packet filter with a short-lived loopback listener. The check requires a refused connection while that listener is active; a successful connection or an unavailable listener blocks the operation.
 
 First installation recognizes the system's exact confirmation that the executor has no sudo access when it exits with status 0 or 1. Permission listings and unexpected responses still fail the check.
 

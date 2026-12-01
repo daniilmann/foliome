@@ -860,22 +860,42 @@ async function restorePf(snapshot) {
 }
 
 /** @returns {Promise<void>} */
-function canary() {
-  return new Promise((resolve, reject) => {
-    const conn = net.createConnection({ host: '192.0.2.1', port: 49151 });
-    conn.setTimeout(1000, () => {
-      conn.destroy();
-      reject(Error('boundary-pf'));
-    });
-    conn.once('connect', () => {
-      conn.destroy();
-      reject(Error('boundary-refused'));
-    });
-    conn.once('error', (error) => {
-      if ('code' in error && error.code === 'ECONNREFUSED') resolve();
-      else reject(Error('boundary-pf'));
-    });
+async function canary() {
+  const result = await new Promise((resolve) => {
+    const server = net.createServer((socket) => socket.destroy());
+    /** @type {import('node:net').Socket | undefined} */
+    let socket;
+    let done = false;
+    const finish = (result) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      socket?.destroy();
+      server.close();
+      resolve(result);
+    };
+    const timer = setTimeout(() => finish('timeout'), 1000);
+    server.on('error', () => finish('unavailable'));
+    try {
+      server.listen({ host: '127.0.0.1', port: 49151, exclusive: true }, () => {
+        if (done || !server.listening) return finish('unavailable');
+        try {
+          socket = net.createConnection({ host: '127.0.0.1', port: 49151 });
+          socket.setTimeout(1000, () => finish('timeout'));
+          socket.once('connect', () => finish('connected'));
+          socket.once('error', (error) =>
+            finish(error.code === 'ECONNREFUSED' && server.listening ? 'refused' : 'unavailable'),
+          );
+        } catch {
+          finish('unavailable');
+        }
+      });
+    } catch {
+      finish('unavailable');
+    }
   });
+  if (result !== 'refused')
+    throw Error(result === 'connected' ? 'boundary-refused' : 'boundary-pf');
 }
 
 /** @param {string} key @param {{name: string}} agent */
@@ -883,7 +903,7 @@ async function checkLiveBoundary(key, agent) {
   const live = await pfSnapshot();
   if (
     !live.enabled ||
-    !/^block return out quick inet proto tcp from any to 192\.0\.2\.1 port = 49151$/m.test(
+    !/^block return-rst in quick on lo0 inet proto tcp from any to 127\.0\.0\.1 port = 49151$/m.test(
       live.rules,
     )
   )

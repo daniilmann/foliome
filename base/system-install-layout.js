@@ -217,7 +217,7 @@ function pfRules(agent) {
     'block return in quick on lo0 inet proto tcp from ! 127.0.0.1 to any port 22',
     'block return in quick on lo0 inet proto tcp from any to ! 127.0.0.1 port 22',
     'block return in quick on lo0 inet6 proto tcp from any to any port 22',
-    'block return out quick inet proto tcp from any to 192.0.2.1 port 49151',
+    'block return-rst in quick on lo0 inet proto tcp from any to 127.0.0.1 port 49151',
     `pass out quick inet proto tcp from any to <foliome_cloudflare4> port 443 user ${agent.uid} keep state`,
     `pass out quick inet6 proto tcp from any to <foliome_cloudflare6> port 443 user ${agent.uid} keep state`,
     // Darwin PF can attribute TCP and UDP to a socket UID.
