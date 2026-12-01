@@ -45,15 +45,27 @@ work=$(/usr/bin/mktemp -d /private/tmp/foliome-first.XXXXXXXX)
 trap '/bin/rm -rf -- "$work"' 0
 trap 'exit 1' HUP INT TERM
 if [ -e "$3" ] || [ -L "$3" ]; then
-  [ ! -L "$3" ] && [ -d "$3" ] && [ "$(/usr/bin/stat -f %Lp "$3")" = 700 ] || exit 1
-  /bin/mkdir -m 700 "$work/archives"
+  [ ! -L "$3" ] && [ -d "$3" ] && [ "$(/usr/bin/stat -f %Lp "$3" 2>/dev/null)" = 700 ] || {
+    echo 'Invalid prepared archive directory; fix it and retry.' >&2; exit 1;
+  }
+  /bin/mkdir -m 700 "$work/archives" 2>/dev/null || {
+    echo 'Cannot prepare archive copy; fix the prepared archives and retry.' >&2; exit 1;
+  }
   for name in node codex playwrightCore; do
     case "$name" in node) limit=134217728 ;; codex) limit=268435456 ;; playwrightCore) limit=33554432 ;; esac
     file=$3/$name
-    [ ! -L "$file" ] && [ -f "$file" ] && [ "$(/usr/bin/stat -f %Lp "$file")" = 600 ] || exit 1
-    size=$(/usr/bin/stat -f %z "$file")
-    [ "$size" -gt 0 ] && [ "$size" -le "$limit" ] || exit 1
-    /bin/cp -p -- "$file" "$work/archives/$name"
+    [ ! -L "$file" ] && [ -f "$file" ] && [ "$(/usr/bin/stat -f %Lp "$file" 2>/dev/null)" = 600 ] || {
+      echo "Invalid prepared archive $name; replace or fix it and retry." >&2; exit 1;
+    }
+    size=$(/usr/bin/stat -f %z "$file" 2>/dev/null) || {
+      echo "Cannot check prepared archive $name; replace or fix it and retry." >&2; exit 1;
+    }
+    [ "$size" -gt 0 ] && [ "$size" -le "$limit" ] 2>/dev/null || {
+      echo "Invalid size for prepared archive $name; replace or fix it and retry." >&2; exit 1;
+    }
+    /bin/cp -p -- "$file" "$work/archives/$name" 2>/dev/null || {
+      echo "Cannot copy prepared archive $name; replace or fix it and retry." >&2; exit 1;
+    }
   done
 fi
 git_object_store() {
