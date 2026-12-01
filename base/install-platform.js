@@ -1035,21 +1035,42 @@ function physicalGateway(listing) {
   );
   if (header < 0 || !lines.slice(0, header).some((line) => line.trim() === 'Internet:'))
     throw Error('boundary-pf-effects');
+  if (
+    lines
+      .slice(0, header)
+      .map((line) => line.trim())
+      .join('\n') !== 'Routing tables\n\nInternet:'
+  )
+    throw Error('boundary-pf-effects');
   let vpn = false;
   let gateway = null;
+  let physicalRoute = false;
+  const ipv4Route = (value) => {
+    if (!/^\d{1,3}(?:\.\d{1,3}){0,3}(?:\/\d{1,2})?$/.test(value)) return false;
+    const [address, prefix] = value.split('/');
+    return (
+      address.split('.').every((part) => Number(part) <= 255) &&
+      (prefix === undefined || Number(prefix) <= 32)
+    );
+  };
   for (const line of lines.slice(header + 1)) {
     const fields = line.trim().split(/\s+/);
     if (
       fields.length < 4 ||
       fields.length > 5 ||
+      (fields[0] !== 'default' && !ipv4Route(fields[0])) ||
+      !(ipv4Route(fields[1]) || /^link#\d+$/.test(fields[1]) || /^utun\d+$/.test(fields[1])) ||
       !/^[A-Za-z0-9]+$/.test(fields[2]) ||
       !/^[A-Za-z][A-Za-z0-9]*$/.test(fields[3]) ||
       (fields.length === 5 && !/^(?:\d+|!)$/.test(fields[4]))
     )
       throw Error('boundary-pf-effects');
+    if (/^en\d+$/.test(fields[3])) physicalRoute = true;
+    else if (!/^(?:lo0|utun\d+)$/.test(fields[3])) throw Error('boundary-pf-effects');
     if (fields[0] !== 'default') continue;
     if (!fields[2].includes('U')) throw Error('boundary-pf-effects');
     if (/^utun\d+$/.test(fields[3])) {
+      if (fields[1] !== fields[3] && net.isIP(fields[1]) !== 4) throw Error('boundary-pf-effects');
       vpn = true;
     } else if (/^en\d+$/.test(fields[3])) {
       const address = fields[1];
@@ -1068,8 +1089,28 @@ function physicalGateway(listing) {
       gateway = address;
     } else throw Error('boundary-pf-effects');
   }
-  if (!vpn && gateway === null) throw Error('boundary-pf-effects');
+  if (gateway === null && (!vpn || physicalRoute)) throw Error('boundary-pf-effects');
   return gateway;
+}
+
+/** @param {string} listing @param {number} uid */
+function pfDropPackets(listing, uid) {
+  const lines = listing.split('\n');
+  const rule = `block drop out quick proto tcp all user = ${uid}`;
+  const matches = [];
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i].trim();
+    if (!line.includes(rule)) continue;
+    if (line !== rule && !/^@\d+ /.test(line)) throw Error('boundary-pf-effects');
+    if (line.replace(/^@\d+ /, '') !== rule) throw Error('boundary-pf-effects');
+    const stats = /^\s*\[ Evaluations: \d+ Packets: (\d+) Bytes: \d+ States: \d+ \]\s*$/.exec(
+      lines[i + 1] ?? '',
+    );
+    if (!stats) throw Error('boundary-pf-effects');
+    matches.push(BigInt(stats[1]));
+  }
+  if (matches.length !== 1) throw Error('boundary-pf-effects');
+  return matches[0];
 }
 
 /** @param {{uid: number, gid: number}} owner @param {{uid: number, gid: number}} agent
@@ -1087,7 +1128,7 @@ async function checkPfEffects(owner, agent, runImpl = run) {
   }
   if (owner.uid === agent.uid) throw Error('boundary-pf-effects');
   try {
-    const probe = async (person, url, negative = false) => {
+    const probe = async (person, url) => {
       const result = await runImpl(
         '/usr/bin/curl',
         [
@@ -1099,7 +1140,10 @@ async function checkPfEffects(owner, agent, runImpl = run) {
           '',
           '--noproxy',
           '*',
-          ...(negative ? ['--connect-timeout', '5', '--max-time', '10'] : []),
+          '--connect-timeout',
+          '5',
+          '--max-time',
+          '10',
           '--write-out',
           '%{exitcode} %{http_code} %{time_namelookup} %{time_connect}',
           url,
@@ -1107,7 +1151,7 @@ async function checkPfEffects(owner, agent, runImpl = run) {
         {
           uid: person.uid,
           gid: person.gid,
-          timeout: negative ? 12000 : 0,
+          timeout: 12000,
           limit: 256,
           accepted: [7, 28],
         },
@@ -1127,9 +1171,9 @@ async function checkPfEffects(owner, agent, runImpl = run) {
     const openai = await probe(agent, 'https://api.openai.com/v1/models');
     if (openai.code !== 0 || openai.status !== 401) throw Error('boundary-pf-effects');
     const denied = async (url, requireDns) => {
-      const result = await probe(agent, url, true);
+      const result = await probe(agent, url);
       if (
-        ![7, 28].includes(result.code) ||
+        !(requireDns ? result.code === 28 : [7, 28].includes(result.code)) ||
         result.status !== 0 ||
         result.connect !== 0 ||
         (requireDns && result.dns <= 0)
@@ -1146,7 +1190,19 @@ async function checkPfEffects(owner, agent, runImpl = run) {
     });
     if (!routes) throw Error('boundary-pf-effects');
     const gateway = physicalGateway(routes.toString('utf8'));
-    if (gateway) await denied('telnet://' + gateway + ':443', false);
+    if (gateway) {
+      // The counter is evidence only alongside the already verified complete PF policy;
+      // concurrent processes with this UID can also increment it.
+      const packets = async () => {
+        const result = await runImpl('/sbin/pfctl', ['-a', anchor, '-v', '-s', 'rules']);
+        if (!result) throw Error('boundary-pf-effects');
+        return pfDropPackets(result.toString('utf8'), agent.uid);
+      };
+      const before = await packets();
+      await denied('telnet://' + gateway + ':443', false);
+      const after = await packets();
+      if (after <= before) throw Error('boundary-pf-effects');
+    }
   } catch {
     throw Error('boundary-pf-effects');
   }

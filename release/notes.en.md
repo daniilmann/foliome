@@ -2,7 +2,7 @@
 
 The installer and executor launch now verify the packet filter with a short-lived loopback listener. The check requires a refused connection while that listener is active; a successful connection or an unavailable listener blocks the operation.
 
-The installer also compares the loaded rules and tables with the trusted policy and checks network effects under the owner and executor identities before the loopback probe. A network check failure reports `boundary-pf-effects`; a busy probe port is reported separately. An update from an active 1.0.9 runs the existing installer during the transition, so the new network checks do not run as part of that transition and it requires separate validation before release.
+The installer also compares the loaded rules and tables with the trusted policy and checks network effects under the owner and executor identities before the loopback probe. A network check failure reports `boundary-pf-effects`; a busy probe port is reported separately. This release is for first installation only. An active v1.0.9 launcher rejects it before any system changes. A transition from that trusted base requires a separately planned trusted-base transition.
 
 First installation recognizes the system's exact confirmation that the executor has no sudo access when it exits with status 0 or 1. Permission listings and unexpected responses still fail the check.
 
