@@ -46,7 +46,7 @@ git_object_store() {
   /usr/bin/git --no-optional-locks --no-replace-objects -C "$work" \
     -c core.hooksPath=/dev/null -c protocol.allow=never -c protocol.https.allow=always \
     -c credential.helper= -c http.followRedirects=false -c http.sslVerify=true -c http.proxy= \
-    -c http.lowSpeedLimit=1024 -c http.lowSpeedTime=15 -c fetch.fsckObjects=true "$@"
+    -c fetch.fsckObjects=true "$@"
 }
 git_object_store init --quiet --bare --template= --object-format=sha1
 git_object_store fetch --quiet --no-tags --depth=1 --no-recurse-submodules \
@@ -62,6 +62,8 @@ git_object_store cat-file blob "$blob" > "$work/bootstrap-root.pl"
 /usr/bin/env -i /usr/bin/perl "$work/bootstrap-root.pl" --owner "$sha" "$input" "$work"
 FOLIOME
 ```
+
+Release downloads have no programmed time limit; press Ctrl+C to cancel.
 
 The installer checks the approved Git objects before loading the installer and obtains a signed Node binary without npm. It prepares the owner stage, installs the exact approved dispatcher through one administrator authorization, and independently checks the release again under root. The first release's workflow and CI file hashes are recorded under root ownership.
 

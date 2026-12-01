@@ -19,7 +19,7 @@ const gitTimeout = 30000;
 const executable = 'scripts/telegram-agent.sh';
 const artifactDirectory = '.release-artifacts';
 
-function git(repository, args, maxBuffer, timeout = gitTimeout) {
+function git(repository, args, maxBuffer, timeout) {
   return execFileSync(
     '/usr/bin/git',
     [
@@ -42,10 +42,6 @@ function git(repository, args, maxBuffer, timeout = gitTimeout) {
       '-c',
       'http.proxy=',
       '-c',
-      'http.lowSpeedLimit=1024',
-      '-c',
-      'http.lowSpeedTime=15',
-      '-c',
       'fetch.fsckObjects=true',
       ...args,
     ],
@@ -60,7 +56,7 @@ function git(repository, args, maxBuffer, timeout = gitTimeout) {
         GIT_ALLOW_PROTOCOL: 'https',
       },
       encoding: 'buffer',
-      timeout,
+      ...(timeout === undefined ? {} : { timeout }),
       killSignal: 'SIGKILL',
       maxBuffer,
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -71,7 +67,12 @@ function git(repository, args, maxBuffer, timeout = gitTimeout) {
 async function fetchReleaseCommit(repository, slug, commit) {
   if (!isReleaseRepository(slug) || typeof commit !== 'string' || !sha1.test(commit)) throw Error();
   await fs.mkdir(repository, { mode: 0o700 });
-  git(repository, ['init', '--bare', '--template=', '--object-format=sha1'], 1024 * 1024);
+  git(
+    repository,
+    ['init', '--bare', '--template=', '--object-format=sha1'],
+    1024 * 1024,
+    gitTimeout,
+  );
   git(
     repository,
     [

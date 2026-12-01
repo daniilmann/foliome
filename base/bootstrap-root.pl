@@ -113,7 +113,7 @@ sub assemble {
     '-c', 'core.hooksPath=/dev/null', '-c', 'protocol.allow=never',
     '-c', 'protocol.https.allow=always', '-c', 'credential.helper=',
     '-c', 'http.followRedirects=false', '-c', 'http.sslVerify=true', '-c', 'http.proxy=',
-    '-c', 'http.lowSpeedLimit=1024', '-c', 'http.lowSpeedTime=15', '-c', 'fetch.fsckObjects=true');
+    '-c', 'fetch.fsckObjects=true');
   mkdir($new, 0700) or refuse();
   {
     local %ENV = (PATH => '/usr/bin:/bin', HOME => '/dev/null', LC_ALL => 'C',
@@ -155,8 +155,7 @@ sub assemble {
       $runtime->{sha256} =~ /\A[a-f0-9]{64}\z/ or refuse();
     my $version = $runtime->{version};
     my $archive = "$scratch/node.tar.gz";
-    command('/usr/bin/curl', '-q', '--proto', '=https', '--max-time', '120',
-      '--connect-timeout', '15', '--max-filesize', '134217728', '--fail', '--silent',
+    command('/usr/bin/curl', '-q', '--proto', '=https', '--max-filesize', '134217728', '--fail', '--silent',
       '--output', $archive, "https://nodejs.org/dist/v$version/node-v$version-darwin-arm64.tar.gz");
     sha256_file($archive, 134217728) eq $runtime->{sha256} or refuse();
     my $member = "node-v$version-darwin-arm64/bin/node";
@@ -344,13 +343,11 @@ my $bytes;
   local %ENV = (PATH => '/usr/bin:/bin', HOME => '/dev/null', LC_ALL => 'C',
     GIT_CONFIG_NOSYSTEM => '1', GIT_CONFIG_GLOBAL => '/dev/null',
     GIT_TERMINAL_PROMPT => '0', GIT_ALLOW_PROTOCOL => 'https');
-  local $SIG{ALRM} = sub { refuse(); };
-  alarm 120;
   my @git = ('/usr/bin/git', '--no-optional-locks', '--no-replace-objects', '-C', $scratch,
     '-c', 'core.hooksPath=/dev/null', '-c', 'protocol.allow=never',
     '-c', 'protocol.https.allow=always', '-c', 'credential.helper=',
     '-c', 'http.followRedirects=false', '-c', 'http.sslVerify=true', '-c', 'http.proxy=',
-    '-c', 'http.lowSpeedLimit=1024', '-c', 'http.lowSpeedTime=15', '-c', 'fetch.fsckObjects=true');
+    '-c', 'fetch.fsckObjects=true');
   system(@git, 'init', '--quiet', '--bare', '--template=', '--object-format=sha1') == 0 or refuse();
   system(@git, 'fetch', '--quiet', '--no-tags', '--depth=1', '--no-recurse-submodules',
     '--no-auto-maintenance', '--no-write-fetch-head', '--',
@@ -363,7 +360,6 @@ my $bytes;
   my $blob = $1;
   $bytes = capture(131072, @git, 'cat-file', 'blob', $blob);
   sha1_hex('blob ' . length($bytes) . "\0" . $bytes) eq $blob or refuse();
-  alarm 0;
 }
 remove_tree($scratch, { safe => 1 });
 !lstat($scratch) && $!{ENOENT} or refuse();
