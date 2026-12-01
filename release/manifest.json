@@ -1,6 +1,6 @@
 {
   "schema": "foliome-release/1",
-  "version": "1.0.5",
+  "version": "1.0.6",
   "node": {
     "version": "26.13.1",
     "sha256": "aec2514ea1ceb2ba52455e9ec65986f6749a06dd759e5db2a72e6889668c9735"
@@ -18,5 +18,5 @@
   "securityNarrowing": null,
   "rootChange": false,
   "baseChange": true,
-  "notesRu": "Обновлён lock-файл зависимостей разработки; на работу владельца это не влияет."
+  "notesRu": "На загрузку официального архива Codex при установке на Mac отводится до двух минут."
 }

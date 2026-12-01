@@ -24,7 +24,7 @@ const jsonLimit = 8 * 1024 * 1024;
 // The canonical npm package document includes publication times for every version.
 const registryLimit = 32 * 1024 * 1024;
 const archiveLimit = 256 * 1024 * 1024;
-const timeout = 30000;
+const timeout = 30_000;
 
 function isReleaseRepository(value) {
   return (
@@ -42,7 +42,7 @@ function canonicalUrl(value, host) {
   return url;
 }
 
-async function fetchBounded(url, limit) {
+async function fetchBounded(url, limit, timeout) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeout);
   try {
@@ -93,8 +93,8 @@ async function fetchBounded(url, limit) {
   }
 }
 
-async function request(transport, url, limit) {
-  const response = await transport(url, limit);
+async function request(transport, url, limit, requestTimeout = timeout) {
+  const response = await transport(url, limit, requestTimeout);
   if (
     !response ||
     !Number.isInteger(response.status) ||
@@ -273,7 +273,7 @@ async function readReleaseOrigin(input) {
     const redirect = await request(transport, codexUrl, jsonLimit);
     if (redirect.status !== 302 || typeof redirect.headers.location !== 'string') throw Error();
     canonicalUrl(redirect.headers.location, 'release-assets.githubusercontent.com');
-    const archive = await request(transport, redirect.headers.location, archiveLimit);
+    const archive = await request(transport, redirect.headers.location, archiveLimit, 120_000);
     if (archive.status !== 200 || archive.body.length === 0) throw Error();
     // Installed code binds these observations to the independently read Git bytes.
     const observations = {
