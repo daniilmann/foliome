@@ -7,7 +7,13 @@ const os = require('node:os');
 const path = require('node:path');
 const { exclusive } = require('./activation-state.js');
 const { installationJournal, stat, syncDirectory } = require('./install-transaction.js');
-const { dirMode, fileMode, requireAcl, rootParents } = require('./install-platform.js');
+const {
+  dirMode,
+  fileMode,
+  hasCleanInstallerEnvironment,
+  requireAcl,
+  rootParents,
+} = require('./install-platform.js');
 const {
   initialProofSha256,
   keySetSha256,
@@ -338,6 +344,7 @@ function signIn(data, sha) {
 }
 
 async function main() {
+  if (!hasCleanInstallerEnvironment()) throw Error('owner-boundary');
   const [mode, sha, input] = process.argv.slice(2);
   const owner = os.userInfo();
   if (
@@ -349,7 +356,6 @@ async function main() {
     process.execPath !== path.join(__dirname, 'node') ||
     process.execArgv.join(' ') !== '--disable-sigusr1' ||
     process.cwd() !== '/' ||
-    Object.keys(process.env).length ||
     uid < 501 ||
     process.geteuid() !== uid ||
     owner.uid !== uid ||

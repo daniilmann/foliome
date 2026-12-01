@@ -26,7 +26,7 @@ const {
 } = require('./launcher.js');
 const { installationJournal, stat, syncDirectory } = require('./install-transaction.js');
 const { isReleaseNewer, readInstallationRelease } = require('./installation-release.js');
-const { requireAcl } = require('./install-platform.js');
+const { hasCleanInstallerEnvironment, requireAcl } = require('./install-platform.js');
 
 const root = '/Library/Application Support/Foliome';
 const shaPattern = /^[a-f0-9]{40}$/;
@@ -516,6 +516,7 @@ async function ownerActivation(mode, paths) {
 }
 
 async function main() {
+  if (!hasCleanInstallerEnvironment()) throw Error('owner-boundary');
   const [mode, sha] = process.argv.slice(2);
   const user = os.userInfo();
   if (
@@ -533,7 +534,6 @@ async function main() {
       'recover-activation',
     ].includes(mode) ||
     !shaPattern.test(sha) ||
-    Object.keys(process.env).length ||
     !uid ||
     process.geteuid() !== uid ||
     user.uid !== uid ||

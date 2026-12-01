@@ -216,23 +216,7 @@ async function installedMain() {
   const entry = path.join(base, 'install-root.js');
   const node = path.join(base, 'node');
   const [sha, mode] = process.argv.slice(2);
-  if (
-    process.platform === 'darwin' &&
-    process.arch === 'arm64' &&
-    process.getuid() === 0 &&
-    process.geteuid() === 0 &&
-    process.getgid() === 0 &&
-    process.getegid() === 0 &&
-    process.argv.length === 3 &&
-    /^[a-f0-9]{40}$/.test(sha) &&
-    !Object.keys(process.env).length &&
-    !process.execArgv.length &&
-    process.cwd() === '/' &&
-    process.execPath === node &&
-    process.argv[1] === entry &&
-    __filename === entry
-  )
-    process.execve(node, [node, '--disable-sigusr1', entry, sha], {});
+  const restart = process.argv.length === 3 && process.execArgv.length === 0;
   if (
     process.platform !== 'darwin' ||
     process.arch !== 'arm64' ||
@@ -242,15 +226,13 @@ async function installedMain() {
     process.getegid() !== 0 ||
     (process.argv.length !== 3 && (process.argv.length !== 4 || mode !== '--initial')) ||
     !/^[a-f0-9]{40}$/.test(sha) ||
-    Object.keys(process.env).length !== 0 ||
-    process.execArgv.join(' ') !== '--disable-sigusr1' ||
+    (!restart && process.execArgv.join(' ') !== '--disable-sigusr1') ||
     process.cwd() !== '/' ||
     process.execPath !== node ||
     process.argv[1] !== entry ||
     __filename !== entry
   )
     throw Error('boundary-entry');
-  process.umask(0o077);
   async function trusted(file, mode, directory) {
     const s = await fs.lstat(file);
     if (
@@ -269,16 +251,23 @@ async function installedMain() {
   for (const dir of ['/', '/Library', '/Library/Application Support'])
     await trusted(dir, undefined, true);
   for (const dir of [system, base]) await trusted(dir, 0o755, true);
+  // Verify the guard's local modules before loading either as root.
+  await trusted(path.join(base, 'install-platform.js'), 0o644, false);
+  await trusted(path.join(base, 'install-transaction.js'), 0o644, false);
+  const { hasCleanInstallerEnvironment } = require('./install-platform.js');
+  const cleanEnvironment = hasCleanInstallerEnvironment();
+  if (restart && cleanEnvironment)
+    process.execve(node, [node, '--disable-sigusr1', entry, sha], {});
+  if (!cleanEnvironment) throw Error('boundary-entry');
+  process.umask(0o077);
   for (const name of [
     'activation-state.js',
     'first-install.js',
     'installation-release.js',
     'installed-config.ts',
     'install-owner.js',
-    'install-platform.js',
     'install-production.js',
     'install-root.js',
-    'install-transaction.js',
     'launcher.js',
     'publisher-verification.js',
     'read-release-file.pl',

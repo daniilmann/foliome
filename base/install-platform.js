@@ -45,6 +45,12 @@ const programs = new Set([
   path.join(base, 'node'),
 ]);
 
+function hasCleanInstallerEnvironment() {
+  // macOS can supply this key even when the installer starts with env -i.
+  if (process.platform === 'darwin') delete process.env.__CF_USER_TEXT_ENCODING;
+  return Object.keys(process.env).length === 0;
+}
+
 /** @typedef {{input?: Buffer | string, limit?: number, timeout?: number, uid?: number,
  *             gid?: number, absent?: number, denied?: RegExp, quiet?: boolean}} RunOptions */
 /** @param {string} program @param {string[]} args @param {RunOptions} [options]
@@ -930,6 +936,7 @@ module.exports = {
   executorInstaller,
   fileMode,
   guidPattern,
+  hasCleanInstallerEnvironment,
   hostFile,
   lintProfiles,
   loadPf,
