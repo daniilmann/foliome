@@ -125,7 +125,7 @@ test('отклоняет повреждённые результаты PF', () =
 });
 
 // B seam: checkLiveBoundary(key, agent, owner, { output, livePfPolicy, probeAsOwner }).
-// B child entry: trusted base/node runs base/pf-probe.js without shell or dynamic arguments.
+// B child entry: trusted base/node runs base/install-platform.js pf-probe without a shell.
 test('установочная проба исполняется дочерним процессом от owner и сообщает busy', async () => {
   const { spawn } = require('node:child_process') as typeof import('node:child_process');
   const net = require('node:net') as typeof import('node:net');
@@ -148,18 +148,22 @@ test('установочная проба исполняется дочерни�
     ) => {
       calls++;
       assert.equal(program, path.join(base, 'node'));
-      assert.deepEqual(args, [path.join(base, 'pf-probe.js')]);
+      assert.deepEqual(args, [path.join(base, 'install-platform.js'), 'pf-probe']);
       assert.equal(options.uid, owner.uid);
       assert.equal(options.gid, owner.gid);
       assert.equal(options.denied, undefined, 'run must use its empty environment');
       // Substitute only the trusted installation paths; run the actual child entry in this checkout.
-      const child = spawn(process.execPath, [path.resolve('base/pf-probe.js')], {
-        cwd: '/',
-        env: {},
-        uid: options.uid,
-        gid: options.gid,
-        stdio: ['ignore', 'pipe', 'pipe'],
-      });
+      const child = spawn(
+        process.execPath,
+        [path.resolve('base/install-platform.js'), 'pf-probe'],
+        {
+          cwd: '/',
+          env: {},
+          uid: options.uid,
+          gid: options.gid,
+          stdio: ['ignore', 'pipe', 'pipe'],
+        },
+      );
       const chunks: Buffer[] = [];
       child.stdout.on('data', (chunk: Buffer) => chunks.push(chunk));
       const code = await new Promise<number | null>((resolve, reject) => {
