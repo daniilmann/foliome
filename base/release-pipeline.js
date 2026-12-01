@@ -244,6 +244,7 @@ async function compose(input, checkBoundary, provideArtifacts, beforeStage = () 
       sha: input.commit,
       now: input.now,
       transport: input.transport,
+      readArchive: input.readArchive,
       initial: input.initial,
       productionErrors: input.productionErrors,
       verifyBase: (observed) => {
@@ -381,12 +382,19 @@ async function stageRelease(input) {
   }
 }
 
-async function publisherArtifacts({ manifest, registry, codexBytes }, scratchRoot) {
+async function publisherArtifacts(
+  { manifest, registry, codexBytes },
+  scratchRoot,
+  readArchive,
+  readNode,
+) {
   const signature = registryReleaseSignature(registry.metadata);
   const { node, nodeArchive, playwright } = await readReleaseArchives(
     manifest.node.version,
     manifest.playwrightCore.version,
     registry.metadata.dist.tarball,
+    readArchive,
+    readNode,
   );
   const archives = [
     {
@@ -442,7 +450,7 @@ async function publisherArtifacts({ manifest, registry, codexBytes }, scratchRoo
 // The installed caller supplies its policy and state separately from the selected SHA.
 // Initial mode receives the exact locally approved commit and observes its version from Git.
 // Administrative mode observes boundary bytes for the installer to authorize separately.
-async function stageReleaseFromOrigin(selection, installed) {
+async function stageReleaseFromOrigin(selection, installed, readers = {}) {
   let scratch;
   const removeScratch = async () => {
     await fs.rm(scratch, { recursive: true, force: true });
@@ -507,10 +515,11 @@ async function stageReleaseFromOrigin(selection, installed) {
         version,
         initial: mode === 'initial',
         productionErrors,
+        readArchive: readers.readArchive,
         now: new Date().toISOString(),
       },
       (tree, manifest) => mode !== 'update' || matchingBoundary(tree, manifest, boundary),
-      (observed) => publisherArtifacts(observed, scratch),
+      (observed) => publisherArtifacts(observed, scratch, readers.readArchive, readers.readNode),
       removeScratch,
     );
   } catch (error) {

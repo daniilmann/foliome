@@ -267,11 +267,20 @@ async function readReleaseOrigin(input) {
       current - published < 30 * 86400000
     )
       throw Error();
-    const redirect = await request(transport, codexUrl, jsonLimit);
-    if (redirect.status !== 302 || typeof redirect.headers.location !== 'string') throw Error();
-    canonicalUrl(redirect.headers.location, 'release-assets.githubusercontent.com');
-    const archive = await request(transport, redirect.headers.location, archiveLimit);
-    if (archive.status !== 200 || archive.body.length === 0) throw Error();
+    let codexBytes;
+    if (input.readArchive !== undefined) {
+      if (typeof input.readArchive !== 'function') throw Error();
+      codexBytes = await input.readArchive('codex', archiveLimit);
+      if (!Buffer.isBuffer(codexBytes) || !codexBytes.length || codexBytes.length > archiveLimit)
+        throw Error();
+    } else {
+      const redirect = await request(transport, codexUrl, jsonLimit);
+      if (redirect.status !== 302 || typeof redirect.headers.location !== 'string') throw Error();
+      canonicalUrl(redirect.headers.location, 'release-assets.githubusercontent.com');
+      const archive = await request(transport, redirect.headers.location, archiveLimit);
+      if (archive.status !== 200 || archive.body.length === 0) throw Error();
+      codexBytes = archive.body;
+    }
     // Installed code binds these observations to the independently read Git bytes.
     const observations = {
       sha,
@@ -295,7 +304,7 @@ async function readReleaseOrigin(input) {
         now,
         publishedAgeDays: (current - published) / 86400000,
       },
-      codexBytes: archive.body,
+      codexBytes,
     };
     if ((await verifyBase(observations)) !== true) throw Error();
     return { ok: true, sha, version };
@@ -320,16 +329,32 @@ function playwrightArchiveUrl(version) {
   return `https://registry.npmjs.org/playwright-core/-/playwright-core-${version}.tgz`;
 }
 
-async function readReleaseArchives(nodeVersion, playwrightVersion, observedTarball) {
+async function readReleaseArchives(
+  nodeVersion,
+  playwrightVersion,
+  observedTarball,
+  readArchive,
+  readNode,
+) {
   if (typeof nodeVersion !== 'string' || !/^26\.13\.(0|[1-9]\d*)$/.test(nodeVersion)) throw Error();
   const playwrightUrl = playwrightArchiveUrl(playwrightVersion);
   if (observedTarball !== playwrightUrl) throw Error();
   const nodeArchive = `node-v${nodeVersion}-darwin-arm64.tar.gz`;
-  const node = await readReleaseArchive(
-    `https://nodejs.org/dist/v${nodeVersion}/${nodeArchive}`,
-    128 * 1024 * 1024,
-  );
-  const playwright = await readReleaseArchive(playwrightUrl, 32 * 1024 * 1024);
+  async function local(reader, name, limit) {
+    const bytes = await reader(name, limit);
+    if (!Buffer.isBuffer(bytes) || !bytes.length || bytes.length > limit) throw Error();
+    return bytes;
+  }
+  const node =
+    readArchive || readNode
+      ? await local(readArchive || readNode, 'node', 128 * 1024 * 1024)
+      : await readReleaseArchive(
+          `https://nodejs.org/dist/v${nodeVersion}/${nodeArchive}`,
+          128 * 1024 * 1024,
+        );
+  const playwright = readArchive
+    ? await local(readArchive, 'playwrightCore', 32 * 1024 * 1024)
+    : await readReleaseArchive(playwrightUrl, 32 * 1024 * 1024);
   return { node, nodeArchive, playwright };
 }
 

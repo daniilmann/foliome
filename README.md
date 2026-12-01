@@ -27,12 +27,14 @@ Prepare `~/foliome-first-install.json` in the owner's private home with mode `06
 }
 ```
 
+Optionally prepare `~/foliome-archives` as a private directory (mode `0700`) containing exactly the release archives named `node`, `codex`, and `playwrightCore` (regular files, mode `0600`). If that directory is present, all three must be valid; a missing or invalid member stops installation. If absent, the installer downloads the archives under the owner account. Keep the originals for retries.
+
 Replace `APPROVED_INITIAL_SHA` in the command below. Enter the administrator password at the Terminal prompt. Then open the official device sign-in link shown by Codex and complete sign-in in the browser. The command opens Foliome when sign-in succeeds.
 
 ```sh
 /usr/bin/env -i PATH=/usr/bin:/bin LC_ALL=C HOME=/dev/null \
   GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0 \
-  GIT_ALLOW_PROTOCOL=https /bin/sh -se -- 'APPROVED_INITIAL_SHA' "$HOME/foliome-first-install.json" <<'FOLIOME'
+  GIT_ALLOW_PROTOCOL=https /bin/sh -se -- 'APPROVED_INITIAL_SHA' "$HOME/foliome-first-install.json" "$HOME/foliome-archives" <<'FOLIOME'
 sha=$1
 input=$2
 case "$sha" in *[!0-9a-f]*|'') echo 'Use the approved 40-character SHA.' >&2; exit 1 ;; esac
@@ -42,6 +44,7 @@ cd /
 work=$(/usr/bin/mktemp -d /private/tmp/foliome-first.XXXXXXXX)
 trap '/bin/rm -rf -- "$work"' 0
 trap 'exit 1' HUP INT TERM
+if [ -e "$3" ] || [ -L "$3" ]; then /bin/cp -pR -- "$3" "$work/archives"; fi
 git_object_store() {
   /usr/bin/git --no-optional-locks --no-replace-objects -C "$work" \
     -c core.hooksPath=/dev/null -c protocol.allow=never -c protocol.https.allow=always \

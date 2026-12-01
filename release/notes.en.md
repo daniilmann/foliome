@@ -1,6 +1,6 @@
-# Foliome 1.0.7
+# Foliome 1.0.8
 
-Release downloads have no programmed time limit. Release and archive checks remain in place.
+First installation can reuse a complete private owner archive directory. Otherwise each archive is downloaded once under the owner account. Root independently checks the release and archive bytes. Release downloads have no programmed time limit.
 
 The development dependency lock was updated for the dependency security check.
 

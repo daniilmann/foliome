@@ -105,7 +105,7 @@ sub signed_node {
 }
 
 sub assemble {
-  my ($scratch, $sha, $self, $owner) = @_;
+  my ($scratch, $sha, $self, $owner, $work, $owner_uid) = @_;
   my $new = "$scratch/base";
   my $repo = "$scratch/git";
   mkdir($repo, 0700) or refuse();
@@ -155,8 +155,13 @@ sub assemble {
       $runtime->{sha256} =~ /\A[a-f0-9]{64}\z/ or refuse();
     my $version = $runtime->{version};
     my $archive = "$scratch/node.tar.gz";
-    command('/usr/bin/curl', '-q', '--proto', '=https', '--max-filesize', '134217728', '--fail', '--silent',
-      '--output', $archive, "https://nodejs.org/dist/v$version/node-v$version-darwin-arm64.tar.gz");
+    if ($work) {
+      exclusive_write($archive, capture(134217728, '/usr/bin/perl', "$new/read-release-file.pl",
+        $work, 'archives/node', $owner_uid, '600', '134217728'));
+    } else {
+      command('/usr/bin/curl', '-q', '--proto', '=https', '--max-filesize', '134217728', '--fail', '--silent',
+        '--output', $archive, "https://nodejs.org/dist/v$version/node-v$version-darwin-arm64.tar.gz");
+    }
     sha256_file($archive, 134217728) eq $runtime->{sha256} or refuse();
     my $member = "node-v$version-darwin-arm64/bin/node";
     my $contents = capture(4096, '/usr/bin/tar', '-tvzf', $archive, '--', $member);
@@ -172,10 +177,10 @@ sub assemble {
 }
 
 sub boot {
-  my ($sha, $installed) = @_;
+  my ($sha, $installed, $work, $owner_uid) = @_;
   my $scratch = tempdir('.bootstrap-XXXXXXXX', DIR => $root, CLEANUP => 1);
   info($scratch, 0700, 1);
-  my $new = assemble($scratch, $sha, file_bytes($0, 131072), 0);
+  my $new = assemble($scratch, $sha, file_bytes($0, 131072), 0, $work, $owner_uid);
   if ($installed) {
     info($base, 0755, 1);
     for my $name (@modules, values(%domain), 'node', 'node.sha256') {
@@ -191,13 +196,24 @@ sub boot {
 }
 
 sub root_main {
-  my ($sha, $mode) = @ARGV;
-  my $initial = @ARGV == 2 && $mode eq '--initial';
+  my ($sha, $mode, $work) = @ARGV;
+  my $initial = @ARGV == 3 && $mode eq '--initial';
   my ($real_group) = split ' ', $(;
   my ($effective_group) = split ' ', $);
   $^O eq 'darwin' && $< == 0 && $> == 0 && $real_group == 0 && $effective_group == 0 &&
     $0 eq "$root/bootstrap-root.pl" && (@ARGV == 1 || $initial) &&
     $sha =~ /\A[a-f0-9]{40}\z/ && !keys(%ENV) or refuse();
+  my $owner_uid;
+  if ($initial) {
+    $work =~ m{\A/private/tmp/foliome-first\.[A-Za-z0-9]{8}\z} or refuse();
+    my @console = lstat('/dev/console');
+    @console && -c _ && $console[4] >= 501 or refuse();
+    $owner_uid = $console[4];
+    my $name = getpwuid($owner_uid);
+    defined($name) && $name ne 'dev' && $name ne 'executor' or refuse();
+    my @work_stat = lstat($work);
+    @work_stat && -d _ && $work_stat[4] == $owner_uid && ($work_stat[2] & 07777) == 0700 or refuse();
+  }
   umask 0077;
   chdir '/' or refuse();
   opendir(my $fds, '/dev/fd') or exit 1;
@@ -241,7 +257,7 @@ sub root_main {
   my $installed = lstat($base);
   $installed || $!{ENOENT} or refuse();
   if ($initial) {
-    boot($sha, $installed);
+    boot($sha, $installed, $work, $owner_uid);
   } else {
     $installed or refuse();
   }
@@ -287,9 +303,15 @@ use File::Temp qw(tempdir tempfile);
 use IO::Handle ();
 
 sub refuse { die "install-provision: approved release, checks or keys differ\n"; }
-my ($sha, $proof) = @ARGV;
-$^O eq 'darwin' && $< == 0 && $> == 0 && @ARGV == 2 && !keys(%ENV) &&
-  $sha =~ /\A[a-f0-9]{40}\z/ && $proof =~ /\A[a-f0-9]{64}\z/ or refuse();
+my ($sha, $proof, $work) = @ARGV;
+$^O eq 'darwin' && $< == 0 && $> == 0 && @ARGV == 3 && !keys(%ENV) &&
+  $work =~ m{\A/private/tmp/foliome-first\.[A-Za-z0-9]{8}\z} && $sha =~ /\A[a-f0-9]{40}\z/ && $proof =~ /\A[a-f0-9]{64}\z/ or refuse();
+my @console = lstat('/dev/console');
+@console && -c _ && $console[4] >= 501 or refuse();
+my $name = getpwuid($console[4]);
+defined($name) && $name ne 'dev' && $name ne 'executor' or refuse();
+my @work_stat = lstat($work);
+@work_stat && -d _ && $work_stat[4] == $console[4] && ($work_stat[2] & 07777) == 0700 or refuse();
 chdir '/' or refuse();
 umask 0077;
 
@@ -441,7 +463,7 @@ if (!matches($approval, 0600, $stamp)) {
 }
 publish($entry, 0644, $bytes) unless $exists;
 close($lock) or refuse();
-exec('/usr/bin/perl', $entry, $sha, '--initial') or refuse();
+exec('/usr/bin/perl', $entry, $sha, '--initial', $work) or refuse();
 PROVISION
 
 sub owner_main {
@@ -455,15 +477,23 @@ sub owner_main {
   @console && -c _ && $console[4] == $< or refuse();
   umask 0077;
   chdir '/' or refuse();
+  my $provided = lstat("$work/archives");
+  if (!$provided) {
+    $!{ENOENT} or refuse();
+    mkdir("$work/archives", 0700) or refuse();
+    command('/usr/bin/curl', '-q', '--proto', '=https', '--max-filesize', '134217728', '--fail', '--silent',
+      '--output', "$work/archives/node", 'https://nodejs.org/dist/v26.13.1/node-v26.13.1-darwin-arm64.tar.gz');
+    chmod(0600, "$work/archives/node") == 1 or refuse();
+  }
   my $self = file_bytes($0, 131072);
   my $scratch = tempdir('loader-XXXXXXXX', DIR => $work, CLEANUP => 1);
-  my $runtime = assemble($scratch, $sha, $self, 1);
+  my $runtime = assemble($scratch, $sha, $self, 1, $work, $<);
   my @owner = ('/usr/bin/env', '-i', "$runtime/node", '--disable-sigusr1', "$runtime/first-install.js");
-  my $proof = capture(65, @owner, 'stage', $sha, $input);
+  my $proof = capture(65, @owner, 'stage', $sha, $input, $work, ($provided ? 'provided' : 'download'));
   $proof =~ /\A([a-f0-9]{64})\n\z/ or refuse();
   $proof = $1;
   command('/usr/bin/sudo', '--', '/usr/bin/env', '-i',
-    '/usr/bin/perl', '-e', $provision, '--', $sha, $proof);
+    '/usr/bin/perl', '-e', $provision, '--', $sha, $proof, $work);
   command(@owner, 'finish', $sha, $input);
   print "Foliome is ready.\n";
 }

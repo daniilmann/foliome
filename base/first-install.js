@@ -218,7 +218,7 @@ async function publishStage(parent, evidence, keys) {
   }
 }
 
-async function stageInstall(data, sha, dev, current) {
+async function stageInstall(data, sha, dev, current, work, provided) {
   const keyDir = path.join(data, 'ssh');
   const stageParent = path.join(data, 'install-staging');
   await privateDirectory(keyDir, true);
@@ -240,6 +240,21 @@ async function stageInstall(data, sha, dev, current) {
           stagingRoot: scratch,
           scratchRoot: scratch,
           policy: releasePolicy('0.0.0', current),
+        },
+        {
+          [provided ? 'readArchive' : 'readNode']: (name, limit) =>
+            execFileSync(
+              '/usr/bin/perl',
+              [
+                path.join(__dirname, 'read-release-file.pl'),
+                work,
+                'archives/' + name,
+                String(uid),
+                '600',
+                String(limit),
+              ],
+              { cwd: '/', env: {}, maxBuffer: limit },
+            ),
         },
       );
       if (
@@ -345,14 +360,18 @@ function signIn(data, sha) {
 
 async function main() {
   if (!hasCleanInstallerEnvironment()) throw Error('owner-boundary');
-  const [mode, sha, input] = process.argv.slice(2);
+  const [mode, sha, input, work, sourceMode] = process.argv.slice(2);
   const owner = os.userInfo();
   if (
     process.platform !== 'darwin' ||
     process.arch !== 'arm64' ||
     !['stage', 'finish'].includes(mode) ||
     !shaPattern.test(sha) ||
-    process.argv.length !== 5 ||
+    (mode === 'stage'
+      ? process.argv.length !== 7 ||
+        !/^\/private\/tmp\/foliome-first\.[A-Za-z0-9]{8}$/.test(work) ||
+        !['provided', 'download'].includes(sourceMode)
+      : process.argv.length !== 5) ||
     process.execPath !== path.join(__dirname, 'node') ||
     process.execArgv.join(' ') !== '--disable-sigusr1' ||
     process.cwd() !== '/' ||
@@ -389,7 +408,8 @@ async function main() {
   }
   if (current && (current.ownerUid !== uid || current.initialSha !== sha || current.sha !== sha))
     throw Error('owner-approval');
-  if (mode === 'stage') return stageInstall(data, sha, dev, current);
+  if (mode === 'stage')
+    return stageInstall(data, sha, dev, current, work, sourceMode === 'provided');
   if (!current) throw Error('owner-approval');
   await initializeConfig(data, source, current.executorUid);
   if (!signIn(data, sha)) throw Error('owner-sign-in');

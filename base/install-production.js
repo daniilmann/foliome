@@ -91,6 +91,9 @@ async function trustedFile(file, mode) {
 
 async function observe(sha, current, scratch, owner, initialInstall, handoff) {
   const selectedVersion = handoff?.kind === 'update' ? handoff.fromVersion : '0.0.0';
+  const prefix = 'Library/Application Support/Foliome/data/install-staging/' + sha + '/';
+  const get = (relative, mode, limit) =>
+    readOwnerStage(owner.home, owner.uid, prefix + relative, mode, limit);
   const evidence = await stageReleaseFromOrigin(
     { commit: sha, version: handoff?.version },
     {
@@ -101,6 +104,9 @@ async function observe(sha, current, scratch, owner, initialInstall, handoff) {
       policy: releasePolicy(selectedVersion, current),
       productionErrors: true,
     },
+    initialInstall
+      ? { readArchive: (name, limit) => get('.release-artifacts/' + name, 0o600, limit) }
+      : {},
   );
   if (!evidence.ok || evidence.sha !== sha) throw Error(evidence.code ?? 'release-verification');
   if (handoff && !sameWorkflow(evidence.workflow, handoff.workflow))
@@ -113,9 +119,6 @@ async function observe(sha, current, scratch, owner, initialInstall, handoff) {
   )
     throw Error('release-verification');
 
-  const prefix = 'Library/Application Support/Foliome/data/install-staging/' + sha + '/';
-  const get = (relative, mode, limit) =>
-    readOwnerStage(owner.home, owner.uid, prefix + relative, mode, limit);
   const accepted = await fs.mkdtemp(path.join(scratch, 'accepted-'));
   const replacesBase = await compareBase(evidence.tree);
   for (const { path: relative, sha256: expected, mode } of evidence.tree) {
@@ -130,8 +133,8 @@ async function observe(sha, current, scratch, owner, initialInstall, handoff) {
   await fs.mkdir(path.join(accepted, '.release-artifacts'), { mode: 0o700 });
   for (const name of packages) {
     const relative = '.release-artifacts/' + name;
-    const bytes = await get(relative, 0o600, maxArtifact);
     const observedBytes = await fs.readFile(path.join(evidence.stagingDir, relative));
+    const bytes = initialInstall ? observedBytes : await get(relative, 0o600, maxArtifact);
     if (!bytes.equals(observedBytes)) throw Error('release-stage');
     await fs.writeFile(path.join(accepted, relative), bytes, { flag: 'wx', mode: 0o600 });
   }
