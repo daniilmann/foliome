@@ -115,10 +115,12 @@ for (const candidate of candidates) {
       assert.equal(typeof canary, 'function', 'B: export the existing canary function');
       let result: unknown;
       let rejected = false;
+      let rejection: unknown;
       try {
         result = await (canary as () => Promise<unknown>)();
-      } catch {
+      } catch (error) {
         rejected = true;
+        rejection = error;
       }
 
       if (scenario === 'refused') {
@@ -143,9 +145,11 @@ for (const candidate of candidates) {
       }
       if (candidate.installer) {
         assert.equal(rejected, scenario !== 'refused');
+        if (scenario === 'in-use') assert.equal((rejection as Error).message, 'boundary-pf-busy');
       } else {
         assert.equal(rejected, false);
         assert.equal(result === 'refused', scenario === 'refused');
+        if (scenario === 'in-use') assert.equal(result, 'busy');
       }
     });
   }

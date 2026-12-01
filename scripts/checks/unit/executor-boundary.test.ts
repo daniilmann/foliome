@@ -104,3 +104,22 @@ test('разрешает фиксированный запуск только п
   assert.deepEqual(failure, { ok: false, code: 'executor-launch' });
   assert.doesNotMatch(JSON.stringify(failure), /synthetic-private-error/);
 });
+
+test('занятый порт запрещает запуск SSH с отдельной причиной', async () => {
+  const { startExecutor } = await import('../../../core/adapters/executor/start.ts');
+  let runs = 0;
+  const result = await startExecutor(
+    {
+      permissions: async () => true,
+      adminGroup: async () => true,
+      pfCanary: async () => 'busy',
+      run: async () => {
+        runs++;
+        return 0;
+      },
+    },
+    { sshConfigPath: '/synthetic/owned/ssh_config' },
+  );
+  assert.deepEqual(result, { ok: false, code: 'boundary-pf-busy' });
+  assert.equal(runs, 0);
+});
