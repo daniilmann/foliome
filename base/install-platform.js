@@ -833,6 +833,78 @@ async function pfSnapshot() {
   };
 }
 
+/** @param {string} cidr */
+function canonicalCidr(cidr) {
+  const parts = cidr.split('/');
+  if (parts.length !== 2 || !/^\d+$/.test(parts[1])) return null;
+  const family = net.isIP(parts[0]);
+  const prefix = Number(parts[1]);
+  if (!family || prefix > (family === 4 ? 32 : 128)) return null;
+  try {
+    const address =
+      family === 6 ? new URL(`http://[${parts[0]}]/`).hostname.slice(1, -1) : parts[0];
+    return `${address}/${prefix}`;
+  } catch {
+    return null;
+  }
+}
+
+/** @param {unknown} expected @param {any} live */
+function verifyPfRules(expected, live) {
+  if (
+    typeof expected !== 'string' ||
+    !live ||
+    live.enabled !== true ||
+    typeof live.rules !== 'string' ||
+    !live.tables ||
+    typeof live.tables !== 'object' ||
+    Array.isArray(live.tables)
+  )
+    return false;
+  const lines = expected.trim().split('\n');
+  const tables = new Map();
+  while (lines[0]?.startsWith('table ')) {
+    const match = /^table <([a-zA-Z0-9_]+)> const \{ (.*?) \}$/.exec(lines.shift() ?? '');
+    if (!match || tables.has(match[1])) return false;
+    const members = match[2].split(/[\s,]+/).map(canonicalCidr);
+    if (members.some((item) => item === null) || new Set(members).size !== members.length)
+      return false;
+    tables.set(match[1], members.sort());
+  }
+  if (!tables.size || !lines.length || lines.join('\n') !== live.rules.trim()) return false;
+  if (Object.keys(live.tables).length !== tables.size) return false;
+  for (const [name, members] of tables) {
+    const actual = live.tables[name];
+    if (!Array.isArray(actual) || actual.some((item) => typeof item !== 'string')) return false;
+    const normalized = actual.map(canonicalCidr);
+    if (
+      normalized.some((item) => item === null) ||
+      normalized.sort().join(',') !== members.join(',')
+    )
+      return false;
+  }
+  return true;
+}
+
+async function livePfPolicy() {
+  const snapshot = await pfSnapshot();
+  const siblings = await output('/sbin/pfctl', ['-a', 'com.apple', '-s', 'Anchors']);
+  if (!siblings.split('\n').some((name) => name === 'foliome' || name === anchor))
+    throw Error('boundary-pf');
+  const children = await output('/sbin/pfctl', ['-a', anchor, '-s', 'Anchors']);
+  if (children) throw Error('boundary-pf');
+  if (await output('/sbin/pfctl', ['-a', anchor, '-s', 'nat'])) throw Error('boundary-pf');
+  const listing = await output('/sbin/pfctl', ['-v', '-a', anchor, '-s', 'Tables']);
+  const tables = {};
+  for (const line of listing ? listing.split('\n') : []) {
+    const match = /^c-a-r-\s+([a-zA-Z0-9_]+)$/.exec(line.trim());
+    if (!match || Object.hasOwn(tables, match[1])) throw Error('boundary-pf');
+    const entries = await output('/sbin/pfctl', ['-a', anchor, '-t', match[1], '-T', 'show']);
+    tables[match[1]] = entries ? entries.split('\n').map((entry) => entry.trim()) : [];
+  }
+  return { ...snapshot, tables };
+}
+
 /** @param {string} file @param {boolean} enabled */
 async function loadPf(file, enabled) {
   await run('/sbin/pfctl', ['-a', anchor, '-f', file]);
@@ -875,7 +947,7 @@ async function canary() {
       resolve(result);
     };
     const timer = setTimeout(() => finish('timeout'), 1000);
-    server.on('error', () => finish('unavailable'));
+    server.on('error', (error) => finish(error.code === 'EADDRINUSE' ? 'busy' : 'unavailable'));
     try {
       server.listen({ host: '127.0.0.1', port: 49151, exclusive: true }, () => {
         if (done || !server.listening) return finish('unavailable');
@@ -895,19 +967,20 @@ async function canary() {
     }
   });
   if (result !== 'refused')
-    throw Error(result === 'connected' ? 'boundary-refused' : 'boundary-pf');
+    throw Error(
+      result === 'busy'
+        ? 'boundary-pf-busy'
+        : result === 'connected'
+          ? 'boundary-refused'
+          : 'boundary-pf',
+    );
 }
 
 /** @param {string} key @param {{name: string}} agent */
 async function checkLiveBoundary(key, agent) {
-  const live = await pfSnapshot();
-  if (
-    !live.enabled ||
-    !/^block return-rst in quick on lo0 inet proto tcp from any to 127\.0\.0\.1 port = 49151$/m.test(
-      live.rules,
-    )
-  )
-    throw Error('boundary-refused');
+  const expected = await output('/sbin/pfctl', ['-n', '-v', '-a', anchor, '-f', pfFile]);
+  const live = await livePfPolicy();
+  if (!verifyPfRules(expected, live)) throw Error('boundary-pf');
   await canary();
   const effective = await output('/usr/sbin/sshd', ['-T', '-f', sshMain]);
   const lines = effective.split('\n');
@@ -950,6 +1023,7 @@ module.exports = {
   authorize,
   base,
   canary,
+  verifyPfRules,
   checkLiveBoundary,
   dirMode,
   etcAlias,

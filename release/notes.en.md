@@ -2,6 +2,8 @@
 
 The installer and executor launch now verify the packet filter with a short-lived loopback listener. The check requires a refused connection while that listener is active; a successful connection or an unavailable listener blocks the operation.
 
+The installer also compares the loaded rules and tables with the trusted policy. A busy probe port is reported separately. Verification of the effective network allow and deny policy remains pending an agreed test route.
+
 First installation recognizes the system's exact confirmation that the executor has no sudo access when it exits with status 0 or 1. Permission listings and unexpected responses still fail the check.
 
 First installation can reuse a complete private owner archive directory. Otherwise each archive is downloaded once under the owner account. Root independently checks the release and archive bytes. Release downloads have no programmed time limit.

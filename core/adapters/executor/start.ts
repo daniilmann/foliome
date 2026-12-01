@@ -21,6 +21,7 @@ type Result =
         | 'boundary-permissions'
         | 'boundary-admin'
         | 'boundary-pf'
+        | 'boundary-pf-busy'
         | 'executor-launch';
     };
 export declare const startExecutor: typeof start;
@@ -47,7 +48,9 @@ async function start(ports: Ports, config: { sshConfigPath: string }): Promise<R
     return { ok: false, code: 'boundary-admin' };
   }
   try {
-    if ((await ports.pfCanary()) !== 'refused') return { ok: false, code: 'boundary-pf' };
+    const result = await ports.pfCanary();
+    if (result === 'busy') return { ok: false, code: 'boundary-pf-busy' };
+    if (result !== 'refused') return { ok: false, code: 'boundary-pf' };
   } catch {
     return { ok: false, code: 'boundary-pf' };
   }

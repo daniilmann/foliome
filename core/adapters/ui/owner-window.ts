@@ -462,7 +462,8 @@ async function attach({
       refresh();
     },
     setStatus(value: string) {
-      status = value;
+      status =
+        value === 'boundary-pf-busy' ? 'Порт 49151 занят. Освободите его и повторите.' : value;
       refresh();
     },
   };

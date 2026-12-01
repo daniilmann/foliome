@@ -344,7 +344,9 @@ async function canaryImpl(): Promise<string> {
       resolve(result);
     };
     const timer = setTimeout(() => finish('timeout'), 1000);
-    server.on('error', () => finish('unavailable'));
+    server.on('error', (error: NodeJS.ErrnoException) =>
+      finish(error.code === 'EADDRINUSE' ? 'busy' : 'unavailable'),
+    );
     try {
       server.listen({ host: '127.0.0.1', port: 49151, exclusive: true }, () => {
         if (done || !server.listening) return finish('unavailable');
