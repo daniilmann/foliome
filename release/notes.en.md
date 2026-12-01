@@ -1,4 +1,6 @@
-# Foliome 1.0.10
+# Foliome 1.0.11
+
+This release replaces v1.0.10 for first installation. The v1.0.10 annotated tag is rejected by release verification.
 
 The installer and executor launch now verify the packet filter with a short-lived loopback listener. The check requires a refused connection while that listener is active; a successful connection or an unavailable listener blocks the operation.
 
