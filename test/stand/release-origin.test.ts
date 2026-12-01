@@ -3,7 +3,7 @@ const { test }: typeof import('node:test') = require('node:test');
 
 /* Installed adapter: base/release-origin.js exports async readReleaseOrigin({
  * policy: {repository, workflowId}, version, sha, now, transport, verifyBase
- * }). transport(url, limit) returns {status, headers, body: Buffer}, never follows redirects.
+ * }). transport(url, limit, timeout) returns {status, headers, body: Buffer}, never follows redirects.
  * verifyBase({sha, manifest, codexBytes}) is the installed closed verifier, returning
  * boolean; it is not supplied by the release. Success is {ok:true, sha, version};
  * refusal is {ok:false}. This only observes a candidate; it does not accept or install.
@@ -180,10 +180,38 @@ test('выделяет увеличенный срок только загруз
       limit: jsonLimit,
       timeout: 30_000,
     })),
-    { url: npmUrl, limit: 32 * 1024 * 1024, timeout: 30_000 },
+    { url: npmUrl, limit: 32 * 1024 * 1024, timeout: 120_000 },
     { url: codexUrl, limit: jsonLimit, timeout: 30_000 },
     { url: assetUrl, limit: 256 * 1024 * 1024, timeout: 120_000 },
   ]);
+});
+
+test('ограничивает время загрузки каждого прямого архива двумя минутами', async (t) => {
+  const { readReleaseArchives } = require('../../base/release-origin.js');
+  const nodeUrl = 'https://nodejs.org/dist/v26.13.1/node-v26.13.1-darwin-arm64.tar.gz';
+  const playwrightUrl = 'https://registry.npmjs.org/playwright-core/-/playwright-core-1.64.1.tgz';
+  const urls: string[] = [];
+  const timeouts: number[] = [];
+  const originalSetTimeout = globalThis.setTimeout;
+  t.mock.method(globalThis, 'setTimeout', ((callback: () => void, delay: number) => {
+    timeouts.push(delay);
+    return originalSetTimeout(callback, delay);
+  }) as typeof setTimeout);
+  t.mock.method(globalThis, 'fetch', async (input: string | URL | Request) => {
+    urls.push(String(input));
+    return new Response('synthetic archive');
+  });
+
+  await assert.rejects(readReleaseArchives('26.13.1', '1.64.1', 'https://other.example/archive'));
+  assert.deepEqual(urls, []);
+  const result = await readReleaseArchives('26.13.1', '1.64.1', playwrightUrl);
+  assert.deepEqual(urls, [nodeUrl, playwrightUrl]);
+  assert.deepEqual(result, {
+    node: Buffer.from('synthetic archive'),
+    nodeArchive: 'node-v26.13.1-darwin-arm64.tar.gz',
+    playwright: Buffer.from('synthetic archive'),
+  });
+  assert.deepEqual(timeouts, [120_000, 120_000]);
 });
 
 test('повторяет наблюдение того же тега после завершения CI без ранней проверки издателя', async () => {
