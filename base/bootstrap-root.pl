@@ -343,15 +343,20 @@ my $bytes;
   local %ENV = (PATH => '/usr/bin:/bin', HOME => '/dev/null', LC_ALL => 'C',
     GIT_CONFIG_NOSYSTEM => '1', GIT_CONFIG_GLOBAL => '/dev/null',
     GIT_TERMINAL_PROMPT => '0', GIT_ALLOW_PROTOCOL => 'https');
+  local $SIG{ALRM} = sub { refuse(); };
+  alarm 120;
   my @git = ('/usr/bin/git', '--no-optional-locks', '--no-replace-objects', '-C', $scratch,
     '-c', 'core.hooksPath=/dev/null', '-c', 'protocol.allow=never',
     '-c', 'protocol.https.allow=always', '-c', 'credential.helper=',
     '-c', 'http.followRedirects=false', '-c', 'http.sslVerify=true', '-c', 'http.proxy=',
     '-c', 'fetch.fsckObjects=true');
   system(@git, 'init', '--quiet', '--bare', '--template=', '--object-format=sha1') == 0 or refuse();
+  my $local_budget = alarm(0);
+  $local_budget > 0 or refuse();
   system(@git, 'fetch', '--quiet', '--no-tags', '--depth=1', '--no-recurse-submodules',
     '--no-auto-maintenance', '--no-write-fetch-head', '--',
     'https://github.com/daniilmann/foliome.git', $sha) == 0 or refuse();
+  alarm $local_budget;
   my $commit = capture(1048576, @git, 'cat-file', 'commit', $sha);
   sha1_hex('commit ' . length($commit) . "\0" . $commit) eq $sha or refuse();
   system(@git, 'fsck', '--strict', '--no-reflogs', '--no-dangling', $sha) == 0 or refuse();
@@ -360,6 +365,7 @@ my $bytes;
   my $blob = $1;
   $bytes = capture(131072, @git, 'cat-file', 'blob', $blob);
   sha1_hex('blob ' . length($bytes) . "\0" . $bytes) eq $blob or refuse();
+  alarm 0;
 }
 remove_tree($scratch, { safe => 1 });
 !lstat($scratch) && $!{ENOENT} or refuse();

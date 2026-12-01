@@ -240,11 +240,8 @@ async function stageInstall(data, sha, dev, current) {
           stagingRoot: scratch,
           scratchRoot: scratch,
           policy: releasePolicy('0.0.0', current),
-          productionErrors: true,
         },
       );
-      if (!evidence.ok && ['network', 'network-timeout'].includes(evidence.code))
-        throw Error(`release-${evidence.code}`);
       if (
         !evidence.ok ||
         evidence.sha !== sha ||
@@ -415,7 +412,7 @@ module.exports = { ensureKeyPair, initializeConfig, publishStage, readPrivate };
 if (require.main === module) {
   main().catch((error) => {
     const code =
-      /^(owner-(boundary|input|keys|path|stage|approval|config|sign-in|launch)|release-(verification|network|network-timeout)|busy)$/.test(
+      /^(owner-(boundary|input|keys|path|stage|approval|config|sign-in|launch)|release-verification|busy)$/.test(
         error.message,
       )
         ? error.message
