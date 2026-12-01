@@ -159,18 +159,23 @@ test('полная проверка сетевых эффектов подтве
   );
 });
 
-test('обе нативные формы счётчика подтверждают curl7 и curl28 шлюза', async () => {
-  for (const [code, prefix] of [
-    ['7', ''],
-    ['28', '@4 '],
-  ]) {
+test('обе нативные формы счётчика подтверждают curl28 шлюза', async () => {
+  for (const prefix of ['', '@4 ']) {
     const { calls, run } = fixture({
-      responses: { '503 telnet://192.168.10.1:443': `${code} 000 0.000000 0.000000` },
+      responses: { '503 telnet://192.168.10.1:443': '28 000 0.000000 0.000000' },
       counters: [counter(0, prefix), counter(1, prefix)],
     });
     await effect()(owner, agent, run);
     assert.equal(calls.filter((call) => call.program === '/sbin/pfctl').length, 2);
   }
+});
+
+test('curl7 шлюза отклоняется даже при росте счётчика', async () => {
+  const { run } = fixture({
+    responses: { '503 telnet://192.168.10.1:443': '7 000 0.000000 0.000000' },
+    counters: [counter(0, '@4 '), counter(1, '@4 ')],
+  });
+  await assert.rejects(() => effect()(owner, agent, run), /boundary-pf-effects/);
 });
 
 test('owner и agent используют ограниченные вызовы curl без конфига и прокси', async () => {
