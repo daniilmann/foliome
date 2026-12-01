@@ -25,6 +25,7 @@ const jsonLimit = 8 * 1024 * 1024;
 const registryLimit = 32 * 1024 * 1024;
 const archiveLimit = 256 * 1024 * 1024;
 const timeout = 30_000;
+const largeDownloadTimeout = 120_000;
 
 function isReleaseRepository(value) {
   return (
@@ -107,8 +108,8 @@ async function request(transport, url, limit, requestTimeout = timeout) {
   return response;
 }
 
-async function json(transport, url, limit = jsonLimit) {
-  const response = await request(transport, url, limit);
+async function json(transport, url, limit = jsonLimit, requestTimeout = timeout) {
+  const response = await request(transport, url, limit, requestTimeout);
   if (response.status !== 200) throw Error();
   return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(response.body));
 }
@@ -256,7 +257,12 @@ async function readReleaseOrigin(input) {
       names.add(job.name);
     }
     if (!requiredJobs.every((name) => names.has(name))) throw Error('ci-awaiting');
-    const npm = await json(transport, 'https://registry.npmjs.org/playwright-core', registryLimit);
+    const npm = await json(
+      transport,
+      'https://registry.npmjs.org/playwright-core',
+      registryLimit,
+      largeDownloadTimeout,
+    );
     const packageVersion = npm?.versions?.[playwrightVersion];
     const publishedAt = npm?.time?.[playwrightVersion];
     const published = Date.parse(publishedAt);
@@ -273,7 +279,12 @@ async function readReleaseOrigin(input) {
     const redirect = await request(transport, codexUrl, jsonLimit);
     if (redirect.status !== 302 || typeof redirect.headers.location !== 'string') throw Error();
     canonicalUrl(redirect.headers.location, 'release-assets.githubusercontent.com');
-    const archive = await request(transport, redirect.headers.location, archiveLimit, 120_000);
+    const archive = await request(
+      transport,
+      redirect.headers.location,
+      archiveLimit,
+      largeDownloadTimeout,
+    );
     if (archive.status !== 200 || archive.body.length === 0) throw Error();
     // Installed code binds these observations to the independently read Git bytes.
     const observations = {
@@ -313,7 +324,7 @@ async function readReleaseOrigin(input) {
 }
 
 async function readReleaseArchive(url, limit) {
-  const response = await request(fetchBounded, url, limit);
+  const response = await request(fetchBounded, url, limit, largeDownloadTimeout);
   if (response.status !== 200 || !response.body.length) throw Error();
   return response.body;
 }

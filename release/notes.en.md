@@ -1,6 +1,6 @@
-# Foliome 1.0.6
+# Foliome 1.0.7
 
-First installation on Mac allows up to two minutes to download the official Codex archive.
+First installation allows up to 120 seconds for large downloads. Release and archive checks remain in place.
 
 The development dependency lock was updated for the dependency security check.
 
