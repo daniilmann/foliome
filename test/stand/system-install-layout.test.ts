@@ -211,6 +211,17 @@ test('план задаёт один якорь PF, разовую задачу 
     assert.match(pf.content, /(?:port\s+(?:=\s*)?22|port\s+ssh)/i);
     assert.match(pf.content, /block\s+return/i);
     assert.doesNotMatch(pf.content, /^\s*pass\s+(?:quick\s+)?(?:all|out\s+all)\s*$/im);
+    assert.deepEqual(
+      {
+        canary: pf.content
+          .split('\n')
+          .includes(
+            'block return-rst in quick on lo0 inet proto tcp from any to 127.0.0.1 port 49151',
+          ),
+        oldAddress: pf.content.includes('192.0.2.1'),
+      },
+      { canary: true, oldAddress: false },
+    );
     const plist = path.join(f.root, 'task.plist');
     await fs.writeFile(plist, task.content, { mode: 0o600 });
     await exec('/usr/bin/plutil', ['-lint', plist]);
