@@ -160,6 +160,32 @@ test('читает независимые байты метаданных кан
   assert.equal(f.verified(), 1);
 });
 
+test('выделяет увеличенный срок только загрузке архива Codex без изменения пределов размера', async () => {
+  const f = fixture();
+  const calls: { url: string; limit: number; timeout: number }[] = [];
+  const input = {
+    ...f.input,
+    transport: async (url: string, limit: number, timeout: number) => {
+      calls.push({ url, limit, timeout });
+      return f.input.transport(url);
+    },
+  };
+  assert.deepEqual(await port().readReleaseOrigin(input), { ok: true, sha, version });
+  assert.equal(f.verified(), 1);
+  assert.equal(calls.find((call) => call.url === assetUrl)?.timeout, 120_000);
+  const jsonLimit = 8 * 1024 * 1024;
+  assert.deepEqual(calls, [
+    ...[refUrl, manifestUrl, runsUrl, jobsUrl].map((url) => ({
+      url,
+      limit: jsonLimit,
+      timeout: 30_000,
+    })),
+    { url: npmUrl, limit: 32 * 1024 * 1024, timeout: 30_000 },
+    { url: codexUrl, limit: jsonLimit, timeout: 30_000 },
+    { url: assetUrl, limit: 256 * 1024 * 1024, timeout: 120_000 },
+  ]);
+});
+
 test('повторяет наблюдение того же тега после завершения CI без ранней проверки издателя', async () => {
   const f = fixture();
   f.run.status = 'in_progress';
