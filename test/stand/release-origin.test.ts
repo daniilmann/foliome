@@ -3,7 +3,7 @@ const { test }: typeof import('node:test') = require('node:test');
 
 /* Installed adapter: base/release-origin.js exports async readReleaseOrigin({
  * policy: {repository, workflowId}, version, sha, now, transport, verifyBase
- * }). transport(url, limit, timeout) returns {status, headers, body: Buffer}, never follows redirects.
+ * }). transport(url, limit) returns {status, headers, body: Buffer}, never follows redirects.
  * verifyBase({sha, manifest, codexBytes}) is the installed closed verifier, returning
  * boolean; it is not supplied by the release. Success is {ok:true, sha, version};
  * refusal is {ok:false}. This only observes a candidate; it does not accept or install.
@@ -160,45 +160,43 @@ test('читает независимые байты метаданных кан
   assert.equal(f.verified(), 1);
 });
 
-test('выделяет увеличенный срок только загрузке архива Codex без изменения пределов размера', async () => {
+test('передаёт transport только URL и предел размера для метаданных и архива', async () => {
   const f = fixture();
-  const calls: { url: string; limit: number; timeout: number }[] = [];
+  const calls: unknown[][] = [];
   const input = {
     ...f.input,
-    transport: async (url: string, limit: number, timeout: number) => {
-      calls.push({ url, limit, timeout });
+    transport: async (...args: [string, number]) => {
+      calls.push(args);
+      const [url] = args;
       return f.input.transport(url);
     },
   };
   assert.deepEqual(await port().readReleaseOrigin(input), { ok: true, sha, version });
   assert.equal(f.verified(), 1);
-  assert.equal(calls.find((call) => call.url === assetUrl)?.timeout, 120_000);
   const jsonLimit = 8 * 1024 * 1024;
   assert.deepEqual(calls, [
-    ...[refUrl, manifestUrl, runsUrl, jobsUrl].map((url) => ({
-      url,
-      limit: jsonLimit,
-      timeout: 30_000,
-    })),
-    { url: npmUrl, limit: 32 * 1024 * 1024, timeout: 120_000 },
-    { url: codexUrl, limit: jsonLimit, timeout: 30_000 },
-    { url: assetUrl, limit: 256 * 1024 * 1024, timeout: 120_000 },
+    ...[refUrl, manifestUrl, runsUrl, jobsUrl].map((url) => [url, jsonLimit]),
+    [npmUrl, 32 * 1024 * 1024],
+    [codexUrl, jsonLimit],
+    [assetUrl, 256 * 1024 * 1024],
   ]);
 });
 
-test('ограничивает время загрузки каждого прямого архива двумя минутами', async (t) => {
+test('загружает прямые архивы без таймера и автоматического перенаправления', async (t) => {
   const { readReleaseArchives } = require('../../base/release-origin.js');
   const nodeUrl = 'https://nodejs.org/dist/v26.13.1/node-v26.13.1-darwin-arm64.tar.gz';
   const playwrightUrl = 'https://registry.npmjs.org/playwright-core/-/playwright-core-1.64.1.tgz';
   const urls: string[] = [];
+  const redirects: (RequestRedirect | undefined)[] = [];
   const timeouts: number[] = [];
   const originalSetTimeout = globalThis.setTimeout;
   t.mock.method(globalThis, 'setTimeout', ((callback: () => void, delay: number) => {
     timeouts.push(delay);
     return originalSetTimeout(callback, delay);
   }) as typeof setTimeout);
-  t.mock.method(globalThis, 'fetch', async (input: string | URL | Request) => {
+  t.mock.method(globalThis, 'fetch', async (input: string | URL | Request, init?: RequestInit) => {
     urls.push(String(input));
+    redirects.push(init?.redirect);
     return new Response('synthetic archive');
   });
 
@@ -206,12 +204,13 @@ test('ограничивает время загрузки каждого пря
   assert.deepEqual(urls, []);
   const result = await readReleaseArchives('26.13.1', '1.64.1', playwrightUrl);
   assert.deepEqual(urls, [nodeUrl, playwrightUrl]);
+  assert.deepEqual(redirects, ['manual', 'manual']);
   assert.deepEqual(result, {
     node: Buffer.from('synthetic archive'),
     nodeArchive: 'node-v26.13.1-darwin-arm64.tar.gz',
     playwright: Buffer.from('synthetic archive'),
   });
-  assert.deepEqual(timeouts, [120_000, 120_000]);
+  assert.deepEqual(timeouts, []);
 });
 
 test('повторяет наблюдение того же тега после завершения CI без ранней проверки издателя', async () => {
