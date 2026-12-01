@@ -227,3 +227,106 @@ test('несовпадение установленных правил оста�
   );
   assert.deepEqual(calls, ['output', 'livePfPolicy']);
 });
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason: Error) => void;
+  const promise = new Promise<T>((yes, no) => {
+    resolve = yes;
+    reject = no;
+  });
+  return { promise, resolve, reject };
+}
+
+test('полная сверка завершается до эффектов, эффекты завершаются до пробы owner', async () => {
+  const { checkLiveBoundary } = require('../../../base/install-platform.js');
+  const owner = { uid: 501, gid: 20 };
+  const agent = { name: 'synthetic', uid: 503, gid: 20 };
+  const policy = deferred<ReturnType<typeof good>>();
+  const effects = deferred<void>();
+  const calls: string[] = [];
+  const pending = checkLiveBoundary('synthetic-key', agent, owner, {
+    output: async () => {
+      calls.push('output');
+      return expected;
+    },
+    livePfPolicy: async () => {
+      calls.push('policy');
+      return policy.promise;
+    },
+    checkPfEffects: async (actualOwner: unknown, actualAgent: unknown) => {
+      assert.deepEqual(actualOwner, owner);
+      assert.deepEqual(actualAgent, agent);
+      calls.push('effects');
+      return effects.promise;
+    },
+    probeAsOwner: async () => {
+      calls.push('probe');
+      return 'busy';
+    },
+  });
+  void pending.catch(() => {});
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.deepEqual(calls, ['output', 'policy']);
+  policy.resolve(good());
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.deepEqual(calls, ['output', 'policy', 'effects']);
+  effects.resolve();
+  await assert.rejects(pending, { message: 'boundary-pf-busy' });
+  assert.deepEqual(calls, ['output', 'policy', 'effects', 'probe']);
+});
+
+test('ошибка эффектов закрывает допуск до пробы owner', async () => {
+  const { checkLiveBoundary } = require('../../../base/install-platform.js');
+  const effects = deferred<void>();
+  const calls: string[] = [];
+  const pending = checkLiveBoundary(
+    'synthetic-key',
+    { name: 'synthetic', uid: 503, gid: 20 },
+    { uid: 501, gid: 20 },
+    {
+      output: async () => expected,
+      livePfPolicy: async () => good(),
+      checkPfEffects: async () => {
+        calls.push('effects');
+        return effects.promise;
+      },
+      probeAsOwner: async () => {
+        calls.push('probe');
+        return 'busy';
+      },
+    },
+  );
+  void pending.catch(() => {});
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.deepEqual(calls, ['effects']);
+  effects.reject(Error('boundary-pf'));
+  await assert.rejects(pending);
+  assert.deepEqual(calls, ['effects']);
+});
+
+test('неполный набор PF не запускает сетевые эффекты', async () => {
+  const { checkLiveBoundary } = require('../../../base/install-platform.js');
+  const calls: string[] = [];
+  const live = good();
+  live.tables.foliome_cloudflare4.pop();
+  await assert.rejects(() =>
+    checkLiveBoundary(
+      'synthetic-key',
+      { name: 'synthetic', uid: 503, gid: 20 },
+      { uid: 501, gid: 20 },
+      {
+        output: async () => expected,
+        livePfPolicy: async () => live,
+        checkPfEffects: async () => {
+          calls.push('effects');
+        },
+        probeAsOwner: async () => {
+          calls.push('probe');
+          return 'refused';
+        },
+      },
+    ),
+  );
+  assert.deepEqual(calls, []);
+});
