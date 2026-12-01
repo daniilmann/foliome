@@ -96,6 +96,26 @@ async function shown(kernel: any, code: string) {
 }
 
 test(
+  'занятый порт проверки PF закрывает запуск и показывает причину',
+  { timeout: 60_000 },
+  async () => {
+    await executorStand(
+      { observation: { canary: 'busy' } },
+      async ({ kernel, calls, connect }: any) => {
+        const { client } = await openBeforeConfirmation(kernel, calls, connect);
+        await confirmOwner(kernel, calls);
+        assert.equal(calls.length, 0, 'executor must not start when the PF port is busy');
+        unavailable(await client.call('current_task'));
+        await kernel
+          .ownerPage()
+          .getByText('Порт 49151 занят. Освободите его и повторите.', { exact: true })
+          .waitFor({ state: 'visible', timeout: 10_000 });
+      },
+    );
+  },
+);
+
+test(
   'запускает без данных при исправной границе и показывает причину закрытого отказа',
   { timeout: 120_000 },
   async (t: import('node:test').TestContext) => {
