@@ -1170,18 +1170,18 @@ async function checkPfEffects(owner, agent, runImpl = run) {
       throw Error('boundary-pf-effects');
     const openai = await probe(agent, 'https://api.openai.com/v1/models');
     if (openai.code !== 0 || openai.status !== 401) throw Error('boundary-pf-effects');
-    const denied = async (url, requireDns) => {
+    const denied = async (url, mode) => {
       const result = await probe(agent, url);
       if (
-        !(requireDns ? result.code === 28 : [7, 28].includes(result.code)) ||
+        !(mode === 'inbound' ? [7, 28].includes(result.code) : result.code === 28) ||
         result.status !== 0 ||
         result.connect !== 0 ||
-        (requireDns && result.dns <= 0)
+        (mode === 'dns' && result.dns <= 0)
       )
         throw Error('boundary-pf-effects');
     };
-    await denied('https://iana.org/', true);
-    await denied('telnet://127.0.0.1:22', false);
+    await denied('https://iana.org/', 'dns');
+    await denied('telnet://127.0.0.1:22', 'inbound');
     const routes = await runImpl('/usr/sbin/netstat', ['-rn', '-f', 'inet'], {
       uid: agent.uid,
       gid: agent.gid,
@@ -1199,7 +1199,7 @@ async function checkPfEffects(owner, agent, runImpl = run) {
         return pfDropPackets(result.toString('utf8'), agent.uid);
       };
       const before = await packets();
-      await denied('telnet://' + gateway + ':443', false);
+      await denied('telnet://' + gateway + ':443', 'timeout');
       const after = await packets();
       if (after <= before) throw Error('boundary-pf-effects');
     }
