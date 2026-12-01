@@ -1,4 +1,6 @@
-# Foliome 1.0.8
+# Foliome 1.0.9
+
+First installation recognizes the system's exact confirmation that the executor has no sudo access when it exits with status 0 or 1. Permission listings and unexpected responses still fail the check.
 
 First installation can reuse a complete private owner archive directory. Otherwise each archive is downloaded once under the owner account. Root independently checks the release and archive bytes. Release downloads have no programmed time limit.
 

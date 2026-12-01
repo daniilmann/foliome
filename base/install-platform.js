@@ -92,7 +92,7 @@ function run(
     child.once('close', (code) => {
       if (code === absent && absent !== undefined && total <= limit) resolve(null);
       else if (
-        code === 1 &&
+        (code === 0 || code === 1) &&
         total <= limit &&
         denied?.test(Buffer.concat([...output, ...errors]).toString('utf8'))
       )
