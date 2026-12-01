@@ -123,3 +123,103 @@ test('отклоняет повреждённые результаты PF', () =
     assert.equal(verify(plan, good()), false);
   }
 });
+
+// B seam: checkLiveBoundary(key, agent, owner, { output, livePfPolicy, probeAsOwner }).
+// B child entry: trusted base/node runs base/pf-probe.js without shell or dynamic arguments.
+test('установочная проба исполняется дочерним процессом от owner и сообщает busy', async () => {
+  const { spawn } = require('node:child_process') as typeof import('node:child_process');
+  const net = require('node:net') as typeof import('node:net');
+  const path = require('node:path') as typeof import('node:path');
+  const { base, probeAsOwner } = require('../../../base/install-platform.js');
+  assert.equal(typeof probeAsOwner, 'function', 'B: export probeAsOwner(owner, runImpl = run)');
+  const owner = { uid: process.getuid!(), gid: process.getgid!() };
+  assert.notEqual(owner.uid, 0, 'test must run without root');
+  const server = net.createServer();
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen({ host: '127.0.0.1', port: 49151, exclusive: true }, resolve);
+  });
+  try {
+    let calls = 0;
+    const runImpl = async (
+      program: string,
+      args: string[],
+      options: { uid: number; gid: number; denied?: unknown },
+    ) => {
+      calls++;
+      assert.equal(program, path.join(base, 'node'));
+      assert.deepEqual(args, [path.join(base, 'pf-probe.js')]);
+      assert.equal(options.uid, owner.uid);
+      assert.equal(options.gid, owner.gid);
+      assert.equal(options.denied, undefined, 'run must use its empty environment');
+      // Substitute only the trusted installation paths; run the actual child entry in this checkout.
+      const child = spawn(process.execPath, [path.resolve('base/pf-probe.js')], {
+        cwd: '/',
+        env: {},
+        uid: options.uid,
+        gid: options.gid,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      const chunks: Buffer[] = [];
+      child.stdout.on('data', (chunk: Buffer) => chunks.push(chunk));
+      const code = await new Promise<number | null>((resolve, reject) => {
+        child.once('error', reject);
+        child.once('close', resolve);
+      });
+      if (code !== 0) throw Error('boundary-program');
+      return Buffer.concat(chunks);
+    };
+    assert.equal(await probeAsOwner(owner, runImpl), 'busy');
+    assert.equal(calls, 1);
+  } finally {
+    await new Promise<void>((resolve, reject) =>
+      server.close((error) => (error ? reject(error) : resolve())),
+    );
+  }
+});
+
+test('установочная проба закрывает допуск при ошибке процесса и неизвестном ответе', async () => {
+  const { probeAsOwner } = require('../../../base/install-platform.js');
+  assert.equal(typeof probeAsOwner, 'function', 'B: export probeAsOwner(owner, runImpl = run)');
+  const owner = { uid: 501, gid: 20 };
+  await assert.rejects(() =>
+    probeAsOwner(owner, async () => {
+      throw Error('boundary-program');
+    }),
+  );
+  for (const response of [
+    Buffer.alloc(0),
+    Buffer.from('refused\nextra'),
+    Buffer.from('unknown'),
+    null,
+  ]) {
+    await assert.rejects(() => probeAsOwner(owner, async () => response));
+  }
+});
+
+test('несовпадение установленных правил останавливает проверку до пробы owner', async () => {
+  const { checkLiveBoundary } = require('../../../base/install-platform.js');
+  const owner = { uid: 501, gid: 20 };
+  const live = good();
+  live.rules += 'pass out all\n';
+  const calls: string[] = [];
+  const deps = {
+    output: async () => {
+      calls.push('output');
+      return expected;
+    },
+    livePfPolicy: async () => {
+      calls.push('livePfPolicy');
+      return live;
+    },
+    probeAsOwner: async () => {
+      calls.push('probeAsOwner');
+      return 'refused';
+    },
+  };
+  await assert.rejects(
+    () => checkLiveBoundary('synthetic-key', { name: 'synthetic' }, owner, deps),
+    { message: 'boundary-pf' },
+  );
+  assert.deepEqual(calls, ['output', 'livePfPolicy']);
+});
