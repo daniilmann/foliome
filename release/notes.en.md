@@ -1,4 +1,6 @@
-# Foliome 1.0.4
+# Foliome 1.0.5
+
+The development dependency lock was updated for the dependency security check.
 
 First installation on Apple silicon now clears the text encoding variable that macOS can add to an empty installer environment. The installer rejects any remaining variables and verifies the approved commit SHA again on each run.
 
