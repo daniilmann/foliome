@@ -27,6 +27,50 @@ function verify(plan: unknown, live: unknown): boolean {
   return verifyPfRules(plan, live);
 }
 
+// The listing is obtained with pfctl -v -a com.apple/foliome -s Tables.
+function parseTables(listing: string): string[] {
+  const { parsePfTables } = require('../../../base/install-platform.js');
+  assert.equal(typeof parsePfTables, 'function', 'B: export parsePfTables(listing)');
+  return parsePfTables(listing);
+}
+
+test('разбирает точный нативный вывод таблиц PF', () => {
+  const listing =
+    'c-a-r-\tfoliome_cloudflare4\tcom.apple/foliome\n' +
+    'c-a-r-\tfoliome_cloudflare6\tcom.apple/foliome\n';
+  assert.deepEqual(parseTables(listing), ['foliome_cloudflare4', 'foliome_cloudflare6']);
+});
+
+test('разбирает старый двухполевой вывод в точно scoped якоре', () => {
+  assert.deepEqual(parseTables('c-a-r-\tfoliome_cloudflare4\nc-a-r-\tfoliome_cloudflare6\n'), [
+    'foliome_cloudflare4',
+    'foliome_cloudflare6',
+  ]);
+});
+
+for (const [name, listing] of [
+  ['чужой якорь', 'c-a-r-\tfoliome_cloudflare4\tcom.apple/other\n'],
+  ['дочерний якорь', 'c-a-r-\tfoliome_cloudflare4\tcom.apple/foliome/other\n'],
+  ['изменённый флаг', 'c-a---\tfoliome_cloudflare4\tcom.apple/foliome\n'],
+  ['лишнее поле', 'c-a-r-\tfoliome_cloudflare4\tcom.apple/foliome\textra\n'],
+  ['пробелы вместо табуляции', 'c-a-r- foliome_cloudflare4 com.apple/foliome\n'],
+  ['имя с разделителем пути', 'c-a-r-\t../other\tcom.apple/foliome\n'],
+  ['пустое имя', 'c-a-r-\t\tcom.apple/foliome\n'],
+  [
+    'дубликат таблицы',
+    'c-a-r-\tfoliome_cloudflare4\tcom.apple/foliome\n' +
+      'c-a-r-\tfoliome_cloudflare4\tcom.apple/foliome\n',
+  ],
+  [
+    'дубликат в разных форматах',
+    'c-a-r-\tfoliome_cloudflare4\tcom.apple/foliome\n' + 'c-a-r-\tfoliome_cloudflare4\n',
+  ],
+] as const) {
+  test(`разбор таблиц PF отклоняет ${name}`, () => {
+    assert.throws(() => parseTables(listing), { message: 'boundary-pf' });
+  });
+}
+
 test('нормализованный план и полный живой набор PF совпадают', () => {
   assert.equal(verify(expected, good()), true);
   const live = good();
