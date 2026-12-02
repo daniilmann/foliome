@@ -1085,6 +1085,7 @@ function physicalGateway(listing) {
       const octets = address.split('.').map(Number);
       if (
         gateway !== null ||
+        !fields[2].includes('G') ||
         net.isIP(address) !== 4 ||
         !(
           octets[0] === 10 ||
