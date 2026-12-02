@@ -81,6 +81,8 @@ default            link#22            UCSIg        bridge100
 192.168.10/24      link#4             UCS          en0
 192.168.10.1       aa:bb:cc:dd:ee:ff  UHLWIir      en0   1197
 192.168.10.255     ff:ff:ff:ff:ff:ff  UHLWbI       en0
+192.168.58 link#25 UC bridge100 !
+192.168.58.255 ff.ff.ff.ff.ff.ff UHLWI bridge100 !
 224.0.0/4          link#4             UmCS         en0
 255.255.255.255/32 link#4             UCS          en0
 `;
@@ -223,6 +225,12 @@ test('активный bridge без физического шлюза не до
     .split('\n')
     .filter((line) => !/\ben0\b/.test(line))
     .join('\n');
+  const { run } = fixture({ routes });
+  await assert.rejects(() => effect()(owner, agent, run), /boundary-pf-effects/);
+});
+
+test('nondefault bridge без физического шлюза не доказывает отсутствие LAN', async () => {
+  const routes = `${vpnRoutes}192.168.58 link#25 UC bridge100 !\n192.168.58.255 ff.ff.ff.ff.ff.ff UHLWI bridge100 !\n`;
   const { run } = fixture({ routes });
   await assert.rejects(() => effect()(owner, agent, run), /boundary-pf-effects/);
 });
