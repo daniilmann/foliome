@@ -1059,19 +1059,27 @@ function physicalGateway(listing) {
       fields.length < 4 ||
       fields.length > 5 ||
       (fields[0] !== 'default' && !ipv4Route(fields[0])) ||
-      !(ipv4Route(fields[1]) || /^link#\d+$/.test(fields[1]) || /^utun\d+$/.test(fields[1])) ||
       !/^[A-Za-z0-9]+$/.test(fields[2]) ||
       !/^[A-Za-z][A-Za-z0-9]*$/.test(fields[3]) ||
       (fields.length === 5 && !/^(?:\d+|!)$/.test(fields[4]))
     )
       throw Error('boundary-pf-effects');
     if (/^en\d+$/.test(fields[3])) physicalRoute = true;
+    else if (/^bridge\d+$/.test(fields[3]) && fields[0] === 'default') physicalRoute = true;
     else if (!/^(?:lo0|utun\d+)$/.test(fields[3])) throw Error('boundary-pf-effects');
     if (fields[0] !== 'default') continue;
     if (!fields[2].includes('U')) throw Error('boundary-pf-effects');
     if (/^utun\d+$/.test(fields[3])) {
-      if (fields[1] !== fields[3] && net.isIP(fields[1]) !== 4) throw Error('boundary-pf-effects');
+      if (fields[1] !== fields[3] && net.isIP(fields[1]) !== 4 && !/^link#\d+$/.test(fields[1]))
+        throw Error('boundary-pf-effects');
       vpn = true;
+    } else if (/^bridge\d+$/.test(fields[3])) {
+      if (
+        !/^link#\d+$/.test(fields[1]) ||
+        !['U', 'C', 'I'].every((flag) => fields[2].includes(flag)) ||
+        fields[2].includes('G')
+      )
+        throw Error('boundary-pf-effects');
     } else if (/^en\d+$/.test(fields[3])) {
       const address = fields[1];
       const octets = address.split('.').map(Number);
