@@ -1065,7 +1065,7 @@ function physicalGateway(listing) {
     )
       throw Error('boundary-pf-effects');
     if (/^en\d+$/.test(fields[3])) physicalRoute = true;
-    else if (/^bridge\d+$/.test(fields[3]) && fields[0] === 'default') physicalRoute = true;
+    else if (/^bridge\d+$/.test(fields[3])) physicalRoute = true;
     else if (!/^(?:lo0|utun\d+)$/.test(fields[3])) throw Error('boundary-pf-effects');
     if (fields[0] !== 'default') continue;
     if (!fields[2].includes('U')) throw Error('boundary-pf-effects');
