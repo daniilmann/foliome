@@ -1112,9 +1112,10 @@ function pfDropPackets(listing, uid) {
     if (!line.includes(rule)) continue;
     if (line !== rule && !/^@\d+ /.test(line)) throw Error('boundary-pf-effects');
     if (line.replace(/^@\d+ /, '') !== rule) throw Error('boundary-pf-effects');
-    const stats = /^\s*\[ Evaluations: \d+ Packets: (\d+) Bytes: \d+ States: \d+ \]\s*$/.exec(
-      lines[i + 1] ?? '',
-    );
+    const stats =
+      /^[ \t]*\[[ \t]+Evaluations:[ \t]+\d+[ \t]+Packets:[ \t]+(\d+)[ \t]+Bytes:[ \t]+\d+[ \t]+States:[ \t]+\d+[ \t]*\][ \t]*$/.exec(
+        lines[i + 1] ?? '',
+      );
     if (!stats) throw Error('boundary-pf-effects');
     matches.push(BigInt(stats[1]));
   }
