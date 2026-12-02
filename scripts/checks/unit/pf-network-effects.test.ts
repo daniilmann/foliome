@@ -88,6 +88,12 @@ default            link#22            UCSIg        bridge100
 `;
 const counter = (packets: number, prefix = '') =>
   `${prefix}block drop out quick proto tcp all user = 503\n  [ Evaluations: 3 Packets: ${packets} Bytes: 20 States: 0 ]\n`;
+const nativeCounter = (packets: bigint, prefix: string, fullWidths: boolean) =>
+  `${prefix}block drop out quick proto tcp all user = 503\n  [ Evaluations: ${
+    fullWidths ? '12345678' : '3'.padEnd(8)
+  }  Packets: ${packets.toString().padEnd(8)}  Bytes: ${
+    fullWidths ? '1234567890' : '20'.padEnd(10)
+  }  States: ${fullWidths ? '123456' : '0'.padEnd(6)} ]\n`;
 const goodResponses: Record<string, string> = {
   '501 https://iana.org/': '0 301 0.012345 0.034567',
   '503 https://api.openai.com/v1/models': '0 401 0.012345 0.034567',
@@ -286,6 +292,27 @@ test('обе нативные формы счётчика подтверждаю
     assert.equal(calls.filter((call) => call.program === '/sbin/pfctl').length, 2);
   }
 });
+
+for (const prefix of ['', '@4 ']) {
+  for (const fullWidths of [false, true]) {
+    test(`pfctl ${prefix ? 'с индексом' : 'без индекса'} и ${fullWidths ? 'полными' : 'дополненными'} полями подтверждает пробу шлюза`, async () => {
+      const before = fullWidths ? 99999998n : 9007199254740992n;
+      const { calls, run } = fixture({
+        counters: [
+          nativeCounter(before, prefix, fullWidths),
+          nativeCounter(before + 1n, prefix, fullWidths),
+        ],
+      });
+      await effect()(owner, agent, run);
+      const counterIndexes = calls.flatMap((call, index) =>
+        call.program === '/sbin/pfctl' ? [index] : [],
+      );
+      const gateway = calls.findIndex((call) => call.args.at(-1) === 'telnet://192.168.10.1:443');
+      assert.equal(counterIndexes.length, 2);
+      assert.ok(counterIndexes[0] < gateway && gateway < counterIndexes[1]);
+    });
+  }
+}
 
 test('curl7 шлюза отклоняется даже при росте счётчика', async () => {
   const { run } = fixture({
