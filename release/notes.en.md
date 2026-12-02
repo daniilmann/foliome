@@ -1,6 +1,6 @@
-# Foliome 1.0.11
+# Foliome 1.0.12
 
-This release replaces v1.0.10 for first installation. The v1.0.10 annotated tag is rejected by release verification.
+This first-install release handles macOS route tables where a tunnel or a scoped bridge uses a link-layer next hop. The installer still verifies the physical gateway and the full packet filter policy before activation.
 
 The installer and executor launch now verify the packet filter with a short-lived loopback listener. The check requires a refused connection while that listener is active; a successful connection or an unavailable listener blocks the operation.
 
