@@ -262,6 +262,20 @@ test('повтор физического default даже с тем же шлю
   await assert.rejects(() => effect()(owner, agent, run), /boundary-pf-effects/);
 });
 
+test('физический default без флага G не доказывает наличие шлюза', async () => {
+  const routes = `${routeHeader}default 192.168.10.255 U en0\n`;
+  const { calls, run } = fixture({
+    routes,
+    responses: { '503 telnet://192.168.10.255:443': '28 000 0.000000 0.000000' },
+  });
+  await assert.rejects(() => effect()(owner, agent, run), /boundary-pf-effects/);
+  assert.equal(calls.filter((call) => call.program === '/sbin/pfctl').length, 0);
+  assert.equal(
+    calls.filter((call) => call.args.at(-1) === 'telnet://192.168.10.255:443').length,
+    0,
+  );
+});
+
 test('обе нативные формы счётчика подтверждают curl28 шлюза', async () => {
   for (const prefix of ['', '@4 ']) {
     const { calls, run } = fixture({
