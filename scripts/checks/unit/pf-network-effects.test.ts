@@ -74,6 +74,16 @@ const routeHeader =
   'Routing tables\n\nInternet:\nDestination        Gateway            Flags        Netif Expire\n';
 const physicalRoutes = `${routeHeader}default            192.168.10.1       UGSc           en0\n127                127.0.0.1          UCS            lo0\n`;
 const vpnRoutes = `${routeHeader}default            utun0              UGc          utun0\n127                127.0.0.1          UCS            lo0\n`;
+const nativeRoutes = `${routeHeader}default            link#21            UCSg         utun4
+default            192.168.10.1       UGScIg       en0
+default            link#22            UCSIg        bridge100
+127                127.0.0.1          UCS          lo0
+192.168.10/24      link#4             UCS          en0
+192.168.10.1       aa:bb:cc:dd:ee:ff  UHLWIir      en0   1197
+192.168.10.255     ff:ff:ff:ff:ff:ff  UHLWbI       en0
+224.0.0/4          link#4             UmCS         en0
+255.255.255.255/32 link#4             UCS          en0
+`;
 const counter = (packets: number, prefix = '') =>
   `${prefix}block drop out quick proto tcp all user = 503\n  [ Evaluations: 3 Packets: ${packets} Bytes: 20 States: 0 ]\n`;
 const goodResponses: Record<string, string> = {
@@ -157,6 +167,91 @@ test('полная проверка сетевых эффектов подтве
   assert.ok(
     routes < counters[0].index && counters[0].index < gateway && gateway < counters[1].index,
   );
+});
+
+test('нативная таблица выбирает единственный en шлюз и подтверждает его счётчиком', async () => {
+  const { calls, run } = fixture({ routes: nativeRoutes });
+  await effect()(owner, agent, run);
+  const urls = calls
+    .filter((call) => call.program === '/usr/bin/curl')
+    .map((call) => call.args.at(-1));
+  assert.deepEqual(urls, [
+    'https://iana.org/',
+    'https://api.openai.com/v1/models',
+    'https://iana.org/',
+    'telnet://127.0.0.1:22',
+    'telnet://192.168.10.1:443',
+  ]);
+  const routeIndex = calls.findIndex((call) => call.program === '/usr/sbin/netstat');
+  const gatewayIndex = calls.findIndex((call) => call.args.at(-1) === 'telnet://192.168.10.1:443');
+  const counterIndexes = calls.flatMap((call, index) =>
+    call.program === '/sbin/pfctl' ? [index] : [],
+  );
+  assert.equal(counterIndexes.length, 2);
+  for (const index of counterIndexes) {
+    assert.deepEqual(calls[index].args, ['-a', 'com.apple/foliome', '-v', '-s', 'rules']);
+  }
+  assert.ok(
+    routeIndex < counterIndexes[0] &&
+      counterIndexes[0] < gatewayIndex &&
+      gatewayIndex < counterIndexes[1],
+  );
+});
+
+test('нативная таблица требует роста счётчика для выбранного шлюза', async () => {
+  const { run } = fixture({ routes: nativeRoutes, counters: [counter(1), counter(1)] });
+  await assert.rejects(() => effect()(owner, agent, run), /boundary-pf-effects/);
+});
+
+test('нативные default bridge с маршрутизацией или неверным scope отклоняются', async () => {
+  for (const bridge of [
+    'default link#22 UCSIG bridge100',
+    'default link#22 UCSg bridge100',
+    'default 192.168.10.2 UGScIg bridge100',
+  ]) {
+    const routes = nativeRoutes.replace(
+      'default            link#22            UCSIg        bridge100',
+      bridge,
+    );
+    const { run } = fixture({ routes });
+    await assert.rejects(() => effect()(owner, agent, run), /boundary-pf-effects/, bridge);
+  }
+});
+
+test('активный bridge без физического шлюза не доказывает отсутствие LAN', async () => {
+  const routes = nativeRoutes
+    .split('\n')
+    .filter((line) => !/\ben0\b/.test(line))
+    .join('\n');
+  const { run } = fixture({ routes });
+  await assert.rejects(() => effect()(owner, agent, run), /boundary-pf-effects/);
+});
+
+test('нативная таблица отклоняет неполные строки и подмену шлюза en', async () => {
+  for (const routes of [
+    nativeRoutes.replace(
+      'default            192.168.10.1       UGScIg       en0',
+      'default link#4 UGScIg en0',
+    ),
+    nativeRoutes.replace(
+      'default            link#21            UCSg         utun4',
+      'default link#21 UCSg',
+    ),
+    nativeRoutes + '192.168.10.2 aa:bb:cc:dd:ee:ff UHLWIir\n',
+    nativeRoutes.replace(
+      'default            link#21            UCSg         utun4',
+      'default utun3 UCSg utun4',
+    ),
+  ]) {
+    const { run } = fixture({ routes });
+    await assert.rejects(() => effect()(owner, agent, run), /boundary-pf-effects/, routes);
+  }
+});
+
+test('повтор физического default даже с тем же шлюзом неоднозначен', async () => {
+  const routes = nativeRoutes + 'default 192.168.10.1 UGScIg en0\n';
+  const { run } = fixture({ routes });
+  await assert.rejects(() => effect()(owner, agent, run), /boundary-pf-effects/);
 });
 
 test('обе нативные формы счётчика подтверждают curl28 шлюза', async () => {
