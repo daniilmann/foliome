@@ -1234,7 +1234,7 @@ async function checkLiveBoundary(
   const result = await deps.probeAsOwner(owner);
   if (result === 'busy') throw Error('boundary-pf-busy');
   if (result !== 'refused') throw Error('boundary-pf');
-  const effective = await output('/usr/sbin/sshd', ['-T', '-f', sshMain]);
+  const effective = await deps.output('/usr/sbin/sshd', ['-T', '-f', sshMain]);
   const lines = effective.split('\n');
   for (const expected of [
     'listenaddress 127.0.0.1:22',
@@ -1260,7 +1260,7 @@ async function checkLiveBoundary(
   )
     throw Error('boundary-refused');
   if (
-    (await output('/usr/bin/ssh-keyscan', ['-T', '3', '-t', 'ed25519', '127.0.0.1'])) !==
+    (await deps.output('/usr/bin/ssh-keyscan', ['-q', '-T', '3', '-t', 'ed25519', '127.0.0.1'])) !==
     '127.0.0.1 ' + key
   )
     throw Error('boundary-refused');
