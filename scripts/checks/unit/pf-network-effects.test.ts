@@ -62,11 +62,11 @@ test('недоступность системной проверки закры�
 type Call = {
   program: string;
   args: string[];
-  options: { uid?: number; gid?: number; timeout?: number };
+  options: { uid?: number; gid?: number; timeout?: number; limit?: number };
 };
 type Fixture = {
   responses?: Record<string, string | undefined>;
-  routes?: string;
+  routes?: string | ((limit: number) => string);
   counters?: [string, string];
 };
 
@@ -86,6 +86,8 @@ default            link#22            UCSIg        bridge100
 224.0.0/4          link#4             UmCS         en0
 255.255.255.255/32 link#4             UCS          en0
 `;
+const tunnelRow = `${'198.51.100/24'.padEnd(27)}${'link#21'.padEnd(22)}${'Uc'.padEnd(16)}utun4\n`;
+const largeRoutes = `${routeHeader}${tunnelRow.repeat(177841)}default 192.168.10.1 UGSc en0\n`;
 const counter = (packets: number, prefix = '') =>
   `${prefix}block drop out quick proto tcp all user = 503\n  [ Evaluations: 3 Packets: ${packets} Bytes: 20 States: 0 ]\n`;
 const nativeCounter = (packets: bigint, prefix: string, fullWidths: boolean) =>
@@ -113,7 +115,13 @@ function fixture(config: Fixture = {}) {
       if (response === undefined) throw Error('missing-probe');
       return Buffer.from(response);
     }
-    if (program === '/usr/sbin/netstat') return Buffer.from(config.routes ?? physicalRoutes);
+    if (program === '/usr/sbin/netstat') {
+      const limit = options.limit ?? 65536;
+      const routes = typeof config.routes === 'function' ? config.routes(limit) : config.routes;
+      const output = Buffer.from(routes ?? physicalRoutes);
+      if (output.length > limit) throw Error('boundary-program');
+      return output;
+    }
     if (program === '/sbin/pfctl') {
       const value = (config.counters ?? [counter(0, '@4 '), counter(1, '@4 ')])[counterIndex++];
       if (value === undefined) throw Error('unexpected-counter');
@@ -123,6 +131,36 @@ function fixture(config: Fixture = {}) {
   };
   return { calls, run };
 }
+
+test('большая таблица маршрутов выбирает физический шлюз и подтверждает запрет счётчиком', async () => {
+  const bytes = Buffer.byteLength(largeRoutes);
+  assert.ok(bytes >= 12_000_000 && bytes <= 13_000_000, `bytes: ${bytes}`);
+  const { calls, run } = fixture({ routes: largeRoutes });
+  await effect()(owner, agent, run);
+  const route = calls.findIndex((call) => call.program === '/usr/sbin/netstat');
+  const gateway = calls.findIndex((call) => call.args.at(-1) === 'telnet://192.168.10.1:443');
+  const counters = calls.flatMap((call, index) => (call.program === '/sbin/pfctl' ? [index] : []));
+  assert.equal(counters.length, 2);
+  assert.ok(route < counters[0] && counters[0] < gateway && gateway < counters[1]);
+});
+
+test('таблица маршрутов сверх заданного предела закрывает допуск до пробы шлюза', async () => {
+  let observedLimit = 0;
+  const { calls, run } = fixture({
+    routes: (limit) => {
+      observedLimit = limit;
+      if (!Number.isSafeInteger(limit) || limit <= 0 || limit > 128 * 1024 * 1024) return '';
+      return `${routeHeader}${tunnelRow.repeat(Math.ceil(limit / tunnelRow.length))}default 192.168.10.1 UGSc en0\n`;
+    },
+  });
+  await assert.rejects(() => effect()(owner, agent, run), /boundary-pf-effects/);
+  assert.ok(
+    Number.isSafeInteger(observedLimit) && observedLimit > 0 && observedLimit <= 128 * 1024 * 1024,
+  );
+  assert.equal(calls.filter((call) => call.program === '/usr/sbin/netstat').length, 1);
+  assert.equal(calls.filter((call) => call.program === '/sbin/pfctl').length, 0);
+  assert.equal(calls.filter((call) => call.args.at(-1) === 'telnet://192.168.10.1:443').length, 0);
+});
 
 function assertCurl(call: Call, person: typeof owner) {
   assert.equal(call.options.uid, person.uid);
