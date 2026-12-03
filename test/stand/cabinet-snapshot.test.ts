@@ -171,153 +171,149 @@ function syntheticPorts() {
   };
 }
 
-test(
-  'сохраняет историю ручного ввода между документами и скрывает эхо без подтверждения входа',
-  { timeout: 60_000 },
-  async (t: import('node:test').TestContext) => {
-    const { prepareDomCollector } =
-      (await import('../../core/adapters/browser/collect-dom.ts')) as any;
-    const { filterTextSnapshot } = await import('../../core/domain/snapshot-filter.ts');
-    const { captureCabinetSnapshot, captureViewportPng } =
-      (await import('../../core/adapters/browser/capture-snapshot.ts')) as any;
-    const { randomBytes } = require('node:crypto');
-    const { chromium } = require(process.env.FOLIOME_STAND_PLAYWRIGHT_CORE ?? 'playwright-core');
-    for (const kind of ['login', 'password', 'code']) {
-      for (const check of ['observations', 'filtered echo', 'PNG gate', 'closed collector'])
-        await t.test(`${kind}: ${check}`, async () => {
-          const value = `synthetic${kind}${randomBytes(16).toString('hex')}`;
-          const browser = await chromium.launch({
-            channel: 'chrome',
-            headless: true,
-            chromiumSandbox: true,
-            args: ['--disable-gpu'],
-          });
+test('сохраняет историю ручного ввода между документами и скрывает эхо без подтверждения входа', async (t: import('node:test').TestContext) => {
+  const { prepareDomCollector } =
+    (await import('../../core/adapters/browser/collect-dom.ts')) as any;
+  const { filterTextSnapshot } = await import('../../core/domain/snapshot-filter.ts');
+  const { captureCabinetSnapshot, captureViewportPng } =
+    (await import('../../core/adapters/browser/capture-snapshot.ts')) as any;
+  const { randomBytes } = require('node:crypto');
+  const { chromium } = require(process.env.FOLIOME_STAND_PLAYWRIGHT_CORE ?? 'playwright-core');
+  for (const kind of ['login', 'password', 'code']) {
+    for (const check of ['observations', 'filtered echo', 'PNG gate', 'closed collector'])
+      await t.test(`${kind}: ${check}`, { timeout: 60_000 }, async () => {
+        const value = `synthetic${kind}${randomBytes(16).toString('hex')}`;
+        const browser = await chromium.launch({
+          channel: 'chrome',
+          headless: true,
+          chromiumSandbox: true,
+          args: ['--disable-gpu'],
+        });
+        try {
+          const context = await browser.newContext({ serviceWorkers: 'block' });
           try {
-            const context = await browser.newContext({ serviceWorkers: 'block' });
+            await context.route('**/*', async (route: import('playwright-core').Route) => {
+              const request = route.request();
+              if (request.method() !== 'GET') return route.abort();
+              if (request.url() === `${origin}/login`)
+                return route.fulfill({
+                  contentType: 'text/html',
+                  body: `<!doctype html><title>Synthetic login</title><label for="entry">Synthetic ${kind}</label><input id="entry" type="${kind === 'password' ? 'password' : 'text'}" autocomplete="${kind === 'login' ? 'username' : kind === 'password' ? 'current-password' : 'one-time-code'}"><button type="button">Virtual key</button><a href="/next">Continue</a>`,
+                });
+              if (request.url() === `${origin}/next`)
+                return route.fulfill({
+                  contentType: 'text/html',
+                  body: `<!doctype html><title>Synthetic next</title><p>Echo: ${value}</p>`,
+                });
+              return route.abort();
+            });
+            const page = await context.newPage();
+            const cdp = await context.newCDPSession(page);
+            const collector = await prepareDomCollector(cdp, {
+              sourceHost: 'cabinet.invalid',
+              approvedHosts: [],
+            });
+            let closed = false;
             try {
-              await context.route('**/*', async (route: import('playwright-core').Route) => {
-                const request = route.request();
-                if (request.method() !== 'GET') return route.abort();
-                if (request.url() === `${origin}/login`)
-                  return route.fulfill({
-                    contentType: 'text/html',
-                    body: `<!doctype html><title>Synthetic login</title><label for="entry">Synthetic ${kind}</label><input id="entry" type="${kind === 'password' ? 'password' : 'text'}" autocomplete="${kind === 'login' ? 'username' : kind === 'password' ? 'current-password' : 'one-time-code'}"><button type="button">Virtual key</button><a href="/next">Continue</a>`,
-                  });
-                if (request.url() === `${origin}/next`)
-                  return route.fulfill({
-                    contentType: 'text/html',
-                    body: `<!doctype html><title>Synthetic next</title><p>Echo: ${value}</p>`,
-                  });
-                return route.abort();
-              });
-              const page = await context.newPage();
-              const cdp = await context.newCDPSession(page);
-              const collector = await prepareDomCollector(cdp, {
-                sourceHost: 'cabinet.invalid',
-                approvedHosts: [],
-              });
-              let closed = false;
-              try {
+              await page.goto(`${origin}/login`, { waitUntil: 'load' });
+              if (check === 'observations') {
+                assert.deepEqual(await collector.loginObservations(), {
+                  manualInputSeen: false,
+                  hasKnownSecret: false,
+                });
+                await page.getByRole('button', { name: 'Virtual key' }).click();
+                assert.deepEqual(await collector.loginObservations(), {
+                  manualInputSeen: false,
+                  hasKnownSecret: false,
+                });
+              }
+              await page.locator('#entry').click();
+              await page.locator('#entry').pressSequentially(value);
+              await page.getByRole('link', { name: 'Continue' }).click();
+              assert.equal(page.url(), `${origin}/next`);
+              assert.equal(await page.locator('#entry').count(), 0);
+              if (check === 'observations') {
+                const expected = { manualInputSeen: true, hasKnownSecret: true };
+                assert.deepEqual(await collector.loginObservations(), expected);
+                await page.reload({ waitUntil: 'load' });
+                assert.deepEqual(await collector.loginObservations(), expected);
                 await page.goto(`${origin}/login`, { waitUntil: 'load' });
-                if (check === 'observations') {
-                  assert.deepEqual(await collector.loginObservations(), {
-                    manualInputSeen: false,
-                    hasKnownSecret: false,
-                  });
-                  await page.getByRole('button', { name: 'Virtual key' }).click();
-                  assert.deepEqual(await collector.loginObservations(), {
-                    manualInputSeen: false,
-                    hasKnownSecret: false,
-                  });
-                }
-                await page.locator('#entry').click();
-                await page.locator('#entry').pressSequentially(value);
-                await page.getByRole('link', { name: 'Continue' }).click();
-                assert.equal(page.url(), `${origin}/next`);
-                assert.equal(await page.locator('#entry').count(), 0);
-                if (check === 'observations') {
-                  const expected = { manualInputSeen: true, hasKnownSecret: true };
-                  assert.deepEqual(await collector.loginObservations(), expected);
-                  await page.reload({ waitUntil: 'load' });
-                  assert.deepEqual(await collector.loginObservations(), expected);
-                  await page.goto(`${origin}/login`, { waitUntil: 'load' });
-                  assert.deepEqual(await collector.loginObservations(), expected);
-                } else if (check === 'filtered echo') {
-                  const raw = await collector.collectText(42);
-                  assert.ok(raw.secrets.some((secret: any) => secret.value === value));
-                  const filtered = filterTextSnapshot(raw);
-                  assert.equal(filtered.ok, true);
-                  if (!filtered.ok) return;
-                  assert.equal(filtered.snapshot.snapshot, 42);
-                  const echo = filtered.snapshot.elements.find((element: any) =>
-                    element.text.startsWith('Echo:'),
-                  );
-                  assert.equal(echo?.text, 'Echo: [секрет]');
-                  assert.equal(JSON.stringify(filtered.snapshot).includes(value), false);
-                } else if (check === 'PNG gate') {
-                  const timer = clock();
-                  let captures = 0;
-                  const result = await captureCabinetSnapshot(
-                    {
-                      collect: () => collector.collectFrame(43),
-                      capturePng: async (viewport: any) => {
-                        captures++;
-                        return captureViewportPng(cdp, viewport);
-                      },
-                      now: timer.now,
-                      sleep: timer.sleep,
-                      recordDeviation: async () => {},
+                assert.deepEqual(await collector.loginObservations(), expected);
+              } else if (check === 'filtered echo') {
+                const raw = await collector.collectText(42);
+                assert.ok(raw.secrets.some((secret: any) => secret.value === value));
+                const filtered = filterTextSnapshot(raw);
+                assert.equal(filtered.ok, true);
+                if (!filtered.ok) return;
+                assert.equal(filtered.snapshot.snapshot, 42);
+                const echo = filtered.snapshot.elements.find((element: any) =>
+                  element.text.startsWith('Echo:'),
+                );
+                assert.equal(echo?.text, 'Echo: [секрет]');
+                assert.equal(JSON.stringify(filtered.snapshot).includes(value), false);
+              } else if (check === 'PNG gate') {
+                const timer = clock();
+                let captures = 0;
+                const result = await captureCabinetSnapshot(
+                  {
+                    collect: () => collector.collectFrame(43),
+                    capturePng: async (viewport: any) => {
+                      captures++;
+                      return captureViewportPng(cdp, viewport);
                     },
-                    () => ({
-                      sessionId: 'synthetic-session',
-                      sessionActive: true,
-                      loginStep: true,
-                      manualInputSeen: true,
-                      hasKnownSecret: true,
-                      hasNonEmptyFields: false,
-                      completion: null,
-                    }),
-                    5000,
-                  );
-                  assert.equal(result.ok, true);
-                  assert.deepEqual(result.image, { code: 'login-step' });
-                  assert.equal(captures, 0);
-                } else {
-                  assert.equal(typeof collector.loginObservations, 'function');
-                  assert.deepEqual(await collector.loginObservations(), {
+                    now: timer.now,
+                    sleep: timer.sleep,
+                    recordDeviation: async () => {},
+                  },
+                  () => ({
+                    sessionId: 'synthetic-session',
+                    sessionActive: true,
+                    loginStep: true,
                     manualInputSeen: true,
                     hasKnownSecret: true,
-                  });
-                  await collector.close();
-                  closed = true;
-                  let afterClose: unknown;
-                  try {
-                    afterClose = await collector.loginObservations();
-                  } catch {
-                    afterClose = undefined;
-                  }
-                  assert.notDeepEqual(afterClose, { manualInputSeen: true, hasKnownSecret: true });
-                  let textAfterClose: unknown;
-                  try {
-                    textAfterClose = await collector.collectText(44);
-                  } catch {
-                    textAfterClose = undefined;
-                  }
-                  assert.equal(filterTextSnapshot(textAfterClose).ok, false);
+                    hasNonEmptyFields: false,
+                    completion: null,
+                  }),
+                  5000,
+                );
+                assert.equal(result.ok, true);
+                assert.deepEqual(result.image, { code: 'login-step' });
+                assert.equal(captures, 0);
+              } else {
+                assert.equal(typeof collector.loginObservations, 'function');
+                assert.deepEqual(await collector.loginObservations(), {
+                  manualInputSeen: true,
+                  hasKnownSecret: true,
+                });
+                await collector.close();
+                closed = true;
+                let afterClose: unknown;
+                try {
+                  afterClose = await collector.loginObservations();
+                } catch {
+                  afterClose = undefined;
                 }
-              } finally {
-                if (!closed) await collector.close();
+                assert.notDeepEqual(afterClose, { manualInputSeen: true, hasKnownSecret: true });
+                let textAfterClose: unknown;
+                try {
+                  textAfterClose = await collector.collectText(44);
+                } catch {
+                  textAfterClose = undefined;
+                }
+                assert.equal(filterTextSnapshot(textAfterClose).ok, false);
               }
             } finally {
-              await context.close();
+              if (!closed) await collector.close();
             }
           } finally {
-            await browser.close();
+            await context.close();
           }
-        });
-    }
-  },
-);
+        } finally {
+          await browser.close();
+        }
+      });
+  }
+});
 
 test(
   'собирает видимый DOM в изолированном мире указанного источника',
@@ -1458,146 +1454,142 @@ test(
   },
 );
 
-test(
-  'нарисованные номера защищены вместе с запасом и конечным оформлением',
-  { timeout: 120_000 },
-  async (t: import('node:test').TestContext) => {
-    const cases = [
-      {
-        name: 'соседние span',
-        body: '<div id="target" class="mark"><span>4111 </span><span>1111 </span><span>1111 </span><span>1111</span></div>',
-        kind: 'split',
-      },
-      {
-        name: 'aria-hidden',
-        body: '<div id="target" class="mark" aria-hidden="true">4111 1111 1111 1111</div>',
-        kind: 'text',
-      },
-      {
-        name: 'before literal',
-        body: '<style>#target::before{content:"4111 1111 1111 1111";position:absolute;left:0;top:0}</style><div id="target" class="mark"></div>',
-        kind: 'pseudo',
-      },
-      {
-        name: 'before attr вне host',
-        body: '<style>#target::before{content:attr(data-card);position:absolute;left:40px;top:20px}</style><div id="target" class="mark" data-card="4111 1111 1111 1111"></div>',
-        kind: 'outside',
-      },
-      {
-        name: 'text-shadow',
-        body: '<div id="target" class="mark" style="text-shadow:0 35px 0 rgb(240,30,50)">4111 1111 1111 1111</div>',
-        kind: 'shadow',
-      },
-      {
-        name: 'drop-shadow',
-        body: '<div id="target" class="mark" style="filter:drop-shadow(0 35px 0 rgb(240,30,50))">4111 1111 1111 1111</div>',
-        kind: 'shadow',
-      },
-      {
-        name: 'reflect',
-        body: '<div id="target" class="mark" style="-webkit-box-reflect:below 12px">4111 1111 1111 1111</div>',
-        kind: 'reflect',
-      },
-      {
-        name: 'svg use',
-        body: '<svg style="position:absolute;left:20px;top:20px;width:300px;height:110px"><defs><text id="glyph" x="0" y="20" fill="rgb(240,30,50)" font-family="monospace" font-size="20">4111 1111 1111 1111</text></defs><use href="#glyph" x="30" y="30"/></svg>',
-        kind: 'svg',
-      },
-    ];
-    for (const fixture of cases)
-      await t.test(fixture.name, async () => {
-        await measuredPage(
-          `<style>.mark{left:20px;top:20px;color:rgb(240,30,50);font:20px/24px monospace;white-space:pre;width:max-content}</style>${fixture.body}<div id="ordinary" style="left:330px;top:180px;width:70px;height:40px;background:rgb(20,100,220)"></div>`,
-          async ({ page, capture, decode }: any) => {
-            const before = await decode(await capture.raw());
-            // The first twelve digits are sensitive. The final four may remain visible.
-            const region = await page.evaluate((kind: string) => {
-              if (kind === 'svg') {
-                const glyph = document.querySelector('#glyph') as SVGTextElement;
-                const box = glyph.getBBox();
-                return {
-                  x: 50 + box.x,
-                  y: 50 + box.y,
-                  width: glyph.getSubStringLength(0, 14),
-                  height: box.height,
-                };
+test('нарисованные номера защищены вместе с запасом и конечным оформлением', async (t: import('node:test').TestContext) => {
+  const cases = [
+    {
+      name: 'соседние span',
+      body: '<div id="target" class="mark"><span>4111 </span><span>1111 </span><span>1111 </span><span>1111</span></div>',
+      kind: 'split',
+    },
+    {
+      name: 'aria-hidden',
+      body: '<div id="target" class="mark" aria-hidden="true">4111 1111 1111 1111</div>',
+      kind: 'text',
+    },
+    {
+      name: 'before literal',
+      body: '<style>#target::before{content:"4111 1111 1111 1111";position:absolute;left:0;top:0}</style><div id="target" class="mark"></div>',
+      kind: 'pseudo',
+    },
+    {
+      name: 'before attr вне host',
+      body: '<style>#target::before{content:attr(data-card);position:absolute;left:40px;top:20px}</style><div id="target" class="mark" data-card="4111 1111 1111 1111"></div>',
+      kind: 'outside',
+    },
+    {
+      name: 'text-shadow',
+      body: '<div id="target" class="mark" style="text-shadow:0 35px 0 rgb(240,30,50)">4111 1111 1111 1111</div>',
+      kind: 'shadow',
+    },
+    {
+      name: 'drop-shadow',
+      body: '<div id="target" class="mark" style="filter:drop-shadow(0 35px 0 rgb(240,30,50))">4111 1111 1111 1111</div>',
+      kind: 'shadow',
+    },
+    {
+      name: 'reflect',
+      body: '<div id="target" class="mark" style="-webkit-box-reflect:below 12px">4111 1111 1111 1111</div>',
+      kind: 'reflect',
+    },
+    {
+      name: 'svg use',
+      body: '<svg style="position:absolute;left:20px;top:20px;width:300px;height:110px"><defs><text id="glyph" x="0" y="20" fill="rgb(240,30,50)" font-family="monospace" font-size="20">4111 1111 1111 1111</text></defs><use href="#glyph" x="30" y="30"/></svg>',
+      kind: 'svg',
+    },
+  ];
+  for (const fixture of cases)
+    await t.test(fixture.name, { timeout: 120_000 }, async () => {
+      await measuredPage(
+        `<style>.mark{left:20px;top:20px;color:rgb(240,30,50);font:20px/24px monospace;white-space:pre;width:max-content}</style>${fixture.body}<div id="ordinary" style="left:330px;top:180px;width:70px;height:40px;background:rgb(20,100,220)"></div>`,
+        async ({ page, capture, decode }: any) => {
+          const before = await decode(await capture.raw());
+          // The first twelve digits are sensitive. The final four may remain visible.
+          const region = await page.evaluate((kind: string) => {
+            if (kind === 'svg') {
+              const glyph = document.querySelector('#glyph') as SVGTextElement;
+              const box = glyph.getBBox();
+              return {
+                x: 50 + box.x,
+                y: 50 + box.y,
+                width: glyph.getSubStringLength(0, 14),
+                height: box.height,
+              };
+            }
+            const host = document.querySelector('#target')!;
+            if (kind === 'pseudo' || kind === 'outside') {
+              const box = host.getBoundingClientRect();
+              return {
+                x: box.x + (kind === 'outside' ? 40 : 0),
+                y: box.y + (kind === 'outside' ? 20 : 0),
+                width: (() => {
+                  const context = document.createElement('canvas').getContext('2d')!;
+                  context.font = '20px monospace';
+                  return context.measureText('4111 1111 1111 1111').width;
+                })(),
+                height: 24,
+              };
+            }
+            const range = document.createRange();
+            if (kind === 'split') {
+              range.setStart(host.querySelectorAll('span')[0].firstChild!, 0);
+              range.setEnd(host.querySelectorAll('span')[2].firstChild!, 4);
+            } else {
+              range.setStart(host.firstChild!, 0);
+              range.setEnd(host.firstChild!, 14);
+            }
+            const box = range.getBoundingClientRect();
+            return { x: box.x, y: box.y, width: box.width, height: box.height };
+          }, fixture.kind);
+          const areas = [region];
+          if (fixture.kind === 'shadow') areas.push({ ...region, x: region.x, y: region.y + 35 });
+          if (fixture.kind === 'reflect') {
+            const host = await page.locator('#target').boundingBox();
+            assert.ok(host);
+            areas.push({
+              x: host.x,
+              y: host.y + host.height + 12,
+              width: host.width,
+              height: host.height,
+            });
+          }
+          for (const area of areas) {
+            let colored = 0;
+            for (let y = Math.ceil(area.y); y < Math.floor(area.y + area.height); y++)
+              for (let x = Math.ceil(area.x); x < Math.floor(area.x + area.width); x++) {
+                const p = pixelAt(before, x, y);
+                if (p[0] > 150 && p[0] > p[1] * 2 && p[0] > p[2] * 2) colored++;
               }
-              const host = document.querySelector('#target')!;
-              if (kind === 'pseudo' || kind === 'outside') {
-                const box = host.getBoundingClientRect();
-                return {
-                  x: box.x + (kind === 'outside' ? 40 : 0),
-                  y: box.y + (kind === 'outside' ? 20 : 0),
-                  width: (() => {
-                    const context = document.createElement('canvas').getContext('2d')!;
-                    context.font = '20px monospace';
-                    return context.measureText('4111 1111 1111 1111').width;
-                  })(),
-                  height: 24,
-                };
-              }
-              const range = document.createRange();
-              if (kind === 'split') {
-                range.setStart(host.querySelectorAll('span')[0].firstChild!, 0);
-                range.setEnd(host.querySelectorAll('span')[2].firstChild!, 4);
-              } else {
-                range.setStart(host.firstChild!, 0);
-                range.setEnd(host.firstChild!, 14);
-              }
-              const box = range.getBoundingClientRect();
-              return { x: box.x, y: box.y, width: box.width, height: box.height };
-            }, fixture.kind);
-            const areas = [region];
-            if (fixture.kind === 'shadow') areas.push({ ...region, x: region.x, y: region.y + 35 });
-            if (fixture.kind === 'reflect') {
-              const host = await page.locator('#target').boundingBox();
-              assert.ok(host);
-              areas.push({
-                x: host.x,
-                y: host.y + host.height + 12,
-                width: host.width,
-                height: host.height,
+            assert.ok(colored > 0, `${fixture.name}: region must contain rendered red pixels`);
+          }
+          const result = await capture.result();
+          assert.equal(result.ok, true);
+          assert.ok(
+            Buffer.isBuffer(result.image.bytes),
+            `finite ${fixture.name}: ${result.image.code}`,
+          );
+          const after = await decode(result.image.bytes);
+          const labels = await numberedLabelAreas(page);
+          const numbered = page.locator('#target span, svg, svg use');
+          for (const element of await numbered.all()) {
+            const box = await element.boundingBox();
+            if (box)
+              labels.push({
+                x: Math.max(0, Math.floor(box.x)),
+                y: Math.max(0, Math.floor(box.y)),
               });
-            }
-            for (const area of areas) {
-              let colored = 0;
-              for (let y = Math.ceil(area.y); y < Math.floor(area.y + area.height); y++)
-                for (let x = Math.ceil(area.x); x < Math.floor(area.x + area.width); x++) {
-                  const p = pixelAt(before, x, y);
-                  if (p[0] > 150 && p[0] > p[1] * 2 && p[0] > p[2] * 2) colored++;
-                }
-              assert.ok(colored > 0, `${fixture.name}: region must contain rendered red pixels`);
-            }
-            const result = await capture.result();
-            assert.equal(result.ok, true);
-            assert.ok(
-              Buffer.isBuffer(result.image.bytes),
-              `finite ${fixture.name}: ${result.image.code}`,
+          }
+          for (const area of areas)
+            assertRectBlack(
+              after,
+              { x: area.x - 4, y: area.y - 4, width: area.width + 8, height: area.height + 8 },
+              labels,
             );
-            const after = await decode(result.image.bytes);
-            const labels = await numberedLabelAreas(page);
-            const numbered = page.locator('#target span, svg, svg use');
-            for (const element of await numbered.all()) {
-              const box = await element.boundingBox();
-              if (box)
-                labels.push({
-                  x: Math.max(0, Math.floor(box.x)),
-                  y: Math.max(0, Math.floor(box.y)),
-                });
-            }
-            for (const area of areas)
-              assertRectBlack(
-                after,
-                { x: area.x - 4, y: area.y - 4, width: area.width + 8, height: area.height + 8 },
-                labels,
-              );
-            assert.deepEqual(pixelAt(before, 370, 200), [20, 100, 220, 255]);
-            assert.deepEqual(pixelAt(after, 370, 200), [20, 100, 220, 255]);
-          },
-        );
-      });
-  },
-);
+          assert.deepEqual(pixelAt(before, 370, 200), [20, 100, 220, 255]);
+          assert.deepEqual(pixelAt(after, 370, 200), [20, 100, 220, 255]);
+        },
+      );
+    });
+});
 
 test(
   'принятый остаток: синтетические метки img и canvas остаются видимыми',
@@ -1631,124 +1623,119 @@ test(
   },
 );
 
-test(
-  'составное дерево и локальная видимость текстового снимка',
-  { timeout: 60_000 },
-  async (t: import('node:test').TestContext) => {
-    const { createTextSnapshotStore } =
-      await import('../../core/adapters/store/text-snapshot-store.ts');
-    const cases = [
-      {
-        name: 'открытый shadow и назначенный slot',
-        body: `<div id="host" style="left:10px;top:10px"><span slot="shown">Assigned marker</span><span>Unassigned marker</span></div>
+test('составное дерево и локальная видимость текстового снимка', async (t: import('node:test').TestContext) => {
+  const { createTextSnapshotStore } =
+    await import('../../core/adapters/store/text-snapshot-store.ts');
+  const cases = [
+    {
+      name: 'открытый shadow и назначенный slot',
+      body: `<div id="host" style="left:10px;top:10px"><span slot="shown">Assigned marker</span><span>Unassigned marker</span></div>
         <script>document.querySelector('#host').attachShadow({mode:'open'}).innerHTML='<span>Shadow marker</span><slot name="shown">Fallback marker</slot>'</script>`,
-        present: ['Shadow marker', 'Assigned marker'],
-        absent: ['Unassigned marker', 'Fallback marker'],
-      },
-      {
-        name: 'закрытый shadow не раскрывает текст',
-        body: `<div id="host" style="left:10px;top:10px"><span>Closed light marker</span></div>
+      present: ['Shadow marker', 'Assigned marker'],
+      absent: ['Unassigned marker', 'Fallback marker'],
+    },
+    {
+      name: 'закрытый shadow не раскрывает текст',
+      body: `<div id="host" style="left:10px;top:10px"><span>Closed light marker</span></div>
         <script>document.querySelector('#host').attachShadow({mode:'closed'}).innerHTML='<span>Closed inner marker</span>'</script>`,
-        present: [],
-        absent: ['Closed light marker', 'Closed inner marker'],
-        unavailable: true,
-      },
-      {
-        name: 'текст и имя в открытом shadow проходят фильтр',
-        body: `<div id="host" style="left:10px;top:10px"></div>
+      present: [],
+      absent: ['Closed light marker', 'Closed inner marker'],
+      unavailable: true,
+    },
+    {
+      name: 'текст и имя в открытом shadow проходят фильтр',
+      body: `<div id="host" style="left:10px;top:10px"></div>
         <script>document.querySelector('#host').attachShadow({mode:'open'}).innerHTML='<span aria-label="Card 4111 1111 1111 1111">Shadow note 4111 1111 1111 1111</span>'</script>`,
-        present: ['Shadow note', '1111'],
-        absent: ['4111', '4111 1111 1111 1111'],
-      },
-      {
-        name: 'aria-labelledby использует видимые фильтрованные срезы',
-        body: '<button id="named" aria-labelledby="public invisible digits">Open</button><span id="public">Synthetic label</span><span id="invisible" aria-hidden="true">Hidden label marker</span><span id="digits">4111 1111 1111 1111</span>',
-        present: ['Synthetic label', '1111'],
-        absent: ['Hidden label marker', '4111'],
-        labelId: 'named',
-      },
-      {
-        name: 'текст вне прокрученного viewport остаётся в документе',
-        body: '<div style="left:10px;top:10px">Scrolled marker</div><div style="left:10px;top:800px;height:20px">Bottom marker</div>',
-        present: ['Scrolled marker'],
-        absent: [],
-        scroll: true,
-      },
-      ...[
-        ['мелкий шрифт', 'font-size:1px'],
-        ['нулевой clip', 'clip:rect(0px, 0px, 0px, 0px)'],
-        ['нулевой clip-path', 'clip-path:inset(50%)'],
-        ['слева от документа', 'left:-300px;top:10px'],
-        ['выше документа', 'left:10px;top:-100px'],
-        ['aria-hidden', 'aria-hidden'],
-        ['inert', 'inert'],
-      ].map(([name, style]) => ({
-        name,
-        body: `<div ${style === 'aria-hidden' ? 'aria-hidden="true"' : style === 'inert' ? 'inert' : ''} style="left:10px;top:10px;width:180px;height:30px;${style}">Invisible edge marker</div>`,
-        present: [],
-        absent: ['Invisible edge marker'],
-      })),
-    ];
-    for (const fixture of cases)
-      await t.test(fixture.name, async () => {
-        await measuredPage(
-          `${fixture.body}<div style="left:250px;top:120px">Visible control marker</div>`,
-          async ({ page, capture }: any) => {
-            if (fixture.scroll) {
-              await page.evaluate(() => window.scrollTo(0, 500));
-              assert.ok((await page.evaluate(() => window.scrollY)) > 0);
+      present: ['Shadow note', '1111'],
+      absent: ['4111', '4111 1111 1111 1111'],
+    },
+    {
+      name: 'aria-labelledby использует видимые фильтрованные срезы',
+      body: '<button id="named" aria-labelledby="public invisible digits">Open</button><span id="public">Synthetic label</span><span id="invisible" aria-hidden="true">Hidden label marker</span><span id="digits">4111 1111 1111 1111</span>',
+      present: ['Synthetic label', '1111'],
+      absent: ['Hidden label marker', '4111'],
+      labelId: 'named',
+    },
+    {
+      name: 'текст вне прокрученного viewport остаётся в документе',
+      body: '<div style="left:10px;top:10px">Scrolled marker</div><div style="left:10px;top:800px;height:20px">Bottom marker</div>',
+      present: ['Scrolled marker'],
+      absent: [],
+      scroll: true,
+    },
+    ...[
+      ['мелкий шрифт', 'font-size:1px'],
+      ['нулевой clip', 'clip:rect(0px, 0px, 0px, 0px)'],
+      ['нулевой clip-path', 'clip-path:inset(50%)'],
+      ['слева от документа', 'left:-300px;top:10px'],
+      ['выше документа', 'left:10px;top:-100px'],
+      ['aria-hidden', 'aria-hidden'],
+      ['inert', 'inert'],
+    ].map(([name, style]) => ({
+      name,
+      body: `<div ${style === 'aria-hidden' ? 'aria-hidden="true"' : style === 'inert' ? 'inert' : ''} style="left:10px;top:10px;width:180px;height:30px;${style}">Invisible edge marker</div>`,
+      present: [],
+      absent: ['Invisible edge marker'],
+    })),
+  ];
+  for (const fixture of cases)
+    await t.test(fixture.name, { timeout: 60_000 }, async () => {
+      await measuredPage(
+        `${fixture.body}<div style="left:250px;top:120px">Visible control marker</div>`,
+        async ({ page, capture }: any) => {
+          if (fixture.scroll) {
+            await page.evaluate(() => window.scrollTo(0, 500));
+            assert.ok((await page.evaluate(() => window.scrollY)) > 0);
+          }
+          const result = await capture.result();
+          assert.equal(result.ok, true);
+          const db = new DatabaseSync(':memory:');
+          try {
+            const store = createTextSnapshotStore(db, () => 1234);
+            store.append({
+              sessionId: 'synthetic-session',
+              sourceId: 'synthetic-source',
+              accessId: 'synthetic-access',
+              result,
+            });
+            const output = db.prepare('SELECT snapshot_json FROM text_snapshots').get()
+              .snapshot_json as string;
+            assert.ok(output.includes('Visible control marker'));
+            for (const marker of fixture.present)
+              assert.ok(output.includes(marker), `missing ${marker}`);
+            for (const marker of fixture.absent)
+              assert.equal(output.includes(marker), false, `exposed ${marker}`);
+            const stored = store.latest({
+              sourceId: 'synthetic-source',
+              accessId: 'synthetic-access',
+              host: 'cabinet.invalid',
+              path: '/overview',
+            });
+            assert.ok(stored);
+            const reconstructed = stored.elements
+              .map((element: any) => `${element.text ?? ''}${element.name ?? ''}`)
+              .join('');
+            for (const marker of fixture.absent)
+              assert.equal(reconstructed.includes(marker), false, `reconstructed ${marker}`);
+            if ('labelId' in fixture) {
+              const named = stored.elements.find(
+                (element: any) => element.attrs?.id === fixture.labelId,
+              );
+              assert.match(named?.name ?? '', /^Synthetic label.*1111$/u);
             }
-            const result = await capture.result();
-            assert.equal(result.ok, true);
-            const db = new DatabaseSync(':memory:');
-            try {
-              const store = createTextSnapshotStore(db, () => 1234);
-              store.append({
-                sessionId: 'synthetic-session',
-                sourceId: 'synthetic-source',
-                accessId: 'synthetic-access',
-                result,
-              });
-              const output = db.prepare('SELECT snapshot_json FROM text_snapshots').get()
-                .snapshot_json as string;
-              assert.ok(output.includes('Visible control marker'));
-              for (const marker of fixture.present)
-                assert.ok(output.includes(marker), `missing ${marker}`);
-              for (const marker of fixture.absent)
-                assert.equal(output.includes(marker), false, `exposed ${marker}`);
-              const stored = store.latest({
-                sourceId: 'synthetic-source',
-                accessId: 'synthetic-access',
-                host: 'cabinet.invalid',
-                path: '/overview',
-              });
-              assert.ok(stored);
-              const reconstructed = stored.elements
-                .map((element: any) => `${element.text ?? ''}${element.name ?? ''}`)
-                .join('');
-              for (const marker of fixture.absent)
-                assert.equal(reconstructed.includes(marker), false, `reconstructed ${marker}`);
-              if ('labelId' in fixture) {
-                const named = stored.elements.find(
-                  (element: any) => element.attrs?.id === fixture.labelId,
-                );
-                assert.match(named?.name ?? '', /^Synthetic label.*1111$/u);
-              }
-              if (fixture.unavailable)
-                assert.ok(
-                  JSON.parse(output).elements.some(
-                    (element: any) =>
-                      element.attrs?.id === 'host' && element.state === 'unavailable',
-                  ),
-                );
-            } finally {
-              db.close();
-            }
-          },
-        );
-      });
-  },
-);
+            if (fixture.unavailable)
+              assert.ok(
+                JSON.parse(output).elements.some(
+                  (element: any) => element.attrs?.id === 'host' && element.state === 'unavailable',
+                ),
+              );
+          } finally {
+            db.close();
+          }
+        },
+      );
+    });
+});
 
 test(
   'открытый shadow маскирует текст и сохраняет соседние пиксели',
