@@ -1196,7 +1196,8 @@ async function checkPfEffects(owner, agent, runImpl = run) {
       uid: agent.uid,
       gid: agent.gid,
       timeout: 10000,
-      limit: 65536,
+      // Native routing tables can exceed 12.6 MB; retain a bounded command-specific limit.
+      limit: 32 * 1024 * 1024,
     });
     if (!routes) throw Error('boundary-pf-effects');
     const gateway = physicalGateway(routes.toString('utf8'));
