@@ -308,3 +308,47 @@ test('ошибочный доверенный ввод отклоняется б
     await fs.rm(f.root, { recursive: true, force: true });
   }
 });
+
+function installedBoundaryPlan() {
+  const keys = {
+    owner: publicKey(21),
+    launch: publicKey(22),
+    host: publicKey(23),
+    dev: publicKey(24),
+  };
+  const { planInstalledSystemInstall } = require('../../base/system-install-layout.js') as {
+    planInstalledSystemInstall(input: unknown): { ok: true; plan: Plan } | { ok: false };
+  };
+  const result = planInstalledSystemInstall({
+    owner: { uid: 501, home: '/fixture/owner' },
+    agent: { uid: 778, name: 'executor', home: '/fixture/agent' },
+    keys,
+    sha: 'a'.repeat(40),
+  });
+  assert.equal(result.ok, true);
+  if (!result.ok) throw Error('installed plan rejected');
+  return { plan: result.plan, keys };
+}
+
+test('installed plan guards PF activation with a one-shot boundary check at boot', () => {
+  const { plan } = installedBoundaryPlan();
+  const task = file(plan, '/Library/LaunchDaemons/foliome-pf.plist');
+  assert.match(task.content, /<key>RunAtLoad<\/key><true\/>/);
+  assert.doesNotMatch(task.content, /<key>KeepAlive<\/key>/);
+  assert.doesNotMatch(task.content, /<string>\/sbin\/pfctl<\/string>/);
+});
+
+test('installed plan guards both executor SSH keys and keeps the separate dev entry', () => {
+  const { plan, keys } = installedBoundaryPlan();
+  const access = file(plan, '/private/etc/ssh/authorized_keys/executor');
+  const terminal = access.content.split('\n').find((line) => line.endsWith(keys.owner));
+  const launch = access.content.split('\n').find((line) => line.endsWith(keys.launch));
+  assert.ok(terminal);
+  assert.ok(launch);
+  assert.match(terminal, /(?:^|,)pty(?:,|\s)/);
+  assert.match(terminal, /(?:^|,)command="[^"]+"/);
+  assert.match(launch, /(?:^|,)command="[^"]+"/);
+  const dev = file(plan, '/private/etc/ssh/authorized_keys/dev');
+  assert.ok(dev.content.trim().endsWith(keys.dev));
+  assert.doesNotMatch(dev.content, /(?:^|,)command=/);
+});
