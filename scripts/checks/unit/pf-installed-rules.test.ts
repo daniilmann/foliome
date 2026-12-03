@@ -374,3 +374,77 @@ test('неполный набор PF не запускает сетевые эф
   );
   assert.deepEqual(calls, []);
 });
+
+const sshProfile = [
+  'listenaddress 127.0.0.1:22',
+  'authenticationmethods publickey',
+  'authorizedkeysfile /etc/ssh/authorized_keys/%u',
+  'authorizedkeyscommand none',
+  'permitrootlogin no',
+  'passwordauthentication no',
+  'kbdinteractiveauthentication no',
+  'disableforwarding yes',
+  'permituserenvironment no',
+  'permituserrc no',
+  'hostkey /etc/ssh/ssh_host_ed25519_key',
+  'hostkeyalgorithms ssh-ed25519',
+  'allowusers synthetic@127.0.0.1 dev@127.0.0.1',
+].join('\n');
+
+for (const [name, scannedKey, accepted] of [
+  ['совпадающий ключ', 'ssh-ed25519 synthetic-key', true],
+  ['другой ключ', 'ssh-ed25519 wrong-key', false],
+  ['дубликат ключа', 'ssh-ed25519 synthetic-key\n127.0.0.1 ssh-ed25519 synthetic-key', false],
+] as const) {
+  test(`живая проверка SSH: ${name}`, async () => {
+    // Capture a spawn guard at module load so an unmocked SSH command cannot run.
+    const childProcess = require('node:child_process') as typeof import('node:child_process');
+    const modulePath = require.resolve('../../../base/install-platform.js');
+    const previous = require.cache[modulePath];
+    const spawn = childProcess.spawn;
+    delete require.cache[modulePath];
+    let checkLiveBoundary;
+    try {
+      childProcess.spawn = (() => {
+        throw Error('unexpected external command');
+      }) as typeof childProcess.spawn;
+      ({ checkLiveBoundary } = require(modulePath));
+    } finally {
+      childProcess.spawn = spawn;
+      if (previous) require.cache[modulePath] = previous;
+      else delete require.cache[modulePath];
+    }
+
+    const calls: Array<{ program: string; args: string[] }> = [];
+    const deps = {
+      output: async (program: string, args: string[]) => {
+        calls.push({ program, args });
+        if (program === '/sbin/pfctl') return expected;
+        if (program === '/usr/sbin/sshd') return sshProfile;
+        if (program === '/usr/bin/ssh-keyscan') {
+          const banner = args.includes('-q') ? '' : '# 127.0.0.1:22 SSH-2.0-synthetic\n';
+          return banner + '127.0.0.1 ' + scannedKey;
+        }
+        throw Error('unexpected command');
+      },
+      livePfPolicy: async () => good(),
+      checkPfEffects: async () => {},
+      probeAsOwner: async () => 'refused',
+    };
+    const result = checkLiveBoundary(
+      'ssh-ed25519 synthetic-key',
+      { name: 'synthetic', uid: 503, gid: 20 },
+      { uid: 501, gid: 20 },
+      deps,
+    );
+    if (accepted) assert.deepEqual(await result, good());
+    else await assert.rejects(result, { message: 'boundary-refused' });
+    assert.deepEqual(calls.slice(1), [
+      { program: '/usr/sbin/sshd', args: ['-T', '-f', '/private/etc/ssh/sshd_config'] },
+      {
+        program: '/usr/bin/ssh-keyscan',
+        args: ['-q', '-T', '3', '-t', 'ed25519', '127.0.0.1'],
+      },
+    ]);
+  });
+}
