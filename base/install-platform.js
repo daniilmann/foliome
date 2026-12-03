@@ -6,7 +6,8 @@ const { constants: fsConstants } = require('node:fs');
 const path = require('node:path');
 const net = require('node:net');
 const { spawn } = require('node:child_process');
-const { randomBytes, randomUUID } = require('node:crypto');
+const { createHash, randomBytes, randomUUID } = require('node:crypto');
+const { setTimeout: delay } = require('node:timers/promises');
 const { stat, syncDirectory } = require('./install-transaction.js');
 
 const root = '/Library/Application Support/Foliome';
@@ -17,6 +18,7 @@ const sshProfile = path.join(ssh, 'sshd_config.d/000-foliome.conf');
 const hostFile = path.join(ssh, 'ssh_host_ed25519_key');
 const pfFile = '/private/etc/pf.anchors/foliome';
 const plist = '/Library/LaunchDaemons/foliome-pf.plist';
+const rootFence = path.join(root, '.update-pending');
 const anchor = 'com.apple/foliome';
 const executor = 'executor';
 const executorHome = '/Users/executor';
@@ -196,6 +198,7 @@ const fixed = new Set([
   path.join(root, 'executor/root'),
   path.join(root, 'executor/root/work'),
   path.join(root, 'executor/root/launch'),
+  path.join(root, 'executor/root/owner-entry'),
   path.join(root, 'executor/root/channel-client'),
   path.join(root, 'executor/share'),
   path.join(root, 'installation-release.json'),
@@ -238,6 +241,111 @@ async function setAcl(file, entries) {
 async function requireAcl(file, entries) {
   if (JSON.stringify(await acl(file)) !== JSON.stringify(entries))
     throw Error('boundary-permissions');
+}
+
+/** @param {string} file @param {number} mode @param {number} limit */
+async function openProtectedFile(file, mode, limit) {
+  await rootParents(path.dirname(file));
+  const handle = await fs.open(
+    file,
+    fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK,
+  );
+  try {
+    const opened = await handle.stat();
+    if (!fileMode(opened, 0, mode, 0) || opened.size > limit) throw Error('boundary-permissions');
+    await requireAcl(file, []);
+    const named = await fs.lstat(file);
+    if (opened.dev !== named.dev || opened.ino !== named.ino) throw Error('boundary-permissions');
+    return handle;
+  } catch (error) {
+    await handle.close();
+    throw error;
+  }
+}
+
+/** @param {string} file @param {number} mode @param {number} limit */
+async function protectedDigest(file, mode, limit) {
+  const handle = await openProtectedFile(file, mode, limit);
+  try {
+    const before = await handle.stat();
+    if (before.size === 0 || before.size > limit) throw Error('boundary-permissions');
+    const digest = createHash('sha256');
+    let length = 0;
+    for await (const chunk of handle.createReadStream({ autoClose: false, end: before.size - 1 })) {
+      length += chunk.length;
+      digest.update(chunk);
+    }
+    const after = await fs.lstat(file);
+    if (
+      length !== before.size ||
+      after.dev !== before.dev ||
+      after.ino !== before.ino ||
+      after.ctimeMs !== before.ctimeMs ||
+      after.size !== before.size
+    )
+      throw Error('boundary-permissions');
+    return digest.digest('hex');
+  } finally {
+    await handle.close();
+  }
+}
+
+/** @param {string} sha @param {string} mode */
+async function requireExecutorEntry(sha, mode) {
+  if (
+    process.platform !== 'darwin' ||
+    process.arch !== 'arm64' ||
+    process.execPath !== path.join(base, 'node') ||
+    __filename !== path.join(base, 'install-platform.js') ||
+    process.execArgv.join(' ') !== '--disable-sigusr1' ||
+    process.cwd() !== '/' ||
+    !hasCleanInstallerEnvironment() ||
+    !shaPattern.test(sha)
+  )
+    throw Error('boundary-entry');
+  await rootParents(root);
+  await requireAcl(root, []);
+  const before = await fs.lstat(root, { bigint: true });
+  const checkFence = async () => {
+    if (await stat(rootFence)) throw Error('boundary-entry');
+    const now = await fs.lstat(root, { bigint: true });
+    if (before.dev !== now.dev || before.ino !== now.ino || before.ctimeNs !== now.ctimeNs)
+      throw Error('boundary-entry');
+  };
+  await checkFence();
+
+  const { readInstallationRelease } = require('./installation-release.js');
+  const authority = await readInstallationRelease();
+  const agent = await account(executor, true);
+  if (
+    authority.sha !== sha ||
+    authority.executorUid !== agent.uid ||
+    authority.executorGuid !== agent.guid ||
+    agent.uid !== process.getuid() ||
+    agent.uid !== process.geteuid() ||
+    agent.gid !== staff ||
+    agent.gid !== process.getgid() ||
+    agent.gid !== process.getegid() ||
+    agent.home !== executorHome ||
+    agent.shell !== executorShell ||
+    (await protectedDigest(path.join(root, 'installation.json'), 0o644, 4096)) !==
+      createHash('sha256')
+        .update(JSON.stringify({ executorName: executor, executorUid: agent.uid }) + '\n')
+        .digest('hex') ||
+    (await protectedDigest(pfFile, 0o644, 65536)) !== authority.pfDigest
+  )
+    throw Error('boundary-entry');
+  if (
+    mode !== 'executor-channel' &&
+    (!authority.runtime ||
+      (await protectedDigest(path.join(root, 'executor/share', sha, 'codex'), 0o755, 256 << 20)) !==
+        authority.runtime.codex)
+  )
+    throw Error('boundary-entry');
+  await checkFence();
+  if (mode === 'executor-worker') {
+    await waitForExecutorNetwork(checkFence);
+  }
 }
 
 /** @param {string} value */
@@ -688,7 +796,7 @@ function executorInstaller(
       await effects.checkParents(users);
       let value = await progress();
       const exists = await effects.exists();
-      if (!value && exists) return effects.validate(owner);
+      if (!value && exists) fail();
       if (!value) {
         if (await homeEntry(home)) fail();
         let candidate = uidRange.first;
@@ -781,6 +889,67 @@ async function lintProfiles(sshConfig = sshMain, pfConfig = pfFile, job = plist)
   await run('/usr/sbin/sshd', ['-t', '-f', sshConfig]);
   await run('/sbin/pfctl', ['-n', '-a', anchor, '-f', pfConfig]);
   await run('/usr/bin/plutil', ['-lint', '--', job]);
+}
+
+async function checkSshContexts() {
+  await etcAlias();
+  await rootParents(ssh);
+  if (await stat(path.join(ssh, 'sshrc'))) throw Error('boundary-ssh');
+  const expected = new Map(
+    Object.entries({
+      allowagentforwarding: 'no',
+      allowstreamlocalforwarding: 'no',
+      allowtcpforwarding: 'no',
+      authenticationmethods: 'publickey',
+      authorizedkeyscommand: 'none',
+      authorizedkeyscommanduser: 'none',
+      authorizedkeysfile: '/etc/ssh/authorized_keys/%u',
+      authorizedprincipalscommand: 'none',
+      authorizedprincipalscommanduser: 'none',
+      authorizedprincipalsfile: 'none',
+      disableforwarding: 'yes',
+      forcecommand: 'none',
+      hostkey: '/etc/ssh/ssh_host_ed25519_key',
+      hostkeyalgorithms: 'ssh-ed25519',
+      kbdinteractiveauthentication: 'no',
+      listenaddress: '127.0.0.1:22',
+      passwordauthentication: 'no',
+      permitrootlogin: 'no',
+      permittty: 'yes',
+      permittunnel: 'no',
+      permituserenvironment: 'no',
+      permituserrc: 'no',
+      pubkeyacceptedalgorithms: 'ssh-ed25519',
+      pubkeyauthentication: 'yes',
+      strictmodes: 'yes',
+      trustedusercakeys: 'none',
+      usedns: 'no',
+      x11forwarding: 'no',
+    }),
+  );
+  for (const user of [executor, 'dev']) {
+    const effective = await output('/usr/sbin/sshd', [
+      '-T',
+      '-f',
+      sshMain,
+      '-C',
+      `user=${user},host=127.0.0.1,addr=127.0.0.1,laddr=127.0.0.1,lport=22`,
+    ]);
+    const missing = new Map(expected);
+    const users = [];
+    for (const line of effective.split('\n')) {
+      const separator = line.indexOf(' ');
+      if (separator <= 0) throw Error('boundary-ssh');
+      const option = line.slice(0, separator);
+      const value = line.slice(separator + 1);
+      if (['acceptenv', 'setenv', 'subsystem'].includes(option)) throw Error('boundary-ssh');
+      if (option === 'allowusers') users.push(...value.split(' '));
+      if (expected.has(option) && (missing.get(option) !== value || !missing.delete(option)))
+        throw Error('boundary-ssh');
+    }
+    if (missing.size || users.join(' ') !== 'executor@127.0.0.1 dev@127.0.0.1')
+      throw Error('boundary-ssh');
+  }
 }
 
 async function sshSnapshot() {
@@ -948,6 +1117,7 @@ async function restorePf(snapshot) {
     snapshot.rules.length > 65536
   )
     throw Error('restore-failed');
+  if ((await pfSnapshot()).enabled !== snapshot.enabled) throw Error('restore-failed');
   if (snapshot.rules) {
     if (!fileMode(await fs.lstat(pfFile), 0, 0o644, 0)) throw Error('restore-failed');
     await run('/sbin/pfctl', ['-a', anchor, '-f', pfFile]);
@@ -955,8 +1125,7 @@ async function restorePf(snapshot) {
     await run('/sbin/pfctl', ['-a', anchor, '-f', '/dev/null']);
   }
   const current = await pfSnapshot();
-  if (current.enabled && !snapshot.enabled) await run('/sbin/pfctl', ['-d']);
-  if (current.rules !== snapshot.rules || (!current.enabled && snapshot.enabled))
+  if (current.rules !== snapshot.rules || current.enabled !== snapshot.enabled)
     throw Error('restore-failed');
 }
 
@@ -1123,6 +1292,55 @@ function pfDropPackets(listing, uid) {
   return matches[0];
 }
 
+const executorNetworkTarget = 'https://api.openai.com/v1/models';
+
+/** @param {string} url @param {typeof run} runImpl @param {{uid: number, gid: number}} [person] */
+async function networkProbe(url, runImpl, person) {
+  const result = await runImpl(
+    '/usr/bin/curl',
+    [
+      '-q',
+      '--silent',
+      '--output',
+      '/dev/null',
+      '--proxy',
+      '',
+      '--noproxy',
+      '*',
+      '--connect-timeout',
+      '5',
+      '--max-time',
+      '10',
+      '--write-out',
+      '%{exitcode} %{http_code} %{time_namelookup} %{time_connect}',
+      url,
+    ],
+    { ...person, timeout: 12000, limit: 256, accepted: [7, 28] },
+  );
+  const match = /^(\d+) (\d{3}) (\d+\.\d+) (\d+\.\d+)$/.exec(result?.toString('utf8') ?? '');
+  if (!match) throw Error('boundary-pf-effects');
+  return {
+    code: Number(match[1]),
+    status: Number(match[2]),
+    dns: Number(match[3]),
+    connect: Number(match[4]),
+  };
+}
+
+/** @param {() => Promise<void>} checkFence @param {typeof run} [runImpl] @param {typeof delay} [wait] */
+async function waitForExecutorNetwork(checkFence, runImpl = run, wait = delay) {
+  for (const milliseconds of [0, 1000, 2000, 4000]) {
+    if (milliseconds) await wait(milliseconds);
+    await checkFence();
+    const result = await networkProbe(executorNetworkTarget, runImpl).catch(() => null);
+    if (result?.code === 0 && result.status === 401) {
+      await checkFence();
+      return;
+    }
+  }
+  throw Error('boundary-pf-effects');
+}
+
 /** @param {{uid: number, gid: number}} owner @param {{uid: number, gid: number}} agent
  * @param {typeof run} [runImpl] */
 async function checkPfEffects(owner, agent, runImpl = run) {
@@ -1138,50 +1356,13 @@ async function checkPfEffects(owner, agent, runImpl = run) {
   }
   if (owner.uid === agent.uid) throw Error('boundary-pf-effects');
   try {
-    const probe = async (person, url) => {
-      const result = await runImpl(
-        '/usr/bin/curl',
-        [
-          '-q',
-          '--silent',
-          '--output',
-          '/dev/null',
-          '--proxy',
-          '',
-          '--noproxy',
-          '*',
-          '--connect-timeout',
-          '5',
-          '--max-time',
-          '10',
-          '--write-out',
-          '%{exitcode} %{http_code} %{time_namelookup} %{time_connect}',
-          url,
-        ],
-        {
-          uid: person.uid,
-          gid: person.gid,
-          timeout: 12000,
-          limit: 256,
-          accepted: [7, 28],
-        },
-      );
-      const match = /^(\d+) (\d{3}) (\d+\.\d+) (\d+\.\d+)$/.exec(result?.toString('utf8') ?? '');
-      if (!match) throw Error('boundary-pf-effects');
-      return {
-        code: Number(match[1]),
-        status: Number(match[2]),
-        dns: Number(match[3]),
-        connect: Number(match[4]),
-      };
-    };
-    const positive = await probe(owner, 'https://iana.org/');
+    const positive = await networkProbe('https://iana.org/', runImpl, owner);
     if (positive.code !== 0 || positive.status < 200 || positive.status >= 400)
       throw Error('boundary-pf-effects');
-    const openai = await probe(agent, 'https://api.openai.com/v1/models');
+    const openai = await networkProbe(executorNetworkTarget, runImpl, agent);
     if (openai.code !== 0 || openai.status !== 401) throw Error('boundary-pf-effects');
     const denied = async (url, mode) => {
-      const result = await probe(agent, url);
+      const result = await networkProbe(url, runImpl, agent);
       if (
         !(mode === 'inbound' ? [7, 28].includes(result.code) : result.code === 28) ||
         result.status !== 0 ||
@@ -1270,6 +1451,7 @@ async function checkLiveBoundary(
 module.exports = {
   accountAttributes,
   checkExecutorGroups,
+  checkSshContexts,
   swapDirectories,
   acl,
   authorize,
@@ -1291,6 +1473,7 @@ module.exports = {
   loadPf,
   localExecutor,
   localOwner,
+  openProtectedFile,
   pfFile,
   pfSnapshot,
   plist,
@@ -1299,6 +1482,7 @@ module.exports = {
   restorePf,
   restoreSsh,
   root,
+  rootFence,
   rootParents,
   run,
   setAcl,
@@ -1308,10 +1492,21 @@ module.exports = {
   sshProfile,
   stat,
   verifyHostKey,
+  waitForExecutorNetwork,
 };
 
 if (require.main === module) {
+  const [, , mode, sha] = process.argv;
   if (
+    process.argv.length === 4 &&
+    ['executor-entry', 'executor-worker', 'executor-channel'].includes(mode)
+  )
+    requireExecutorEntry(sha, mode).catch((error) => {
+      const code = error.message === 'boundary-pf-effects' ? error.message : 'boundary-entry';
+      process.stderr.write(code + '\n');
+      process.exitCode = 1;
+    });
+  else if (
     process.argv.length !== 3 ||
     process.argv[2] !== 'pf-probe' ||
     process.getuid() === 0 ||

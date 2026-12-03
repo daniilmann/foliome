@@ -21,6 +21,7 @@ const {
   releasePolicy,
 } = require('./installation-release.js');
 const { stageReleaseFromOrigin } = require('./release-pipeline.js');
+const { deviceAuthCommand } = require('./system-install-layout.js');
 
 const system = '/Library/Application Support/Foliome';
 const { parseInstalledConfig, parseInstalledSource } = require(
@@ -315,10 +316,7 @@ async function initializeConfig(data, source, executorUid) {
   });
 }
 
-function signIn(data, sha) {
-  const executor = '/Users/executor/Library/Application Support/Foliome';
-  const codex = `'${system}/executor/share/${sha}/codex'`;
-  const settings = `/usr/bin/env -i PATH=/usr/bin:/bin 'HOME=${executor}' 'CODEX_HOME=${executor}/codex' 'TMPDIR=${executor}/tmp'`;
+function signIn(data) {
   const identity = path.join(data, 'ssh/owner_ed25519');
   const knownHosts = path.join(data, 'known_hosts');
   return (
@@ -351,7 +349,7 @@ function signIn(data, sha) {
         '-o',
         'ConnectTimeout=5',
         'executor@127.0.0.1',
-        `${settings} ${codex} login status >/dev/null 2>&1 || exec ${settings} ${codex} login --device-auth`,
+        deviceAuthCommand,
       ],
       { cwd: '/', env: {}, stdio: 'inherit' },
     ).status === 0
@@ -412,7 +410,7 @@ async function main() {
     return stageInstall(data, sha, dev, current, work, sourceMode === 'provided');
   if (!current) throw Error('owner-approval');
   await initializeConfig(data, source, current.executorUid);
-  if (!signIn(data, sha)) throw Error('owner-sign-in');
+  if (!signIn(data)) throw Error('owner-sign-in');
   await rootParents(path.join(system, 'base'));
   const launch = path.join(system, 'base/launch');
   if (!fileMode(await fs.lstat(launch), 0, 0o755, 0)) throw Error('owner-boundary');

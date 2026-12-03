@@ -14,6 +14,7 @@ const shaPattern = /^[a-f0-9]{40}$/;
 const nodeVersion = '26.13.1';
 const codexVersion = '0.167.0';
 const codexMember = 'codex-aarch64-apple-darwin';
+const deviceAuthCommand = 'foliome-device-auth';
 
 // Pinned Cloudflare destination ranges supplied for this release. Account-specific
 // reachability is an installation gate. PF cannot distinguish hosts on shared addresses.
@@ -191,6 +192,7 @@ function sshServer(agent, hostKey) {
     'AuthorizedKeysFile /etc/ssh/authorized_keys/%u',
     'AuthorizedKeysCommand none',
     'TrustedUserCAKeys none',
+    'UseDNS no',
     'StrictModes yes',
     'AuthenticationMethods publickey',
     'PubkeyAuthentication yes',
@@ -258,13 +260,53 @@ function workerGuard(root, agent) {
   ];
 }
 
-function worker(root, agent, { codex, home, codexHome, client, work, tmp }) {
+function verifyEntry(root, sha, mode) {
+  return [
+    'cd /',
+    `/usr/bin/env -i '${root}/base/node' --disable-sigusr1 '${root}/base/install-platform.js' '${mode}' '${sha}'`,
+  ];
+}
+
+function executorEnvironment({ home, codexHome, tmp }) {
+  return `/usr/bin/env -i PATH=${systemPath} 'HOME=${home}' 'CODEX_HOME=${codexHome}' 'TMPDIR=${tmp}'`;
+}
+
+function ownerEntry(root, agent, { codex, home, codexHome, tmp, sha }) {
+  const shell = executorEnvironment({ home: agent.home, codexHome, tmp });
+  const auth = executorEnvironment({ home, codexHome, tmp });
+  return lines(
+    ...workerGuard(root, agent),
+    ...verifyEntry(root, sha, 'executor-entry'),
+    'case "${SSH_ORIGINAL_COMMAND-}" in',
+    '  "")',
+    '    [ -t 0 ] && [ -t 1 ] || exit 1',
+    '    case "${TERM-}" in ""|*[!A-Za-z0-9._+-]*) TERM=dumb;; esac',
+    `    cd '${agent.home}'`,
+    `    exec ${shell} "TERM=$TERM" USER=executor LOGNAME=executor SHELL=/bin/sh /bin/sh -i`,
+    '    ;;',
+    `  ${deviceAuthCommand})`,
+    '    if [ -t 0 ] || [ -t 1 ]; then exit 1; fi',
+    `    ${auth} '${codex}' login status >/dev/null 2>&1 ||`,
+    `      exec ${auth} '${codex}' login --device-auth`,
+    '    ;;',
+    '  *) exit 1;;',
+    'esac',
+  );
+}
+
+function worker(root, agent, { codex, home, codexHome, client, work, tmp, sha }) {
   const server = `mcp_servers={ foliome = { command = "${client}", enabled_tools = ${JSON.stringify(tools)}, required = true } }`;
   return lines(
     ...workerGuard(root, agent),
+    ...(sha
+      ? [
+          '[ -z "${SSH_ORIGINAL_COMMAND-}" ] && [ ! -t 0 ] && [ ! -t 1 ] || exit 1',
+          ...verifyEntry(root, sha, 'executor-worker'),
+        ]
+      : []),
     `LC_ALL=C /usr/bin/stat -f '%HT %u %g %Lp %l' '${codex}' | /usr/bin/grep -Fqx 'Regular File 0 0 755 1' || exit 1`,
     `cd '${work}'`,
-    `exec /usr/bin/env -i PATH=${systemPath} 'HOME=${home}' 'CODEX_HOME=${codexHome}' 'TMPDIR=${tmp}' \\`,
+    `exec ${executorEnvironment({ home, codexHome, tmp })} \\`,
     `  '${codex}' exec --disable apps --disable shell_tool --disable unified_exec --disable skill_search \\`,
     '  --strict-config --ignore-user-config --ignore-rules --sandbox read-only --ephemeral --skip-git-repo-check \\',
     `  -c '${server}' -c 'approval_policy="never"' -c 'web_search="disabled"' \\`,
@@ -360,6 +402,9 @@ function compile(root, { owner, agent, keys }, t, release) {
   const agentData = userRoot(agent.home);
   const codexHome = path.join(agentData, 'codex');
   const tmp = path.join(agentData, 'tmp');
+  const sha = installed ? release.sha : undefined;
+  const ownerCommand = path.join(commands, 'owner-entry');
+  const execution = { codex, home: agentData, codexHome, tmp, sha };
   const files = [];
   const directories = [];
   function file(destination, uid, mode, content, acl) {
@@ -422,7 +467,7 @@ function compile(root, { owner, agent, keys }, t, release) {
     0,
     0o600,
     lines(
-      `${keyOptions},pty ${keys.owner}`,
+      `${keyOptions},pty${installed ? `,command="exec '${ownerCommand}'"` : ''} ${keys.owner}`,
       `${keyOptions},command="exec '${t.wrapper}'" ${keys.launch}`,
     ),
     [`user:${agent.name} allow read`],
@@ -430,13 +475,18 @@ function compile(root, { owner, agent, keys }, t, release) {
   file(t.devKeys, 0, 0o600, lines(`${keyOptions} ${keys.dev}`), ['user:dev allow read']);
   file(t.pfAnchor, 0, 0o644, pfRules(agent));
   file(t.pfTask, 0, 0o644, pfPlist(t.pfAnchor, installed));
+  if (installed) file(ownerCommand, 0, 0o755, ownerEntry(root, agent, execution));
+  file(t.wrapper, 0, 0o755, worker(root, agent, { ...execution, client: t.client, work }));
   file(
-    t.wrapper,
+    t.client,
     0,
     0o755,
-    worker(root, agent, { codex, home: agentData, codexHome, client: t.client, work, tmp }),
+    lines(
+      ...workerGuard(root, agent),
+      ...(sha ? verifyEntry(root, sha, 'executor-channel') : []),
+      `exec /usr/bin/nc -U '${t.socket}'`,
+    ),
   );
-  file(t.client, 0, 0o755, lines(...workerGuard(root, agent), `exec /usr/bin/nc -U '${t.socket}'`));
 
   const paths = {
     root,
@@ -540,4 +590,4 @@ function planInstalledSystemInstall(input) {
   }
 }
 
-module.exports = { planSystemInstall, planInstalledSystemInstall };
+module.exports = { deviceAuthCommand, planSystemInstall, planInstalledSystemInstall };

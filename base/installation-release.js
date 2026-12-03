@@ -1,11 +1,9 @@
 'use strict';
 
-const fs = require('node:fs/promises');
-const { constants } = require('node:fs');
 const { createHash } = require('node:crypto');
 const path = require('node:path');
 const { productionRepository } = require('./release-origin.js');
-const { requireAcl, rootParents } = require('./install-platform.js');
+const { openProtectedFile, requireAcl, rootParents } = require('./install-platform.js');
 const systemRoot = '/Library/Application Support/Foliome';
 const { readReleaseCheckPins, isReleaseNewer } = require(
   __dirname === path.join(systemRoot, 'base') ? './release-policy.ts' : '../core/domain/release.ts',
@@ -122,22 +120,9 @@ async function readInstallationRelease() {
   const file = path.join(systemRoot, 'installation-release.json');
   await rootParents(systemRoot);
   await requireAcl(systemRoot, []);
-  const handle = await fs.open(
-    file,
-    constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
-  );
+  const handle = await openProtectedFile(file, 0o644, limit);
   try {
     const s = await handle.stat();
-    if (
-      !s.isFile() ||
-      s.uid !== 0 ||
-      s.gid !== 0 ||
-      s.nlink !== 1 ||
-      (s.mode & 0o7777) !== 0o644 ||
-      s.size > limit
-    )
-      throw Error('boundary-state');
-    await requireAcl(file, []);
     const bytes = Buffer.alloc(limit + 1);
     let length = 0;
     while (length < bytes.length) {

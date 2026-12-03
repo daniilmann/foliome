@@ -22,6 +22,7 @@ const {
   authorize,
   base,
   checkLiveBoundary,
+  checkSshContexts,
   dirMode,
   etcAlias,
   executorInstaller,
@@ -39,6 +40,7 @@ const {
   restorePf,
   restoreSsh,
   root,
+  rootFence,
   rootParents,
   run,
   setAcl,
@@ -53,7 +55,6 @@ const {
 
 const authority = path.join(root, 'installation-release.json');
 const admin = path.join(root, '.install');
-const rootFence = path.join(root, '.update-pending');
 const node = path.join(base, 'node');
 const sshDirectory = path.dirname(sshProfile);
 const packages = ['node', 'codex', 'playwrightCore'];
@@ -545,7 +546,7 @@ async function asUser(person, mode, sha, input) {
   });
 }
 
-async function checkInstalled(plan, host, agent, owner) {
+async function checkInstalledFiles(plan, host) {
   await lintProfiles();
   for (const file of plan.files.filter((item) => item.uid === 0)) {
     await authorize(file.path);
@@ -557,7 +558,7 @@ async function checkInstalled(plan, host, agent, owner) {
     await requireAcl(file.path, file.acl ?? []);
   }
   if ((await verifyHostKey(hostFile)) !== host) throw Error('boundary-refused');
-  return checkLiveBoundary(host, agent, owner);
+  await checkSshContexts();
 }
 
 async function apply(sha, initialInstall, scratch, journal, accounts) {
@@ -706,9 +707,9 @@ async function apply(sha, initialInstall, scratch, journal, accounts) {
     await systemFile(tx, { path: plan.paths.codex, mode: 0o755, content: runtime.codex });
     await trustedFile(plan.paths.codex, 0o755);
     if (!(await fs.readFile(plan.paths.codex)).equals(runtime.codex)) throw Error('boundary-base');
-    await lintProfiles();
+    await checkInstalledFiles(plan, host);
     await startSsh(lastSsh);
-    const live = await checkInstalled(plan, host, agent, owner);
+    const live = await checkLiveBoundary(host, agent, owner);
     await requireAcl(path.join(root, 'channel'), ['user:executor allow search']);
     if (!handoff) {
       await asUser(agent, 'prepare-executor', sha);
