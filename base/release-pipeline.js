@@ -447,6 +447,7 @@ async function publisherArtifacts(
   });
   if (manifest.pfHelper) {
     if (!Buffer.isBuffer(pfHelperBytes)) throw Error();
+    runtime.pfHelper = manifest.pfHelper.sha256;
     archives.push({
       name: 'pfHelper',
       sha256: manifest.pfHelper.sha256,

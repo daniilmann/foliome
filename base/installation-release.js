@@ -103,7 +103,12 @@ function parseInstallationRelease(value) {
     !Object.values(value.initialWorkflow).every(positive) ||
     !matches(digest, value.keySetSha256) ||
     (value.runtime !== undefined &&
-      (!exact(value.runtime, ['node', 'codex', 'planner']) ||
+      (!exact(value.runtime, [
+        'node',
+        'codex',
+        'planner',
+        ...(value.runtime?.pfHelper === undefined ? [] : ['pfHelper']),
+      ]) ||
         !Object.values(value.runtime).every((value) => matches(digest, value))))
   )
     throw Error('boundary-state');

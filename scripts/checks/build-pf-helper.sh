@@ -9,7 +9,7 @@ compiler=$(xcrun --sdk macosx --find clang)
 
 "$compiler" -arch arm64 -isysroot "$(xcrun --sdk macosx --show-sdk-path)" \
   -mmacosx-version-min=15.0 -g0 -Wl,-no_uuid \
-  -Wall -Wextra -Werror -o "$output" base/foliome-pf.c
+  -Wall -Wextra -Werror -o "$output" scripts/checks/foliome-pf.c
 [[ "$(stat -f '%z' "$output")" -le 1048576 ]]
 codesign --verify "$output"
 [[ "$("$output" abi)" == '40084408 c0104409 c0284459 c028445a 40' ]]

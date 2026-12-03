@@ -593,8 +593,9 @@ async function releaseProof(paths, updates, sha, authority, files) {
           proof.workflow.runId !== authority.initialWorkflow.runId ||
           proof.workflow.attempt !== authority.initialWorkflow.attempt)) ||
       !proof.runtime ||
-      Object.keys(proof.runtime).length !== 3 ||
+      Object.keys(proof.runtime).length !== (authority.runtime?.pfHelper ? 4 : 3) ||
       !['node', 'codex', 'planner'].every((key) => digestPattern.test(proof.runtime[key])) ||
+      proof.runtime.pfHelper !== authority.runtime?.pfHelper ||
       proof.runtime.planner !== files['base/system-install-layout.js'] ||
       (proof.receipt !== undefined && proof.receipt !== receiptDigest(files)) ||
       (proof.previous !== undefined && !shaPattern.test(proof.previous))

@@ -2,7 +2,7 @@
 
 This fork develops a trusted local application for controlled reading of a source in Chrome. Its kernel mediates preparation sessions, filters page snapshots, controls permitted reads, and records decisions. An owner interface and an isolated executor channel are included. Preparation keeps the executor disconnected while the browser observes a pending sign-in. Finish sign-in in the source window, then use the existing continuation action. The current implementation is an early local candidate, not a complete financial synchronization product.
 
-The installer checks the complete installed packet-filter rules and tables, then tests network access under the owner and executor identities before the loopback probe. A network check failure stops installation with `boundary-pf-effects`. The installer and each executor launch also use a short-lived local listener and require a refused connection while it remains active. This listener alone does not verify the effective network allow and deny policy. The first-install command below prepares the local application, the system boundary, and a Codex sign-in for the local executor. On macOS, the installer clears the system text encoding variable at startup and recognizes the system's confirmation that the executor has no sudo access with exit status 0 or 1. End-to-end acceptance uses a synthetic source in the owner's session on the intended Mac. Failure and interruption cases run in tests or CI with synthetic state. In CI, each browser scenario in the affected serial groups has its own timeout. Bank integrations, scheduled collection, transaction accounting, and the legacy dashboard are not part of the trusted application. The retained legacy source is not the trusted execution path; its standalone dashboard dependency manifests are not included.
+The installer checks the complete installed packet-filter rules and tables, then tests network access under the owner and executor identities before the loopback probe. A network check failure stops installation with `boundary-pf-effects`. The installer and each executor launch also use a short-lived local listener and require a refused connection while it remains active. This listener alone does not verify the effective network allow and deny policy. The first-install command below prepares the local application, the system boundary, and a Codex sign-in for the local executor. On macOS, the installer clears the system text encoding variable at startup and recognizes the system's confirmation that the executor has no sudo access with exit status 0 or 1. End-to-end acceptance uses the approved source in the owner's session on the intended Mac. Failure and interruption cases run in tests or CI with synthetic state. In CI, each browser scenario in the affected serial groups has its own timeout. Bank integrations, scheduled collection, transaction accounting, and the legacy dashboard are not part of the trusted application. The retained legacy source is not the trusted execution path; its standalone dashboard dependency manifests are not included.
 
 This release is for first installation only. An installed base without the PF helper artifact contract rejects this manifest before system changes. A transition from that trusted base requires a separately planned trusted-base transition. First installation handles scoped bridge and tunnel routes and IPv4 route tables up to 32 MiB. It tests the physical gateway when present and verifies the local SSH host key using quiet OpenSSH output.
 
@@ -12,24 +12,24 @@ Run this from the owner's administrator account in the Mac's local Terminal on A
 
 First installation replaces SSH configuration and managed authorization files and installs a packet-filter anchor and its startup job. Before running the command, check the current packet-filter state and the ownership, permissions, and ACLs of SSH paths. The installer expects mode 0711 on an existing managed SSH keys directory. An existing executor must pass the installer checks for its /bin/sh login shell, home permissions, and group membership against the installer's allowlist. On compatible macOS configurations the installer also verifies the local SSH access group and recognized inherited groups. Check that shared resources grant no additional access to owner data before installation. Use the reviewed transition to preserve the existing account, home directory, host key, and developer SSH access. Preserve the affected files and service states with a recovery path from the Mac's local Terminal.
 
-After installation, verify the normal developer SSH connection and try controlled reading with the synthetic source. Verify the installed network allow and deny rules with harmless connection checks both before and after reboot. Test failure and interruption cases in dev or CI.
+After installation, verify the normal developer SSH connection and try controlled reading with the approved source. Verify the installed network allow and deny rules with harmless connection checks both before and after reboot. Test failure and interruption cases in dev or CI.
 
-Prepare `~/foliome-first-install.json` in the owner's private home with mode `0600`. Replace all illustrative values with the approved public key for the local `dev` account and the source settings supplied for this installation. An HTTPS synthetic fixture can supply the source. Keep passwords, tokens, and private SSH keys out of this file. The installed boundary supplies the executor UID.
+Prepare `~/foliome-first-install.json` in the owner's private home with mode `0600`. Replace all illustrative values with the approved public key for the local `dev` account and the source settings supplied for this installation. Keep passwords, tokens, and private SSH keys out of this file. The installed boundary supplies the executor UID.
 
 ```json
 {
   "developerPublicKey": "ssh-ed25519 APPROVED_DEVELOPER_PUBLIC_KEY",
   "source": {
-    "url": "https://fixture.example.invalid/start",
-    "sessionId": "fixture-session",
-    "sourceId": "fixture-source",
-    "accessId": "fixture-access",
-    "instruction": "Read the synthetic fixture."
+    "url": "https://source.example.invalid/start",
+    "sessionId": "example-session",
+    "sourceId": "example-source",
+    "accessId": "example-access",
+    "instruction": "Read the approved source."
   }
 }
 ```
 
-Optionally prepare `~/foliome-archives` as a private directory (mode `0700`) containing the release archives named `node`, `codex`, and `playwrightCore` (regular files, mode `0600`). Each must be nonempty and no larger than 128 MiB, 256 MiB, and 32 MiB respectively. If that directory is present, all three must be valid; a missing or invalid member stops installation. If absent, the installer downloads the archives under the owner account. Keep the originals for retries.
+Optionally prepare `~/foliome-archives` as a private directory (mode `0700`) containing the release files named `node`, `codex`, `playwrightCore`, and `pfHelper` (regular files, mode `0600`). Save the release asset `foliome-pf-arm64` as `pfHelper`. The files must be nonempty, with size limits of 128 MiB, 256 MiB, 32 MiB, and 1 MiB respectively. When the directory is absent, the installer downloads the release files under the owner account. A prepared directory with a missing or invalid file stops installation. Keep the originals for retries.
 
 Replace `APPROVED_INITIAL_SHA` in the command below. Enter the administrator password at the Terminal prompt. Then open the official device sign-in link shown by Codex and complete sign-in in the browser. The command opens Foliome when sign-in succeeds.
 
@@ -53,8 +53,13 @@ if [ -e "$3" ] || [ -L "$3" ]; then
   /bin/mkdir -m 700 "$work/archives" 2>/dev/null || {
     echo 'Cannot prepare archive copy; fix the prepared archives and retry.' >&2; exit 1;
   }
-  for name in node codex playwrightCore; do
-    case "$name" in node) limit=134217728 ;; codex) limit=268435456 ;; playwrightCore) limit=33554432 ;; esac
+  for name in node codex playwrightCore pfHelper; do
+    case "$name" in
+      node) limit=134217728 ;;
+      codex) limit=268435456 ;;
+      playwrightCore) limit=33554432 ;;
+      pfHelper) limit=1048576 ;;
+    esac
     file=$3/$name
     [ ! -L "$file" ] && [ -f "$file" ] && [ "$(/usr/bin/stat -f %Lp "$file" 2>/dev/null)" = 600 ] || {
       echo "Invalid prepared archive $name; replace or fix it and retry." >&2; exit 1;

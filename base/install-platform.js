@@ -12,6 +12,7 @@ const { stat, syncDirectory } = require('./install-transaction.js');
 
 const root = '/Library/Application Support/Foliome';
 const base = path.join(root, 'base');
+const pfHelperFile = path.join(base, 'bin', 'foliome-pf-arm64');
 const ssh = '/private/etc/ssh';
 const sshMain = path.join(ssh, 'sshd_config');
 const sshProfile = path.join(ssh, 'sshd_config.d/000-foliome.conf');
@@ -36,6 +37,7 @@ const programs = new Set([
   '/bin/ls',
   '/usr/bin/curl',
   '/usr/sbin/netstat',
+  '/usr/sbin/sysctl',
   '/sbin/pfctl',
   '/usr/bin/dscl',
   '/usr/bin/id',
@@ -215,7 +217,8 @@ const fixed = new Set([
 
 /** @param {string} target */
 function isApprovedSystemPath(target) {
-  if (fixed.has(target)) return true;
+  if (fixed.has(target) || target === pfHelperFile || target === path.dirname(pfHelperFile))
+    return true;
   const parts = target.slice(root.length + 1).split('/');
   return (
     target.startsWith(root + '/executor/share/') &&
@@ -290,6 +293,50 @@ async function protectedDigest(file, mode, limit) {
   }
 }
 
+/**
+ * @param {unknown} value
+ * @param {{sha: string, pfDigest: string, executorUid: number, executorGuid: string}} authority
+ * @param {string} bootId
+ */
+function matchesBootEvidence(value, authority, bootId) {
+  if (!value || typeof value !== 'object') return false;
+  const evidence = /** @type {Record<string, unknown>} */ (value);
+  return (
+    Object.keys(evidence).length === 6 &&
+    /^[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}$/.test(bootId) &&
+    evidence.bootId === bootId.toLowerCase() &&
+    evidence.sha === authority.sha &&
+    evidence.pfDigest === authority.pfDigest &&
+    evidence.executorUid === authority.executorUid &&
+    evidence.executorGuid === authority.executorGuid &&
+    typeof evidence.checkedAt === 'string' &&
+    /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(evidence.checkedAt) &&
+    Number.isFinite(Date.parse(evidence.checkedAt))
+  );
+}
+
+/** @param {{sha: string, pfDigest: string, executorUid: number, executorGuid: string}} authority */
+async function requireBootEvidence(authority) {
+  const handle = await openProtectedFile(path.join(root, 'pf-boot.json'), 0o644, 2048);
+  try {
+    const bytes = Buffer.alloc(2049);
+    let size = 0;
+    while (size < bytes.length) {
+      const { bytesRead } = await handle.read(bytes, size, bytes.length - size, size);
+      if (bytesRead === 0) break;
+      size += bytesRead;
+    }
+    if (size === bytes.length) throw Error('boundary-entry');
+    const evidence = JSON.parse(
+      new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(0, size)),
+    );
+    const bootId = await output('/usr/sbin/sysctl', ['-n', 'kern.bootsessionuuid']);
+    if (!matchesBootEvidence(evidence, authority, bootId)) throw Error('boundary-entry');
+  } finally {
+    await handle.close();
+  }
+}
+
 /** @param {string} sha @param {string} mode */
 async function requireExecutorEntry(sha, mode) {
   if (
@@ -316,6 +363,7 @@ async function requireExecutorEntry(sha, mode) {
 
   const { readInstallationRelease } = require('./installation-release.js');
   const authority = await readInstallationRelease();
+  if (authority.runtime?.pfHelper) await requireBootEvidence(authority);
   const agent = await account(executor, true);
   if (
     authority.sha !== sha ||
@@ -1449,6 +1497,8 @@ async function checkLiveBoundary(
 }
 
 module.exports = {
+  matchesBootEvidence,
+  pfHelperFile,
   accountAttributes,
   checkExecutorGroups,
   checkSshContexts,

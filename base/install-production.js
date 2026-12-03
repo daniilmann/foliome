@@ -32,7 +32,9 @@ const {
   loadPf,
   localExecutor,
   localOwner,
+  openProtectedFile,
   pfFile,
+  pfHelperFile,
   pfSnapshot,
   plist,
   readOwnerStage,
@@ -60,6 +62,7 @@ const sshDirectory = path.dirname(sshProfile);
 const packages = ['node', 'codex', 'playwrightCore'];
 const directoryFor = (home) => path.join(home, 'Library/Application Support/Foliome');
 const maxArtifact = 256 * 1024 * 1024;
+const maxPfHelper = 1024 * 1024;
 const hash = (bytes) => createHash('sha256').update(bytes).digest('hex');
 const trustedNames = [
   'activation-state.js',
@@ -135,8 +138,12 @@ async function observe(sha, current, scratch, owner, initialInstall, handoff) {
   const selectedPackages = evidence.pfHelperSha256 ? [...packages, 'pfHelper'] : packages;
   for (const name of selectedPackages) {
     const relative = '.release-artifacts/' + name;
-    const limit = name === 'pfHelper' ? 1024 * 1024 : maxArtifact;
-    const observedBytes = await fs.readFile(path.join(evidence.stagingDir, relative));
+    const limit = name === 'pfHelper' ? maxPfHelper : maxArtifact;
+    const observedFile = path.join(evidence.stagingDir, relative);
+    const observedBytes =
+      name === 'pfHelper'
+        ? await readPfHelper(observedFile, 0o600)
+        : await fs.readFile(observedFile);
     const bytes = initialInstall ? observedBytes : await get(relative, 0o600, limit);
     if (bytes.length > limit || !bytes.equals(observedBytes)) throw Error('release-stage');
     await fs.writeFile(path.join(accepted, relative), bytes, { flag: 'wx', mode: 0o600 });
@@ -188,6 +195,26 @@ async function compareBase(tree) {
 
 const plannerPath = 'base/system-install-layout.js';
 
+async function readPfHelper(file, mode) {
+  const handle = await openProtectedFile(file, mode, maxPfHelper);
+  try {
+    const before = await handle.stat();
+    if (before.size < 1 || before.size > maxPfHelper) throw Error('boundary-base');
+    const bytes = Buffer.alloc(before.size);
+    for (let offset = 0; offset < bytes.length;) {
+      const { bytesRead } = await handle.read(bytes, offset, bytes.length - offset, offset);
+      if (bytesRead === 0) throw Error('boundary-base');
+      offset += bytesRead;
+    }
+    const after = await handle.stat();
+    if (after.size !== before.size || after.ctimeMs !== before.ctimeMs)
+      throw Error('boundary-base');
+    return bytes;
+  } finally {
+    await handle.close();
+  }
+}
+
 async function installedRuntime(current) {
   const runtime = {};
   const paths = {
@@ -196,11 +223,8 @@ async function installedRuntime(current) {
     planner: path.join(base, 'system-install-layout.js'),
   };
   for (const [kind, file] of Object.entries(paths)) {
-    await rootParents(path.dirname(file));
-    await trustedFile(file, kind === 'planner' ? 0o644 : 0o755);
-    const opened = await fs.open(file, 'r');
+    const opened = await openProtectedFile(file, kind === 'planner' ? 0o644 : 0o755, maxArtifact);
     try {
-      if ((await opened.stat()).size > maxArtifact) throw Error('boundary-base');
       const digest = createHash('sha256');
       for await (const chunk of opened.createReadStream({ autoClose: false })) digest.update(chunk);
       runtime[kind] = digest.digest('hex');
@@ -208,6 +232,10 @@ async function installedRuntime(current) {
     } finally {
       await opened.close();
     }
+  }
+  if (current.runtime?.pfHelper) {
+    runtime.pfHelper = hash(await readPfHelper(pfHelperFile, 0o755));
+    if (runtime.pfHelper !== current.runtime.pfHelper) throw Error('boundary-base');
   }
   await rootParents(path.dirname(pfFile));
   await trustedFile(pfFile, 0o644);
@@ -218,7 +246,11 @@ async function installedRuntime(current) {
 
 async function needsRoot({ stage, manifest, runtime, kind }, current) {
   const installed = await installedRuntime(current);
-  if (stage.tree.find((entry) => entry.path === plannerPath)?.sha256 !== installed.planner)
+  if (
+    stage.tree.find((entry) => entry.path === plannerPath)?.sha256 !== installed.planner ||
+    manifest.pfHelper?.sha256 !== installed.pfHelper ||
+    runtime.pfHelper !== installed.pfHelper
+  )
     throw Error('incompatible');
   const baseChanged =
     kind === 'update' && ((await compareBase(stage.tree)) || runtime.node !== installed.node);
@@ -483,7 +515,7 @@ async function planFor(selected, owner, agent, scratch) {
   return { plan, settings, host, newHostKey, pf, task };
 }
 
-async function replaceTrustedBase(tx, selected, executable) {
+async function replaceTrustedBase(tx, selected, executable, pfHelper) {
   async function put(file, bytes, mode) {
     const handle = await fs.open(file, 'wx', 0o600);
     try {
@@ -507,6 +539,14 @@ async function replaceTrustedBase(tx, selected, executable) {
           await fs.readFile(path.join(selected.stage.stagingDir, source)),
           source === 'base/launch' ? 0o755 : 0o644,
         );
+      }
+      if (pfHelper) {
+        const bin = path.join(temp, 'bin');
+        await fs.mkdir(bin, { mode: 0o755 });
+        await fs.chmod(bin, 0o755);
+        await setAcl(bin, []);
+        await put(path.join(bin, path.basename(pfHelperFile)), pfHelper, 0o755);
+        await syncDirectory(bin);
       }
       await put(path.join(temp, 'node'), executable, 0o755);
       await put(path.join(temp, 'node.sha256'), hash(executable) + '\n', 0o600);
@@ -613,11 +653,21 @@ async function apply(sha, initialInstall, scratch, journal, accounts) {
     );
     runtime[name] = await verifiedRuntime(archive, name, selected.manifest[name], scratch);
   }
+  if (selected.manifest.pfHelper) {
+    const binary = await readPfHelper(
+      path.join(selected.stage.stagingDir, '.release-artifacts', 'pfHelper'),
+      0o600,
+    );
+    if (hash(binary) !== selected.manifest.pfHelper.sha256) throw Error('release-stage');
+    runtime.pfHelper = binary;
+  }
   const runtimeDigests = {
+    ...(runtime.pfHelper && { pfHelper: hash(runtime.pfHelper) }),
     node: hash(runtime.node),
     codex: hash(runtime.codex),
     planner: selected.stage.tree.find((entry) => entry.path === plannerPath)?.sha256,
   };
+  if (current && runtimeDigests.pfHelper !== current.runtime?.pfHelper) throw Error('incompatible');
   if (
     handoff &&
     !(await needsRoot({ ...selected, runtime: runtimeDigests, kind: handoff.kind }, current))
@@ -706,6 +756,17 @@ async function apply(sha, initialInstall, scratch, journal, accounts) {
         throw Error('boundary-config');
       await systemFile(tx, file);
     }
+    if (runtime.pfHelper && !replaceBase) {
+      await systemDirectory(tx, {
+        path: path.dirname(pfHelperFile),
+        uid: 0,
+        gid: 0,
+        mode: 0o755,
+        acl: [],
+      });
+      await systemFile(tx, { path: pfHelperFile, mode: 0o755, content: runtime.pfHelper });
+      await trustedFile(pfHelperFile, 0o755);
+    }
     await systemFile(tx, { path: plan.paths.codex, mode: 0o755, content: runtime.codex });
     await trustedFile(plan.paths.codex, 0o755);
     if (!(await fs.readFile(plan.paths.codex)).equals(runtime.codex)) throw Error('boundary-base');
@@ -719,7 +780,7 @@ async function apply(sha, initialInstall, scratch, journal, accounts) {
     }
     if ((await localOwner()).uid !== owner.uid) throw Error('boundary-account');
     await verifiedExecutor(agent);
-    if (replaceBase) await replaceTrustedBase(tx, selected, runtime.node);
+    if (replaceBase) await replaceTrustedBase(tx, selected, runtime.node, runtime.pfHelper);
     const accepted = {
       sha,
       initialSha: current?.initialSha ?? sha,
