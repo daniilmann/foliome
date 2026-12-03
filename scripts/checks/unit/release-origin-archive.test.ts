@@ -1,5 +1,6 @@
 const assert: typeof import('node:assert/strict') = require('node:assert/strict');
 const { test }: typeof import('node:test') = require('node:test');
+const { createHash }: typeof import('node:crypto') = require('node:crypto');
 const { readReleaseOrigin } = require('../../../base/release-origin.js');
 
 const version = '1.2.3';
@@ -29,11 +30,12 @@ const names = [
   'migration',
 ];
 
-function fixture() {
+function fixture(helper?: { sha256: string; job: boolean }) {
   const manifest = {
     version,
     codex: { version: '1.0.0', url: codexUrl },
     playwrightCore: { version: '1.64.1' },
+    ...(helper && { pfHelper: { sha256: helper.sha256 } }),
   };
   const ref = { ref: `refs/tags/${tag}`, object: { type: 'commit', sha } };
   const run = {
@@ -49,7 +51,7 @@ function fixture() {
     repository: { full_name: repository },
     pull_requests: [],
   };
-  const jobs = names.map((name) => ({
+  const jobs = (helper?.job ? [...names, 'pf-helper'] : names).map((name) => ({
     name,
     run_id: 42,
     run_attempt: 1,
@@ -137,5 +139,28 @@ test('отклоняет отсутствующий, пустой, слишко�
     assert.deepEqual(f.calls, [['codex', archiveLimit]], defect);
     assert.equal(f.observed(), undefined, defect);
     assert.deepEqual(f.requests, Object.values(urls), defect);
+  }
+});
+
+test('помощник PF требует успешное задание своего SHA и сверяет локальные байты манифеста', async () => {
+  const sha256 = createHash('sha256').update('synthetic bounded archive').digest('hex');
+  for (const [signedJob, pin, ok] of [
+    [true, sha256, true],
+    [false, sha256, false],
+    [true, '0'.repeat(64), false],
+  ] as const) {
+    const f = fixture({ sha256: pin, job: signedJob });
+    const output = await readReleaseOrigin(f.input);
+    assert.deepEqual(output, ok ? { ok: true, sha, version } : { ok: false });
+    assert.deepEqual(
+      f.calls,
+      signedJob
+        ? [
+            ['codex', archiveLimit],
+            ['pfHelper', 1024 * 1024],
+          ]
+        : [],
+    );
+    if (!ok) assert.equal(f.observed(), undefined);
   }
 });

@@ -132,11 +132,13 @@ async function observe(sha, current, scratch, owner, initialInstall, handoff) {
   }
 
   await fs.mkdir(path.join(accepted, '.release-artifacts'), { mode: 0o700 });
-  for (const name of packages) {
+  const selectedPackages = evidence.pfHelperSha256 ? [...packages, 'pfHelper'] : packages;
+  for (const name of selectedPackages) {
     const relative = '.release-artifacts/' + name;
+    const limit = name === 'pfHelper' ? 1024 * 1024 : maxArtifact;
     const observedBytes = await fs.readFile(path.join(evidence.stagingDir, relative));
-    const bytes = initialInstall ? observedBytes : await get(relative, 0o600, maxArtifact);
-    if (!bytes.equals(observedBytes)) throw Error('release-stage');
+    const bytes = initialInstall ? observedBytes : await get(relative, 0o600, limit);
+    if (bytes.length > limit || !bytes.equals(observedBytes)) throw Error('release-stage');
     await fs.writeFile(path.join(accepted, relative), bytes, { flag: 'wx', mode: 0o600 });
   }
   const keys = Object.fromEntries(

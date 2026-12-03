@@ -204,6 +204,7 @@ async function publishStage(parent, evidence, keys) {
   }
   for (const name of ['node', 'codex', 'playwrightCore'])
     add('.release-artifacts/' + name, 0o600, archiveLimit);
+  if (evidence.pfHelperSha256) add('.release-artifacts/pfHelper', 0o600, 1024 * 1024);
   for (const kind of ['owner', 'launch', 'dev']) {
     const relative = '.install-keys/' + kind + '.pub';
     await writePrivate(path.join(source, relative), publicKey(keys[kind]) + '\n');

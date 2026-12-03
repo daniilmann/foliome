@@ -192,7 +192,7 @@ function readPolicy(value: unknown): ReleasePolicy | undefined {
 }
 
 function readManifest(value: unknown, codexPrefix: string): Manifest | undefined {
-  const manifest = readRecord(value, [
+  const requiredFields = [
     'schema',
     'version',
     'node',
@@ -203,8 +203,14 @@ function readManifest(value: unknown, codexPrefix: string): Manifest | undefined
     'rootChange',
     'baseChange',
     'notesRu',
-  ]);
-  if (!manifest) return;
+  ] as const;
+  const manifest = readRecord(value, [...requiredFields, 'pfHelper'], false);
+  if (!manifest || !requiredFields.every((name) => Object.hasOwn(manifest, name))) return;
+  if (
+    Object.hasOwn(manifest, 'pfHelper') &&
+    !matches(readRecord(manifest.pfHelper, ['sha256'])?.sha256, sha256Pattern)
+  )
+    return;
 
   const { version, securityNarrowing } = manifest;
   // The input contract has no independent advisory finding, so the exception is unavailable.

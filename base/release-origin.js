@@ -24,6 +24,7 @@ const jsonLimit = 8 * 1024 * 1024;
 // The canonical npm package document includes publication times for every version.
 const registryLimit = 32 * 1024 * 1024;
 const archiveLimit = 256 * 1024 * 1024;
+const pfHelperLimit = 1024 * 1024;
 
 function isReleaseRepository(value) {
   return (
@@ -183,6 +184,17 @@ async function readReleaseOrigin(input) {
     const manifestBytes = Buffer.from(encoded, 'base64');
     if (manifestBytes.toString('base64') !== encoded) throw Error();
     const manifest = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(manifestBytes));
+    const pfHelper = manifest?.pfHelper;
+    if (
+      pfHelper !== undefined &&
+      (!pfHelper ||
+        typeof pfHelper !== 'object' ||
+        Array.isArray(pfHelper) ||
+        Object.keys(pfHelper).length !== 1 ||
+        typeof pfHelper.sha256 !== 'string' ||
+        !/^[a-f0-9]{64}$/.test(pfHelper.sha256))
+    )
+      throw Error();
     const codexVersion = manifest?.codex?.version;
     const playwrightVersion = manifest?.playwrightCore?.version;
     if (
@@ -252,7 +264,8 @@ async function readReleaseOrigin(input) {
         throw Error('ci-awaiting');
       names.add(job.name);
     }
-    if (!requiredJobs.every((name) => names.has(name))) throw Error('ci-awaiting');
+    if (!requiredJobs.every((name) => names.has(name)) || (pfHelper && !names.has('pf-helper')))
+      throw Error('ci-awaiting');
     const npm = await json(transport, 'https://registry.npmjs.org/playwright-core', registryLimit);
     const packageVersion = npm?.versions?.[playwrightVersion];
     const publishedAt = npm?.time?.[playwrightVersion];
@@ -281,6 +294,32 @@ async function readReleaseOrigin(input) {
       if (archive.status !== 200 || archive.body.length === 0) throw Error();
       codexBytes = archive.body;
     }
+    let pfHelperBytes;
+    if (pfHelper) {
+      if (input.readArchive) pfHelperBytes = await input.readArchive('pfHelper', pfHelperLimit);
+      else {
+        const url = `https://github.com/${policy.repository}/releases/download/${tag}/foliome-pf-arm64`;
+        let asset = await request(transport, url, pfHelperLimit);
+        if (asset.status === 302) {
+          canonicalUrl(asset.headers.location, 'release-assets.githubusercontent.com');
+          asset = await request(transport, asset.headers.location, pfHelperLimit);
+        }
+        if (asset.status !== 200) throw Error();
+        pfHelperBytes = asset.body;
+      }
+      if (
+        !Buffer.isBuffer(pfHelperBytes) ||
+        pfHelperBytes.length === 0 ||
+        pfHelperBytes.length > pfHelperLimit
+      )
+        throw Error();
+    }
+    if (
+      pfHelper &&
+      require('node:crypto').createHash('sha256').update(pfHelperBytes).digest('hex') !==
+        pfHelper.sha256
+    )
+      throw Error();
     // Installed code binds these observations to the independently read Git bytes.
     const observations = {
       sha,
@@ -305,6 +344,7 @@ async function readReleaseOrigin(input) {
         publishedAgeDays: (current - published) / 86400000,
       },
       codexBytes,
+      ...(pfHelper && { pfHelperBytes }),
     };
     if ((await verifyBase(observations)) !== true) throw Error();
     return { ok: true, sha, version };

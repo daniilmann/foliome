@@ -211,6 +211,7 @@ async function compose(input, checkBoundary, provideArtifacts, beforeStage = () 
   let pinnedCheckBlobs;
   let refusal;
   let runtime;
+  let pfHelperSha256;
   const result = await observeRelease(input, async (tree) => {
     const entries = new Map(tree.map((entry) => [entry.path, entry]));
     const manifestBytes = entries.get('release/manifest.json')?.bytes;
@@ -282,9 +283,11 @@ async function compose(input, checkBoundary, provideArtifacts, beforeStage = () 
     }
     const { artifacts, verifyPublisher } = provided;
     runtime = provided.runtime;
+    pfHelperSha256 = committed.pfHelper?.sha256;
+    const expectedArtifacts = pfHelperSha256 ? [...artifactNames, 'pfHelper'] : artifactNames;
     if (
-      artifacts.length !== artifactNames.length ||
-      !artifactNames.every((name) => artifacts.some((item) => item.name === name))
+      artifacts.length !== expectedArtifacts.length ||
+      !expectedArtifacts.every((name) => artifacts.some((item) => item.name === name))
     )
       throw Error();
 
@@ -330,6 +333,7 @@ async function compose(input, checkBoundary, provideArtifacts, beforeStage = () 
     workflow,
     pinnedCheckBlobs,
     runtime,
+    ...(pfHelperSha256 && { pfHelperSha256 }),
   };
 }
 
@@ -383,7 +387,7 @@ async function stageRelease(input) {
 }
 
 async function publisherArtifacts(
-  { manifest, registry, codexBytes },
+  { manifest, registry, codexBytes, pfHelperBytes },
   scratchRoot,
   readArchive,
   readNode,
@@ -433,17 +437,34 @@ async function publisherArtifacts(
     sha256,
   }));
   const runtime = {};
+  const verifyExternalPublisher = createProductionPublisherVerifier({
+    entries,
+    registry,
+    scratchRoot,
+    observeRuntime: (name, digest) => {
+      runtime[name] = digest;
+    },
+  });
+  if (manifest.pfHelper) {
+    if (!Buffer.isBuffer(pfHelperBytes)) throw Error();
+    archives.push({
+      name: 'pfHelper',
+      sha256: manifest.pfHelper.sha256,
+      bytes: pfHelperBytes,
+      signature: Buffer.alloc(0),
+    });
+  }
   return {
     artifacts: archives,
     runtime,
-    verifyPublisher: createProductionPublisherVerifier({
-      entries,
-      registry,
-      scratchRoot,
-      observeRuntime: (name, digest) => {
-        runtime[name] = digest;
-      },
-    }),
+    verifyPublisher: (artifact) =>
+      artifact.name === 'pfHelper'
+        ? manifest.pfHelper !== undefined &&
+          artifact.signature.length === 0 &&
+          artifact.bytes.length > 0 &&
+          artifact.bytes.length <= 1024 * 1024 &&
+          digest('sha256', artifact.bytes, 'hex') === manifest.pfHelper.sha256
+        : verifyExternalPublisher(artifact),
   };
 }
 
