@@ -1,6 +1,6 @@
 {
   "name": "foliome",
-  "version": "1.0.13",
+  "version": "1.0.14",
   "description": "Open-source financial data infrastructure for AI agents",
   "license": "Apache-2.0",
   "type": "commonjs",
