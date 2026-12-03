@@ -1,8 +1,6 @@
 # Foliome 1.0.13
 
-The installer accepts larger native macOS IPv4 routing tables and uses quiet OpenSSH output for exact host-key verification. The physical gateway is checked when present.
-
-This first-install release handles macOS route tables where a tunnel or a scoped bridge uses a link-layer next hop. The installer still verifies the physical gateway and the full packet filter policy before activation.
+The installer handles macOS IPv4 route tables up to 32 MiB, including scoped bridges and tunnels with link-layer next hops. It tests the physical gateway when present, verifies the full packet filter policy, and uses quiet OpenSSH output for exact local host-key verification before activation.
 
 The installer and executor launch now verify the packet filter with a short-lived loopback listener. The check requires a refused connection while that listener is active; a successful connection or an unavailable listener blocks the operation.
 
