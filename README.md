@@ -4,7 +4,7 @@ This fork develops a trusted local application for controlled reading of a sourc
 
 The installer and one-shot boot job check the complete packet-filter rules and tables, SSH configuration, and local connection denials before recording the boundary for the current boot. They use a short-lived local listener and require a refused connection while it remains active. The executor checks direct DNS and HTTPS reachability to OpenAI when starting Codex. Any network client that supplies those routes to the executor account can provide connectivity. An unavailable external route closes the Codex path while the local application and its collection functions remain available. The first-install command below prepares the local application, the system boundary, and a Codex sign-in for the local executor. On macOS, the installer clears the system text encoding variable at startup and recognizes the system's confirmation that the executor has no sudo access with exit status 0 or 1. End-to-end acceptance uses the approved source in the owner's session on the intended Mac. Failure and interruption cases run in tests or CI with synthetic state. In CI, each browser scenario in the affected serial groups has its own timeout. Bank integrations, scheduled collection, transaction accounting, and the legacy dashboard are not part of the trusted application. The retained legacy source is not the trusted execution path; its standalone dashboard dependency manifests are not included.
 
-This release is for first installation only. An installed base without the PF helper artifact contract rejects this manifest before system changes. A transition from that trusted base requires a separately planned trusted-base transition. First installation handles scoped bridge and tunnel routes and IPv4 route tables up to 32 MiB. It tests the physical gateway when present and verifies the local SSH host key using quiet OpenSSH output.
+This release repairs the installed Codex size check and supports a reviewed one-time transition from v1.0.16. The size limit for the extracted executable matches the publisher verification limit. Existing installations without the PF helper artifact contract require a separate trusted-base transition.
 
 ## First install on macOS
 
@@ -124,6 +124,51 @@ You can also launch Foliome from Terminal. Add `--previous` to open the same rol
 ```sh
 "/Library/Application Support/Foliome/base/launch"
 ```
+
+## Recover an installed v1.0.16
+
+Use the recovery command reviewed by the release operator. The command binds the source release, target Git SHA, and SHA-256 of the recovery script. Supply the four prepared release archives as for first installation. Close the Foliome window before starting the transition. The command verifies the prepared release and runs the owner preflight before macOS asks for one administrator confirmation.
+
+```sh
+/usr/bin/env -i PATH=/usr/bin:/bin LC_ALL=C HOME=/dev/null \
+  GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0 \
+  GIT_ALLOW_PROTOCOL=https /bin/sh -se -- 'APPROVED_TARGET_SHA' 'APPROVED_TARGET_VERSION' \
+    'APPROVED_RECOVERY_SHA256' "$HOME/foliome-archives" "$HOME/foliome-first-install.json" <<'FOLIOME'
+from=d9a712c05abf8f92f5824b61ef84b1764ef8b812
+target=$1
+version=$2
+hash=$3
+case "$target" in *[!0-9a-f]*|'') exit 1 ;; esac
+case "$hash" in *[!0-9a-f]*|'') exit 1 ;; esac
+[ "${#target}" -eq 40 ] && [ "${#hash}" -eq 64 ]
+umask 077
+cd /
+work=$(/usr/bin/mktemp -d /private/tmp/foliome-recovery.XXXXXXXX)
+trap '/bin/rm -rf -- "$work"' 0
+trap 'exit 1' HUP INT TERM
+git_object_store() {
+  /usr/bin/git --no-optional-locks --no-replace-objects -C "$work" \
+    -c core.hooksPath=/dev/null -c protocol.allow=never -c protocol.https.allow=always \
+    -c credential.helper= -c http.followRedirects=false -c http.sslVerify=true -c http.proxy= \
+    -c fetch.fsckObjects=true "$@"
+}
+git_object_store init --quiet --bare --template= --object-format=sha1
+git_object_store fetch --no-tags --depth=1 --no-recurse-submodules --no-auto-maintenance \
+  --no-write-fetch-head -- https://github.com/daniilmann/foliome.git "$target"
+git_object_store fsck --strict --no-reflogs --no-dangling "$target"
+git_object_store archive --format=tar --output="$work/tree.tar" "$target" base core/domain scripts/runtime-recovery.js
+/bin/mkdir -m 700 "$work/tree"
+/usr/bin/tar -xf "$work/tree.tar" -C "$work/tree"
+script=$work/tree/scripts/runtime-recovery.js
+/bin/chmod 600 "$script"
+[ "$(/usr/bin/shasum -a 256 "$script" | /usr/bin/cut -d ' ' -f 1)" = "$hash" ]
+node='/Library/Application Support/Foliome/base/node'
+/usr/bin/env -i "$node" --disable-sigusr1 "$script" prepare "$from" "$target" "$version" "$hash" "$4"
+/usr/bin/env -i "$node" --disable-sigusr1 '/Library/Application Support/Foliome/base/first-install.js' finish "$target" "$5"
+FOLIOME
+```
+
+Use the same release and archives to resume an interrupted transition. After the system step, complete Codex device sign-in if prompted. The recovery preserves your configuration and data. Reopen Foliome and complete the packet-filter and controlled-reading checks above.
 
 Development uses Node.js 26.13.1 and the locked dependencies: `npm ci --ignore-scripts`, followed by `npm run typecheck`, `npm run lint`, `npm run format:check`, `npm test`, `npm run test:stand`, and `npm run test:attacks`. The stand uses system Google Chrome and synthetic pages on macOS.
 

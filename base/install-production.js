@@ -20,6 +20,9 @@ const {
   initialProofSha256,
   keySetSha256,
   readInstallationRelease,
+  recoveryPhase,
+  recoverySource,
+  recoveryVersion,
   releasePolicy,
 } = require('./installation-release.js');
 const { verifiedRuntime } = require('./publisher-verification.js');
@@ -113,25 +116,36 @@ async function trustedFile(file, mode) {
   await requireAcl(file, []);
 }
 
-async function observe(sha, current, scratch, owner, initialInstall, handoff) {
+async function observe(
+  sha,
+  current,
+  scratch,
+  owner,
+  initialInstall,
+  handoff,
+  preparedArchives,
+  verifiedStage,
+) {
   const selectedVersion = handoff?.kind === 'update' ? handoff.fromVersion : '0.0.0';
   const prefix = 'Library/Application Support/Foliome/data/install-staging/' + sha + '/';
   const get = (relative, mode, limit) =>
     readOwnerStage(owner.home, owner.uid, prefix + relative, mode, limit);
-  const evidence = await stageReleaseFromOrigin(
-    { commit: sha, version: handoff?.version },
-    {
-      mode: current ? 'admin' : 'initial',
-      approvedInitialSha: current ? undefined : sha,
-      stagingRoot: scratch,
-      scratchRoot: scratch,
-      policy: releasePolicy(selectedVersion, current),
-      productionErrors: true,
-    },
-    initialInstall
-      ? { readArchive: (name, limit) => get('.release-artifacts/' + name, 0o600, limit) }
-      : {},
-  );
+  const evidence =
+    verifiedStage ??
+    (await stageReleaseFromOrigin(
+      { commit: sha, version: handoff?.version },
+      {
+        mode: current ? 'admin' : 'initial',
+        approvedInitialSha: current ? undefined : sha,
+        stagingRoot: scratch,
+        scratchRoot: scratch,
+        policy: releasePolicy(selectedVersion, current),
+        productionErrors: true,
+      },
+      preparedArchives
+        ? { readArchive: (name, limit) => get('.release-artifacts/' + name, 0o600, limit) }
+        : {},
+    ));
   if (!evidence.ok || evidence.sha !== sha) throw Error(evidence.code ?? 'release-verification');
   if (handoff && !sameWorkflow(evidence.workflow, handoff.workflow))
     throw Error('release-verification');
@@ -164,7 +178,7 @@ async function observe(sha, current, scratch, owner, initialInstall, handoff) {
       name === 'pfHelper'
         ? await readPfHelper(observedFile, 0o600)
         : await fs.readFile(observedFile);
-    const bytes = initialInstall ? observedBytes : await get(relative, 0o600, limit);
+    const bytes = preparedArchives ? observedBytes : await get(relative, 0o600, limit);
     if (bytes.length > limit || !bytes.equals(observedBytes)) throw Error('release-stage');
     await fs.writeFile(path.join(accepted, relative), bytes, { flag: 'wx', mode: 0o600 });
   }
@@ -997,7 +1011,7 @@ async function checkInstalledFiles(plan, host) {
   await checkSshContexts();
 }
 
-async function apply(sha, initialInstall, scratch, journal, accounts) {
+async function apply(sha, initialInstall, scratch, journal, accounts, recovery) {
   const owner = await localOwner();
   const current = await approvedState();
   if (!current && (await stat(path.join(root, 'installation.json')))) throw Error('boundary-state');
@@ -1048,7 +1062,23 @@ async function apply(sha, initialInstall, scratch, journal, accounts) {
       !sameSelection(await activationStatus(owner, sha), handoff))
   )
     throw Error('boundary-state');
-  const selected = await observe(sha, current, scratch, owner, initialInstall, handoff);
+  if (recovery) {
+    if (!handoff || recoveryPhase(current, sha, handoff.version, false) !== 'prepare')
+      throw Error('boundary-state');
+    if (recovery.version !== handoff.version) throw Error('boundary-state');
+    await requireBootEvidence(current);
+    await checkApprovedBootFiles(current);
+  }
+  const selected = await observe(
+    sha,
+    current,
+    scratch,
+    owner,
+    initialInstall,
+    handoff,
+    initialInstall || recovery !== undefined,
+    recovery?.stage,
+  );
   const keyDigest = keySetSha256(selected.keys);
   if (
     (initialProof &&
@@ -1274,7 +1304,23 @@ async function publishRootFence() {
   await syncDirectory(admin);
 }
 
-async function installApprovedSystem(sha, initialInstall) {
+async function requireRecoveryJournal(sha, version) {
+  const file = path.join(admin, 'pending.json');
+  if (!(await stat(file))) return;
+  const record = JSON.parse((await readVerifiedFile(file, 0o600, 1024 * 1024)).toString('utf8'));
+  const handoff = parseHandoff(record.activation);
+  if (
+    handoff.kind !== 'update' ||
+    !handoff.password ||
+    handoff.current !== recoverySource ||
+    handoff.fromVersion !== recoveryVersion ||
+    handoff.sha !== sha ||
+    handoff.version !== version
+  )
+    throw Error('boundary-state');
+}
+
+async function installApprovedSystem(sha, initialInstall, recovery) {
   if (
     process.platform !== 'darwin' ||
     process.arch !== 'arm64' ||
@@ -1303,6 +1349,14 @@ async function installApprovedSystem(sha, initialInstall) {
   await exclusive(path.join(admin, 'install'), async () => {
     const journal = installationJournal(admin, authorize, swapDirectories);
     const recovering = !!(await stat(rootFence));
+    if (recovery) {
+      if (
+        initialInstall ||
+        recoveryPhase(await approvedState(), sha, recovery.version, recovering) === 'complete'
+      )
+        throw Error('boundary-state');
+      if (recovering) await requireRecoveryJournal(sha, recovery.version);
+    }
     await settleSystem(journal);
     if (recovering && !initialInstall) return;
     for (const entry of await fs.readdir(admin, { withFileTypes: true })) {
@@ -1314,7 +1368,7 @@ async function installApprovedSystem(sha, initialInstall) {
     }
     const scratch = await fs.mkdtemp(path.join(admin, 'work-'));
     try {
-      await apply(sha, initialInstall, scratch, journal, executorInstaller(admin));
+      await apply(sha, initialInstall, scratch, journal, executorInstaller(admin), recovery);
     } finally {
       try {
         await settleSystem(journal);

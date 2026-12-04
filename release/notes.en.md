@@ -1,4 +1,6 @@
-# Foliome 1.0.16
+# Foliome 1.0.17
+
+This release fixes the installed Codex size check. Both SSH admission and system updates use the same size limit as extraction and still verify the digest of the signed executable. A reviewed recovery command upgrades the installed v1.0.16 through the regular transaction and preserves the executor identity, keys, owner data, and packet-filter recovery records.
 
 The installer verifies and stages the manifest-pinned PF helper together with the other three release artifacts.
 

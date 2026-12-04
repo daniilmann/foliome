@@ -670,7 +670,15 @@ function descriptor(kind, sha, from, to, checks, password, boundary) {
   };
 }
 
-async function stageOwnerRelease(paths, updates, selection, authority, activeVersion, rejected) {
+async function stageOwnerRelease(
+  paths,
+  updates,
+  selection,
+  authority,
+  activeVersion,
+  rejected,
+  readArchive,
+) {
   const { stageReleaseFromOrigin } = require('./release-pipeline.js');
   const { releasePolicy, keySetSha256 } = require('./installation-release.js');
   const { materializeRelease } = require('./release-materialization.js');
@@ -681,14 +689,18 @@ async function stageOwnerRelease(paths, updates, selection, authority, activeVer
   await directory(stageParent, paths.uid);
   const scratch = await fs.mkdtemp(path.join(stageParent, '.owner-'));
   try {
-    const stage = await stageReleaseFromOrigin(selection, {
-      mode: 'owner',
-      stagingRoot: scratch,
-      scratchRoot: scratch,
-      policy: releasePolicy(activeVersion, authority),
-      rejectedShas: rejected,
-      productionErrors: true,
-    });
+    const stage = await stageReleaseFromOrigin(
+      selection,
+      {
+        mode: 'owner',
+        stagingRoot: scratch,
+        scratchRoot: scratch,
+        policy: releasePolicy(activeVersion, authority),
+        rejectedShas: rejected,
+        productionErrors: true,
+      },
+      readArchive ? { readArchive } : {},
+    );
     if (!stage.ok) throw Error(stage.code ?? 'release-verification');
     const manifest = JSON.parse(
       (await readPrivate(path.join(stage.stagingDir, 'release/manifest.json'), 65536)).toString(
@@ -954,7 +966,7 @@ async function preflightSelection(home, handoff, runtimeNode, currentFiles, targ
   }
 }
 
-async function applyOwnerOffer(paths, updates, offer, authority) {
+async function applyOwnerOffer(paths, updates, offer, authority, approveRoot = askAdministrator) {
   const { handoff } = offer;
   const { sameSelection, commitActivation } = require('./activation-state.js');
   const { isReleaseNewer } = require('./installation-release.js');
@@ -1017,7 +1029,7 @@ async function applyOwnerOffer(paths, updates, offer, authority) {
     await preflightSelection(paths.home, handoff, runtimeNode, paths.inventory, offer.files);
     if (!sameSelection(readActivation(paths.dbPath), handoff)) throw Error('boundary-state');
     await atomicRecord(path.join(updates, 'handoff.json'), handoff);
-    if (handoff.password) await paths.withoutLease(() => askAdministrator(handoff.sha));
+    if (handoff.password) await paths.withoutLease(() => approveRoot(handoff.sha));
     else readActivation(paths.dbPath, (db) => commitActivation(db, handoff, handoff.sha));
   } catch (error) {
     code = ownerCode(error);
@@ -1172,7 +1184,107 @@ async function superviseOwner(paths, previousOnly) {
   return true;
 }
 
+async function recoverApprovedRelease({ sha, version, readArchive, approveRoot, checkBoundary }) {
+  const {
+    readInstallationRelease,
+    recoveryPhase,
+    recoverySource,
+    recoveryVersion,
+  } = require('./installation-release.js');
+  const { parseHandoff, rootFence } = require('./install-production.js');
+  const { exclusive } = require('./activation-state.js');
+  const { stat } = require('./install-transaction.js');
+  const { requireAcl } = require('./install-platform.js');
+  const home = os.userInfo().homedir;
+  const { data } = await installedPaths(home, systemRoot);
+  return exclusive(path.join(data, 'launcher'), () =>
+    launchAcceptedRelease({
+      home,
+      systemRoot,
+      supervise: async (paths) => {
+        const authority = await readInstallationRelease();
+        if (authority.ownerUid !== paths.uid) throw Error('boundary-state');
+        const mode = recoveryPhase(authority, sha, version, !!(await stat(rootFence)));
+        const updates = path.join(paths.data, 'updates');
+        await makePrivate(updates, paths.uid);
+        const rejectedDir = path.join(updates, 'rejected');
+        await makePrivate(rejectedDir, paths.uid);
+        await requireAcl(updates, []);
+        await requireAcl(rejectedDir, []);
+        const record = path.join(updates, 'handoff.json');
+        if (mode === 'resume') {
+          const handoff = parseHandoff(await readRecord(record, paths.uid));
+          if (
+            handoff.kind !== 'update' ||
+            !handoff.password ||
+            handoff.sha !== sha ||
+            handoff.current !== recoverySource ||
+            handoff.fromVersion !== recoveryVersion ||
+            handoff.version !== version
+          )
+            throw Error('boundary-state');
+          await paths.withoutLease(() => approveRoot(sha));
+          await recordHandoff(paths, updates, handoff, 'update-failed');
+        } else if (mode === 'prepare') {
+          if (paths.state?.current !== recoverySource || (await readRecord(record, paths.uid)))
+            throw Error('boundary-state');
+          await checkBoundary();
+          paths.inventory = await verifyInventory(
+            paths.release,
+            path.join(paths.accepted, recoverySource + '.json'),
+            recoverySource,
+            paths.uid,
+          );
+          const rejected = await rejectedShas(rejectedDir, paths.uid);
+          const target = await stageOwnerRelease(
+            paths,
+            updates,
+            { commit: sha, version },
+            authority,
+            recoveryVersion,
+            rejected,
+            readArchive,
+          );
+          if (!target.password) throw Error('boundary-state');
+          const handoff = parseHandoff({
+            kind: 'update',
+            sha,
+            ...paths.state,
+            version,
+            fromVersion: recoveryVersion,
+            workflow: target.proof.workflow,
+            password: true,
+          });
+          await applyOwnerOffer(
+            paths,
+            updates,
+            {
+              handoff,
+              runtime: target.proof.runtime,
+              files: target.files,
+              manifest: target.manifest,
+              tree: target.tree,
+            },
+            authority,
+            approveRoot,
+          );
+        }
+        const installed = await readInstallationRelease();
+        if (
+          recoveryPhase(installed, sha, version, !!(await stat(rootFence))) !== 'complete' ||
+          readActivation(paths.dbPath).current !== sha
+        ) {
+          const result = await readRecord(path.join(updates, 'result.json'), paths.uid);
+          throw Error(result?.code ?? 'restore-failed');
+        }
+        await checkBoundary();
+      },
+    }),
+  );
+}
+
 module.exports = {
+  recoverApprovedRelease,
   launchAcceptedRelease,
   preflightAcceptedRelease,
   preflightSelection,

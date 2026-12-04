@@ -405,7 +405,12 @@ async function main() {
     if (await stat(path.join(system, 'installation-release.json')))
       current = await readInstallationRelease();
   }
-  if (current && (current.ownerUid !== uid || current.initialSha !== sha || current.sha !== sha))
+  if (
+    current &&
+    (current.ownerUid !== uid ||
+      current.sha !== sha ||
+      (mode === 'stage' && current.initialSha !== sha))
+  )
     throw Error('owner-approval');
   if (mode === 'stage')
     return stageInstall(data, sha, dev, current, work, sourceMode === 'provided');

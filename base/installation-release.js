@@ -14,6 +14,8 @@ const digest = /^[a-f0-9]{64}$/;
 const version = /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/;
 const guid = /^[0-9A-F]{8}(?:-[0-9A-F]{4}){3}-[0-9A-F]{12}$/;
 const limit = 131072;
+const recoverySource = 'd9a712c05abf8f92f5824b61ef84b1764ef8b812';
+const recoveryVersion = '1.0.16';
 const positive = (n) => Number.isSafeInteger(n) && n > 0;
 const matches = (re, value) => typeof value === 'string' && re.test(value);
 const exact = (value, keys) =>
@@ -160,11 +162,31 @@ function initialProofSha256(sha, keySet, { id, runId, attempt }) {
     .digest('hex');
 }
 
+function recoveryPhase(state, target, targetVersion, pending) {
+  if (
+    !state ||
+    !matches(sha, target) ||
+    target === recoverySource ||
+    !matches(version, targetVersion) ||
+    !isReleaseNewer(targetVersion, recoveryVersion) ||
+    state.initialSha !== recoverySource
+  )
+    throw Error('boundary-state');
+  if (state.sha === recoverySource && state.version === recoveryVersion)
+    return pending ? 'resume' : 'prepare';
+  if (state.sha === target && state.version === targetVersion)
+    return pending ? 'resume' : 'complete';
+  throw Error('boundary-state');
+}
+
 module.exports = {
   releasePolicy,
   isReleaseNewer,
   parseInstallationRelease,
   readInstallationRelease,
+  recoveryPhase,
+  recoverySource,
+  recoveryVersion,
   encodeInstallationRelease,
   keySetSha256,
   initialProofSha256,
