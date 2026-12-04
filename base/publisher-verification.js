@@ -94,7 +94,8 @@ async function verifyBinary(bytes, entry, scratchRoot, returnBytes = false) {
     );
     try {
       const stat = await handle.stat();
-      if (!stat.isFile() || stat.nlink !== 1 || stat.size < 1 || stat.size > limit) throw Error();
+      if (!stat.isFile() || stat.nlink !== 1 || stat.size < 1 || stat.size > maxRuntimeBytes)
+        throw Error();
     } finally {
       await handle.close();
     }
