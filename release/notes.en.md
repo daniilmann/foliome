@@ -1,6 +1,6 @@
-# Foliome 1.0.14
+# Foliome 1.0.15
 
-Release checks give each browser scenario an independent timeout. All scenarios remain in the release check.
+Release checks give each browser scenario an independent timeout. All scenarios remain in the release check. The PF helper is cross-built on the macOS Intel runner. The release checks verify its ARM64 architecture and the manifest hash. An Intel-only smoke binary checks the ABI constants and receipt parser.
 
 The installer handles macOS IPv4 route tables up to 32 MiB, including scoped bridges and tunnels with link-layer next hops. It tests the physical gateway when present, verifies the full packet filter policy, and uses quiet OpenSSH output for exact local host-key verification before activation.
 

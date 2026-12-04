@@ -124,7 +124,7 @@ jobs:
       - run: npm ci --ignore-scripts
       - run: npm run test:migration
   pf-helper:
-    runs-on: macos-15
+    runs-on: macos-15-intel
     permissions:
       contents: read
     steps:

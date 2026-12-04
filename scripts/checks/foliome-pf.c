@@ -71,7 +71,7 @@ _Static_assert(sizeof(struct pf_interface_status) == 168, "PF interface status A
 #define DIOCCLRIFFLAG _IOWR('D', 90, struct pfioc_iface)
 #define PFI_IFLAG_SKIP 0x0100
 
-#if !defined(__APPLE__) || !defined(__arm64__)
+#if !defined(__APPLE__) || (!defined(__arm64__) && !defined(FOLIOME_PF_SMOKE_ONLY))
 #error "Darwin arm64 is required"
 #endif
 
@@ -137,6 +137,7 @@ read_token(uint64_t *token)
     return true;
 }
 
+#if !defined(FOLIOME_PF_SMOKE_ONLY)
 static bool
 private_input(void)
 {
@@ -392,6 +393,8 @@ release_reference(int fd, uint64_t token)
     return ioctl(fd, DIOCSTOPREF, &request) == 0 ? EX_OK : EX_OSERR;
 }
 
+#endif
+
 int
 main(int argc, char **argv)
 {
@@ -407,6 +410,9 @@ main(int argc, char **argv)
     }
     if (argc == 2 && strcmp(command, "receipt-valid") == 0)
         return read_token(&token) ? EX_OK : EX_DATAERR;
+#if defined(FOLIOME_PF_SMOKE_ONLY)
+    return EX_NOPERM;
+#else
     if (argc == 3 && strcmp(command, "identity") == 0)
         return publish_identity(argv[2]) ? EX_OK : EX_PROTOCOL;
 
@@ -482,4 +488,5 @@ main(int argc, char **argv)
     }
     close(fd);
     return result;
+#endif
 }
