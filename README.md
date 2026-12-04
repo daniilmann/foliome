@@ -160,10 +160,141 @@ git_object_store archive --format=tar --output="$work/tree.tar" "$target" base c
 /bin/mkdir -m 700 "$work/tree"
 /usr/bin/tar -xf "$work/tree.tar" -C "$work/tree"
 script=$work/tree/scripts/runtime-recovery.js
+/bin/chmod 700 "$work/tree" "$work/tree/scripts"
 /bin/chmod 600 "$script"
 [ "$(/usr/bin/shasum -a 256 "$script" | /usr/bin/cut -d ' ' -f 1)" = "$hash" ]
+case "$version" in *[!0-9.]*|'') exit 1 ;; esac
+root_program=$(
+  /usr/bin/printf 'my ($source, $target, $version, $digest) = ("%s", "%s", "%s", "%s");\n' \
+    "$from" "$target" "$version" "$hash"
+  /bin/cat <<'ROOT_CHECK'
+use strict;
+use warnings;
+use Digest::SHA qw(sha256_hex);
+use Fcntl qw(O_CREAT O_EXCL O_NOFOLLOW O_NONBLOCK O_RDONLY O_WRONLY);
+use File::Temp qw(tempdir);
+use JSON::PP ();
+umask 0077;
+sub fail { die "recovery-bootstrap\n"; }
+$^O eq 'darwin' && $< == 0 && $> == 0 && @ARGV == 1 or fail();
+my ($work) = $ARGV[0] =~ m{\A(/private/tmp/foliome-recovery\.[A-Za-z0-9]{8})/tree/scripts/runtime-recovery\.js\z};
+defined($work) && $source eq 'd9a712c05abf8f92f5824b61ef84b1764ef8b812' &&
+  $target =~ /\A[a-f0-9]{40}\z/ && $target ne $source &&
+  $version =~ /\A(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\z/ &&
+  $digest =~ /\A[a-f0-9]{64}\z/ or fail();
+
+sub acl {
+  my ($path, $stock) = @_;
+  open(my $ls, '-|', '/bin/ls', '-lde', $path) or fail();
+  <$ls>;
+  while (<$ls>) { $stock && /\A\s*\d+: group:everyone deny delete\n\z/ or fail(); }
+  close($ls) or fail();
+}
+
+sub open_protected {
+  my ($file, $mode) = @_;
+  sysopen(my $fd, $file, O_RDONLY | O_NOFOLLOW | O_NONBLOCK) or fail();
+  my @s = stat($fd);
+  @s && -f $fd && $s[3] == 1 && $s[4] == 0 && $s[5] == 0 &&
+    ($s[2] & 07777) == $mode or fail();
+  acl($file, 0);
+  binmode($fd);
+  return $fd;
+}
+
+sub read_bounded {
+  my ($fd, $limit) = @_;
+  my $bytes = '';
+  while (1) {
+    my $n = sysread($fd, my $chunk, 16384);
+    defined($n) or fail();
+    last unless $n;
+    $bytes .= $chunk;
+    length($bytes) <= $limit or fail();
+  }
+  close($fd) && length($bytes) > 0 or fail();
+  return $bytes;
+}
+
+my @console = lstat('/dev/console');
+@console && -c _ && $console[4] >= 501 or fail();
+my $system = '/Library/Application Support/Foliome';
+my $admin = "$system/.install";
+for my $dir ('/', '/Library', '/Library/Application Support', $system, $admin, "$system/base") {
+  my @s = lstat($dir);
+  @s && -d _ && $s[4] == 0 && ($s[2] & 07022) == 0 or fail();
+  acl($dir, $dir eq '/' || $dir eq '/Library' || $dir eq '/Library/Application Support');
+}
+my @admin = lstat($admin);
+($admin[2] & 07777) == 0700 && $admin[5] == 0 or fail();
+my $active = "$system/installation-release.json";
+my $authority_file = $active;
+my $fallback;
+if (!lstat($active)) {
+  $!{ENOENT} && lstat("$system/.update-pending") or fail();
+  my $journal = JSON::PP::decode_json(
+    read_bounded(open_protected("$admin/pending.json", 0600), 1048576)
+  );
+  my $plan = $journal->{activation};
+  ref($plan) eq 'HASH' && $plan->{kind} eq 'update' && $plan->{current} eq $source &&
+    $plan->{sha} eq $target && $plan->{fromVersion} eq '1.0.16' && $plan->{version} eq $version &&
+    $plan->{password} or fail();
+  my @authority_ops = grep { $_->{target} eq $active } @{$journal->{operations}};
+  @authority_ops == 1 or fail();
+  my $op = $authority_ops[0];
+  $op->{token} =~ /\A[a-f0-9]{32}\z/ && ref($op->{before}) eq 'ARRAY' &&
+    @{$op->{before}} == 2 or fail();
+  $authority_file = "$system/.foliome-install-$op->{token}.old";
+  $fallback = $op->{before};
+}
+my $authority_fd = open_protected($authority_file, 0644);
+if ($fallback) {
+  my @s = stat($authority_fd);
+  @s && $s[0] == $fallback->[0] && $s[1] == $fallback->[1] or fail();
+}
+my $authority_bytes = read_bounded($authority_fd, 131072);
+my $authority = JSON::PP::decode_json($authority_bytes);
+$authority->{initialSha} eq $source && $authority->{ownerUid} == $console[4] &&
+  (($authority->{sha} eq $source && $authority->{version} eq '1.0.16') ||
+    ($authority->{sha} eq $target && $authority->{version} eq $version &&
+      lstat("$system/.update-pending"))) or fail();
+
+my $reader = "$system/base/read-release-file.pl";
+sha256_hex(read_bounded(open_protected($reader, 0644), 131072)) eq
+  'c35ad0aa84ba9bbada85168df27947a97b228723eef3a19c1e9aabacf3e44a67' or fail();
+open(my $input, '-|', '/usr/bin/perl', $reader, $work, 'tree/scripts/runtime-recovery.js',
+  $console[4], '600', '131072') or fail();
+binmode($input);
+my $bytes = read_bounded($input, 131072);
+sha256_hex($bytes) eq $digest or fail();
+
+my $node = "$system/base/node";
+my $node_fd = open_protected($node, 0755);
+my @node = stat($node_fd);
+$node[7] > 0 && $node[7] <= 268435456 &&
+  Digest::SHA->new(256)->addfile($node_fd, 'b')->hexdigest eq $authority->{runtime}{node} &&
+  close($node_fd) or fail();
+system('/usr/bin/codesign', '--verify', '--strict', '--check-notarization', '-R',
+  '=anchor apple generic and identifier "node" and certificate leaf[subject.OU] = "HX7739G8FX"',
+  $node) == 0 or fail();
+my $sandbox = tempdir('runtime-recovery-XXXXXXXX', DIR => $admin, CLEANUP => 1);
+sub write_private {
+  my ($file, $content) = @_;
+  sysopen(my $out, $file, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW, 0600) or fail();
+  binmode($out) && (print {$out} $content) && close($out) or fail();
+}
+my $program = "$sandbox/runtime-recovery.js";
+write_private("$sandbox/authority.json", $authority_bytes);
+write_private($program, $bytes);
+sha256_hex(read_bounded(open_protected($program, 0600), 131072)) eq $digest or fail();
+chdir '/' or fail();
+my $status = system('/usr/bin/env', '-i', $node, '--disable-sigusr1', $program,
+  'apply', $source, $target, $version);
+exit($status == 0 ? 0 : 1);
+ROOT_CHECK
+)
 node='/Library/Application Support/Foliome/base/node'
-/usr/bin/env -i "$node" --disable-sigusr1 "$script" prepare "$from" "$target" "$version" "$hash" "$4"
+/usr/bin/env -i "$node" --disable-sigusr1 "$script" prepare "$from" "$target" "$version" "$hash" "$4" "$root_program"
 /usr/bin/env -i "$node" --disable-sigusr1 '/Library/Application Support/Foliome/base/first-install.js' finish "$target" "$5"
 FOLIOME
 ```

@@ -1657,6 +1657,7 @@ module.exports = {
   shaPattern,
   sshSnapshot,
   startSsh,
+  sshMain,
   sshProfile,
   stat,
   verifyHostKey,

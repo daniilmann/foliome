@@ -72,6 +72,7 @@ const {
   sshSnapshot,
   startSsh,
   swapDirectories,
+  sshMain,
   sshProfile,
   stat,
   verifyHostKey,
@@ -1109,6 +1110,12 @@ async function apply(sha, initialInstall, scratch, journal, accounts, recovery) 
   };
   if (current && runtimeDigests.pfHelper !== current.runtime?.pfHelper) throw Error('incompatible');
   if (
+    recovery &&
+    (runtimeDigests.codex !== current.runtime?.codex ||
+      runtimeDigests.node !== current.runtime?.node)
+  )
+    throw Error('release-stage');
+  if (
     handoff &&
     !(await needsRoot({ ...selected, runtime: runtimeDigests, kind: handoff.kind }, current))
   )
@@ -1156,6 +1163,7 @@ async function apply(sha, initialInstall, scratch, journal, accounts, recovery) 
     scratch,
   );
   const payload = await ownerPayload(materialized, settings);
+  const systemFiles = recovery ? plan.files.filter((file) => file.path !== sshMain) : plan.files;
   await fs.writeFile(path.join(scratch, 'pf'), pf.content, { flag: 'wx', mode: 0o600 });
   await fs.writeFile(path.join(scratch, 'plist'), task.content, { flag: 'wx', mode: 0o600 });
   await run('/sbin/pfctl', ['-n', '-a', 'com.apple/foliome', '-f', path.join(scratch, 'pf')]);
@@ -1198,7 +1206,7 @@ async function apply(sha, initialInstall, scratch, journal, accounts, recovery) 
     await systemDirectory(tx, { path: sshDirectory, uid: 0, gid: 0, mode: 0o755, acl: [] });
     await systemFile(tx, pf);
     if (newHostKey) await systemFile(tx, { path: hostFile, mode: 0o600, content: newHostKey });
-    for (const file of plan.files.filter((item) => item.uid === 0 && item.path !== pfFile)) {
+    for (const file of systemFiles.filter((item) => item.uid === 0 && item.path !== pfFile)) {
       if (file.gid !== 0 || ![0o600, 0o644, 0o755].includes(file.mode))
         throw Error('boundary-config');
       await systemFile(tx, file);
@@ -1226,7 +1234,7 @@ async function apply(sha, initialInstall, scratch, journal, accounts, recovery) 
       lastSsh,
       agent.uid,
     );
-    await checkInstalledFiles(plan, host);
+    await checkInstalledFiles({ ...plan, files: systemFiles }, host);
     await startSsh(lastSsh);
     const live = await checkBootBoundary(host, agent, owner);
     await requireAcl(path.join(root, 'channel'), ['user:executor allow search']);
@@ -1304,9 +1312,12 @@ async function publishRootFence() {
   await syncDirectory(admin);
 }
 
-async function requireRecoveryJournal(sha, version) {
+async function requireRecoveryJournal(sha, version, required) {
   const file = path.join(admin, 'pending.json');
-  if (!(await stat(file))) return;
+  if (!(await stat(file))) {
+    if (required) throw Error('boundary-state');
+    return;
+  }
   const record = JSON.parse((await readVerifiedFile(file, 0o600, 1024 * 1024)).toString('utf8'));
   const handoff = parseHandoff(record.activation);
   if (
@@ -1350,12 +1361,14 @@ async function installApprovedSystem(sha, initialInstall, recovery) {
     const journal = installationJournal(admin, authorize, swapDirectories);
     const recovering = !!(await stat(rootFence));
     if (recovery) {
+      const authorized = await approvedState();
       if (
         initialInstall ||
-        recoveryPhase(await approvedState(), sha, recovery.version, recovering) === 'complete'
+        (!authorized && !recovering) ||
+        (authorized && recoveryPhase(authorized, sha, recovery.version, recovering) === 'complete')
       )
         throw Error('boundary-state');
-      if (recovering) await requireRecoveryJournal(sha, recovery.version);
+      if (recovering) await requireRecoveryJournal(sha, recovery.version, !authorized);
     }
     await settleSystem(journal);
     if (recovering && !initialInstall) return;

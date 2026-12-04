@@ -1202,32 +1202,38 @@ async function recoverApprovedRelease({ sha, version, readArchive, approveRoot, 
       home,
       systemRoot,
       supervise: async (paths) => {
-        const authority = await readInstallationRelease();
-        if (authority.ownerUid !== paths.uid) throw Error('boundary-state');
-        const mode = recoveryPhase(authority, sha, version, !!(await stat(rootFence)));
+        const fenced = !!(await stat(rootFence));
+        const authority = await readInstallationRelease().catch((error) => {
+          if (fenced && error.code === 'ENOENT') return null;
+          throw error;
+        });
+        if (authority && authority.ownerUid !== paths.uid) throw Error('boundary-state');
+        const mode = authority ? recoveryPhase(authority, sha, version, fenced) : 'resume';
         const updates = path.join(paths.data, 'updates');
         await makePrivate(updates, paths.uid);
         const rejectedDir = path.join(updates, 'rejected');
         await makePrivate(rejectedDir, paths.uid);
         await requireAcl(updates, []);
         await requireAcl(rejectedDir, []);
-        const record = path.join(updates, 'handoff.json');
+        const record = await readRecord(path.join(updates, 'handoff.json'), paths.uid);
+        const pending = record ? parseHandoff(record) : null;
+        if (
+          pending &&
+          (pending.kind !== 'update' ||
+            !pending.password ||
+            pending.sha !== sha ||
+            pending.current !== recoverySource ||
+            pending.fromVersion !== recoveryVersion ||
+            pending.version !== version)
+        )
+          throw Error('boundary-state');
         if (mode === 'resume') {
-          const handoff = parseHandoff(await readRecord(record, paths.uid));
-          if (
-            handoff.kind !== 'update' ||
-            !handoff.password ||
-            handoff.sha !== sha ||
-            handoff.current !== recoverySource ||
-            handoff.fromVersion !== recoveryVersion ||
-            handoff.version !== version
-          )
-            throw Error('boundary-state');
+          if (!pending) throw Error('boundary-state');
           await paths.withoutLease(() => approveRoot(sha));
-          await recordHandoff(paths, updates, handoff, 'update-failed');
-        } else if (mode === 'prepare') {
-          if (paths.state?.current !== recoverySource || (await readRecord(record, paths.uid)))
-            throw Error('boundary-state');
+        }
+        if (pending) await recordHandoff(paths, updates, pending, 'update-failed');
+        if (mode === 'prepare') {
+          if (paths.state?.current !== recoverySource) throw Error('boundary-state');
           await checkBoundary();
           paths.inventory = await verifyInventory(
             paths.release,
@@ -1235,6 +1241,7 @@ async function recoverApprovedRelease({ sha, version, readArchive, approveRoot, 
             recoverySource,
             paths.uid,
           );
+          await savedCurrentMetadata(paths, updates, paths.state, authority);
           const rejected = await rejectedShas(rejectedDir, paths.uid);
           const target = await stageOwnerRelease(
             paths,
