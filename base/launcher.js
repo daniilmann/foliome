@@ -966,11 +966,11 @@ async function preflightSelection(home, handoff, runtimeNode, currentFiles, targ
   }
 }
 
-async function applyOwnerOffer(paths, updates, offer, authority, approveRoot = askAdministrator) {
+async function validateOwnerOffer(paths, updates, offer, authority) {
   const { handoff } = offer;
-  const { sameSelection, commitActivation } = require('./activation-state.js');
+  const { sameSelection } = require('./activation-state.js');
   const { isReleaseNewer } = require('./installation-release.js');
-  const { rootFence, needsRoot, installedRuntime } = require('./install-production.js');
+  const { rootFence, needsRoot } = require('./install-production.js');
   const { stat } = require('./install-transaction.js');
   if (
     !sameSelection(readActivation(paths.dbPath), handoff) ||
@@ -995,11 +995,17 @@ async function applyOwnerOffer(paths, updates, offer, authority, approveRoot = a
     )) !== handoff.password
   )
     throw Error('boundary-state');
-  let code = 'update-failed';
+  return now;
+}
+
+async function prepareOwnerOffer(paths, updates, offer, authority) {
+  const { handoff } = offer;
+  const { sameSelection } = require('./activation-state.js');
+  const { installedRuntime } = require('./install-production.js');
   let runtimeWork;
   try {
     if (handoff.kind === 'previous') {
-      const active = await savedCurrentMetadata(paths, updates, handoff, now);
+      const active = await savedCurrentMetadata(paths, updates, handoff, authority);
       if (active.manifest.version !== handoff.fromVersion) throw Error('boundary-state');
     }
     let runtimeNode;
@@ -1029,12 +1035,22 @@ async function applyOwnerOffer(paths, updates, offer, authority, approveRoot = a
     await preflightSelection(paths.home, handoff, runtimeNode, paths.inventory, offer.files);
     if (!sameSelection(readActivation(paths.dbPath), handoff)) throw Error('boundary-state');
     await atomicRecord(path.join(updates, 'handoff.json'), handoff);
-    if (handoff.password) await paths.withoutLease(() => approveRoot(handoff.sha));
+  } finally {
+    if (runtimeWork) await fs.rm(runtimeWork, { recursive: true, force: true });
+  }
+}
+
+async function applyOwnerOffer(paths, updates, offer, authority) {
+  const { handoff } = offer;
+  const { commitActivation } = require('./activation-state.js');
+  const current = await validateOwnerOffer(paths, updates, offer, authority);
+  let code = 'update-failed';
+  try {
+    await prepareOwnerOffer(paths, updates, offer, current);
+    if (handoff.password) await paths.withoutLease(() => askAdministrator(handoff.sha));
     else readActivation(paths.dbPath, (db) => commitActivation(db, handoff, handoff.sha));
   } catch (error) {
     code = ownerCode(error);
-  } finally {
-    if (runtimeWork) await fs.rm(runtimeWork, { recursive: true, force: true });
   }
   await recordHandoff(paths, updates, handoff, code);
 }
@@ -1184,7 +1200,7 @@ async function superviseOwner(paths, previousOnly) {
   return true;
 }
 
-async function recoverApprovedRelease({ sha, version, readArchive, approveRoot, checkBoundary }) {
+async function recoverApprovedRelease({ sha, version, readArchive, checkBoundary, finish }) {
   const {
     readInstallationRelease,
     recoveryPhase,
@@ -1228,11 +1244,11 @@ async function recoverApprovedRelease({ sha, version, readArchive, approveRoot, 
         )
           throw Error('boundary-state');
         if (mode === 'resume') {
-          if (!pending) throw Error('boundary-state');
-          await paths.withoutLease(() => approveRoot(sha));
+          if (!pending || finish) throw Error('restore-failed');
+          return 'authorize';
         }
         if (pending) await recordHandoff(paths, updates, pending, 'update-failed');
-        if (mode === 'prepare') {
+        if (mode === 'prepare' && !finish) {
           if (paths.state?.current !== recoverySource) throw Error('boundary-state');
           await checkBoundary();
           paths.inventory = await verifyInventory(
@@ -1262,19 +1278,16 @@ async function recoverApprovedRelease({ sha, version, readArchive, approveRoot, 
             workflow: target.proof.workflow,
             password: true,
           });
-          await applyOwnerOffer(
-            paths,
-            updates,
-            {
-              handoff,
-              runtime: target.proof.runtime,
-              files: target.files,
-              manifest: target.manifest,
-              tree: target.tree,
-            },
-            authority,
-            approveRoot,
-          );
+          const offer = {
+            handoff,
+            runtime: target.proof.runtime,
+            files: target.files,
+            manifest: target.manifest,
+            tree: target.tree,
+          };
+          const current = await validateOwnerOffer(paths, updates, offer, authority);
+          await prepareOwnerOffer(paths, updates, offer, current);
+          return 'authorize';
         }
         const installed = await readInstallationRelease();
         if (
@@ -1285,6 +1298,7 @@ async function recoverApprovedRelease({ sha, version, readArchive, approveRoot, 
           throw Error(result?.code ?? 'restore-failed');
         }
         await checkBoundary();
+        return 'complete';
       },
     }),
   );

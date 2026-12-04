@@ -1,6 +1,5 @@
 'use strict';
 
-const assert = require('node:assert/strict');
 const fs = require('node:fs/promises');
 const { createHash } = require('node:crypto');
 const { spawnSync } = require('node:child_process');
@@ -117,11 +116,9 @@ async function rootStage(from, target, version) {
   await installApprovedSystem(target, false, { version, stage });
 }
 
-async function ownerStage(from, target, version, digest, archives, rootProgram) {
+async function ownerStage(from, target, version, digest, archives, finish) {
   if (
     !hex64.test(digest ?? '') ||
-    !rootProgram ||
-    rootProgram.length > 16384 ||
     !archives ||
     !path.isAbsolute(archives) ||
     path.normalize(archives) !== archives
@@ -150,7 +147,7 @@ async function ownerStage(from, target, version, digest, archives, rootProgram) 
   const { recoverySource } = require('../base/installation-release.js');
   const { recoverApprovedRelease } = require('../base/launcher.js');
   if (from !== recoverySource) throw Error('boundary-state');
-  await recoverApprovedRelease({
+  const decision = await recoverApprovedRelease({
     sha: target,
     version,
     checkBoundary,
@@ -158,25 +155,13 @@ async function ownerStage(from, target, version, digest, archives, rootProgram) 
       if (!archiveNames.has(name)) throw Error('release-stage');
       return readPrivate(path.join(archives, name), limit);
     },
-    approveRoot: (sha) => {
-      assert.equal(sha, target);
-      trustedCommand('/usr/bin/sudo', [
-        '--',
-        '/usr/bin/env',
-        '-i',
-        '/usr/bin/perl',
-        '-e',
-        rootProgram,
-        '--',
-        __filename,
-      ]);
-    },
+    finish,
   });
-  process.stdout.write('recovery-complete\n');
+  process.stdout.write(decision + '\n');
 }
 
 async function main() {
-  const [mode, from, target, version, digest, archives, rootProgram] = process.argv.slice(2);
+  const [mode, from, target, version, digest, archives] = process.argv.slice(2);
   const { hasCleanInstallerEnvironment } = require(path.join(base, 'install-platform.js'));
   if (
     process.platform !== 'darwin' ||
@@ -191,8 +176,12 @@ async function main() {
     !versionPattern.test(version ?? '')
   )
     throw Error('recovery-input');
-  if (mode === 'prepare' && process.argv.length === 9 && process.getuid() >= 501)
-    return ownerStage(from, target, version, digest, archives, rootProgram);
+  if (
+    (mode === 'prepare' || mode === 'finish') &&
+    process.argv.length === 8 &&
+    process.getuid() >= 501
+  )
+    return ownerStage(from, target, version, digest, archives, mode === 'finish');
   if (mode === 'apply' && process.argv.length === 6 && process.getuid() === 0)
     return rootStage(from, target, version);
   throw Error('recovery-input');

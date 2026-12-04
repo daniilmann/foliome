@@ -294,7 +294,13 @@ exit($status == 0 ? 0 : 1);
 ROOT_CHECK
 )
 node='/Library/Application Support/Foliome/base/node'
-/usr/bin/env -i "$node" --disable-sigusr1 "$script" prepare "$from" "$target" "$version" "$hash" "$4" "$root_program"
+decision=$(/usr/bin/env -i "$node" --disable-sigusr1 "$script" prepare "$from" "$target" "$version" "$hash" "$4")
+case "$decision" in
+  authorize) /usr/bin/sudo -- /usr/bin/env -i /usr/bin/perl -e "$root_program" -- "$script" ;;
+  complete) ;;
+  *) exit 1 ;;
+esac
+/usr/bin/env -i "$node" --disable-sigusr1 "$script" finish "$from" "$target" "$version" "$hash" "$4"
 /usr/bin/env -i "$node" --disable-sigusr1 '/Library/Application Support/Foliome/base/first-install.js' finish "$target" "$5"
 FOLIOME
 ```

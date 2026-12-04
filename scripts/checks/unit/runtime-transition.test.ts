@@ -101,3 +101,41 @@ test('журнал восстанавливает authority после оста�
     await fs.rm(work, { force: true, recursive: true });
   }
 });
+
+test('только фиксированная внешняя команда выбирает аргументы системного вызова', () => {
+  const { readFileSync } = require('node:fs') as typeof import('node:fs');
+  const { spawnSync } = require('node:child_process') as typeof import('node:child_process');
+  const readme = readFileSync('README.md', 'utf8');
+  const recovery = readme.split('## Recover an installed v1.0.16')[1];
+  const start = recovery.indexOf('case "$decision" in');
+  assert.ok(start >= 0);
+  const dispatch = recovery.slice(start, recovery.indexOf('esac', start) + 'esac'.length);
+  assert.ok(dispatch.includes('/usr/bin/sudo --'));
+  const shell = [
+    'capture() { printf "%s\\n" "$@"; }',
+    'decision=$1',
+    "root_program='approved fixed code'",
+    "script='/approved/private/recovery.js'",
+    dispatch.replace('/usr/bin/sudo --', 'capture --'),
+  ].join('\n');
+  const authorized = spawnSync('/bin/sh', ['-se', '--', 'authorize'], { input: shell });
+  assert.equal(authorized.status, 0);
+  assert.deepEqual(authorized.stdout.toString().trimEnd().split('\n'), [
+    '--',
+    '/usr/bin/env',
+    '-i',
+    '/usr/bin/perl',
+    '-e',
+    'approved fixed code',
+    '--',
+    '/approved/private/recovery.js',
+  ]);
+  const complete = spawnSync('/bin/sh', ['-se', '--', 'complete'], { input: shell });
+  assert.equal(complete.status, 0);
+  assert.equal(complete.stdout.length, 0);
+  for (const verdict of ['', 'authorize extra', 'authorize\ncomplete']) {
+    const result = spawnSync('/bin/sh', ['-se', '--', verdict], { input: shell });
+    assert.equal(result.status, 1);
+    assert.equal(result.stdout.length, 0);
+  }
+});
