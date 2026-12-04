@@ -6,7 +6,9 @@ The installer handles macOS IPv4 route tables up to 32 MiB, including scoped bri
 
 The installer and executor launch now verify the packet filter with a short-lived loopback listener. The check requires a refused connection while that listener is active; a successful connection or an unavailable listener blocks the operation.
 
-The installer also compares the loaded rules and tables with the trusted policy and checks network effects under the owner and executor identities before the loopback probe. A network check failure reports `boundary-pf-effects`; a busy probe port is reported separately. This release is for first installation only. An active v1.0.9 launcher rejects it before any system changes. A transition from that trusted base requires a separately planned trusted-base transition.
+The installer and boot job verify the live rules, tables, and local SSH boundary before publishing a boot-specific record. Both executor SSH entry points require that record and a local packet-filter probe. The boot job runs without external DNS or HTTPS. Codex checks direct OpenAI reachability under the executor identity when it starts. If a network client is in use, it must supply direct DNS and HTTPS connectivity to the executor account. The local application opens even when Codex sign-in fails. Sign-in alone can be resumed without administrator authorization after the system installation has completed.
+
+An interrupted installation can be rolled back through its protected journal. Foliome acquires and releases its own PF reference and restores only its verified anchor, tables, and loopback change. This first-install release also supports an explicitly approved recovery from an interrupted v1.0.12 installation. It retains the former system foundation as a protected backup and preserves the verified executor account and home. Updating an active older base requires a separately planned transition.
 
 First installation recognizes the system's exact confirmation that the executor has no sudo access when it exits with status 0 or 1. Permission listings and unexpected responses still fail the check.
 
@@ -20,4 +22,4 @@ Finish signing in in the source window, then confirm once in the owner window. I
 
 This local release includes a trusted kernel for preparation sessions and controlled page reads, filtered text and PNG snapshots, an owner interface, an executor channel, and decision records. It also includes installation and update components and synthetic stand and boundary tests.
 
-The installer supports reusing a compatible existing executor account on Apple silicon. Installation, reboot checks, and authenticated Codex acceptance on the owner's Mac remain to be completed. Financial synchronization, transaction accounting, scheduled collection, and the legacy dashboard are not provided by the trusted application. Legacy source remains available for reference.
+The installer supports reusing a compatible existing executor account on Apple silicon. Local fixtures exercise the journal and boot checks. Installation recovery, live PF checks before and after reboot, and authenticated Codex acceptance on the owner's Mac remain to be completed. Financial synchronization, transaction accounting, scheduled collection, and the legacy dashboard are not provided by the trusted application. Legacy source remains available for reference.

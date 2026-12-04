@@ -240,8 +240,15 @@ async function requireInitialAuthority(sha) {
     throw Error('owner-authority');
 }
 
-async function requireInitialMarker(file, sha) {
-  if (!ownedFile(await fs.lstat(file), 0o600)) throw Error('owner-database');
+async function requireInitialMarker(file, sha, links = 1) {
+  const entry = await fs.lstat(file);
+  if (
+    !entry.isFile() ||
+    entry.uid !== uid ||
+    entry.nlink !== links ||
+    (entry.mode & 0o7777) !== 0o600
+  )
+    throw Error('owner-database');
   const wal = await stat(file + '-wal');
   const shm = await stat(file + '-shm');
   if (
@@ -261,21 +268,25 @@ async function requireInitialMarker(file, sha) {
   }
 }
 
+function sameInitialLink(active, pending) {
+  return (
+    active?.isFile() &&
+    pending?.isFile() &&
+    active.uid === uid &&
+    pending.uid === uid &&
+    active.nlink === 2 &&
+    pending.nlink === 2 &&
+    (active.mode & 0o7777) === 0o600 &&
+    (pending.mode & 0o7777) === 0o600 &&
+    active.dev === pending.dev &&
+    active.ino === pending.ino
+  );
+}
+
 async function alreadyActive(live, staging, sha) {
   const active = await stat(live);
   if (!active) return false;
-  const pending = await stat(staging);
-  if (
-    pending &&
-    pending.isFile() &&
-    pending.uid === uid &&
-    pending.nlink === 2 &&
-    (pending.mode & 0o7777) === 0o600 &&
-    pending.ino === active.ino &&
-    pending.dev === active.dev
-  )
-    await fs.unlink(staging);
-  await requireInitialMarker(live, sha);
+  await requireInitialMarker(live, sha, sameInitialLink(active, await stat(staging)) ? 2 : 1);
   return true;
 }
 
@@ -394,24 +405,62 @@ async function installSystemApp(app) {
   }
 }
 
-async function activate({ sha, data, app, releases }) {
+async function activate({ sha, data, releases }) {
   await requireInitialAuthority(sha);
   const release = path.join(releases, sha);
   await verifyInventory(release, path.join(data, 'accepted', sha + '.json'), sha, uid);
   const { live, staging } = initialDatabasePaths(data, sha);
-  const active = await alreadyActive(live, staging, sha);
-  if (!active) {
-    for (const suffix of ['-journal', '-shm', '-wal'])
-      if ((await stat(live + suffix)) || (await stat(staging + suffix)))
-        throw Error('owner-database');
-    await requireInitialMarker(staging, sha);
-    await requireDir(data);
-  }
-  await installSystemApp(app);
-  if (active) return;
+  if (await alreadyActive(live, staging, sha)) return;
+  for (const suffix of ['-journal', '-shm', '-wal'])
+    if ((await stat(live + suffix)) || (await stat(staging + suffix)))
+      throw Error('owner-database');
+  await requireInitialMarker(staging, sha);
   await fs.link(staging, live);
-  await fs.unlink(staging);
   await syncDirectory(data);
+  if (!sameInitialLink(await stat(live), await stat(staging))) throw Error('owner-database');
+  await requireInitialMarker(live, sha, 2);
+}
+
+async function settleInitial(mode, { sha, data, app }) {
+  requireRootParent();
+  const { live, staging } = initialDatabasePaths(data, sha);
+  const active = await stat(live);
+  if (mode === 'initial-state') {
+    if (active) {
+      if (await stat(staging)) throw Error('owner-database');
+      await requireInitialMarker(live, sha);
+    }
+    process.stdout.write(active ? 'existing' : 'absent');
+    return;
+  }
+  if (mode === 'rollback-initial-existing') {
+    if (await stat(staging)) throw Error('owner-database');
+    await requireInitialMarker(live, sha);
+    return;
+  }
+  if (mode === 'rollback-initial') {
+    if (!active) {
+      await syncDirectory(data);
+      return;
+    }
+    if (!sameInitialLink(active, await stat(staging))) throw Error('owner-database');
+    for (const file of [live, staging])
+      for (const suffix of ['-journal', '-shm', '-wal'])
+        if (await stat(file + suffix)) throw Error('owner-database');
+    await requireInitialMarker(live, sha, 2);
+    await fs.unlink(live);
+    await syncDirectory(data);
+    return;
+  }
+  await requireInitialAuthority(sha);
+  if (!active) throw Error('owner-database');
+  if (sameInitialLink(active, await stat(staging))) {
+    await requireInitialMarker(live, sha, 2);
+    await fs.unlink(staging);
+  }
+  await syncDirectory(data);
+  await requireInitialMarker(live, sha);
+  await installSystemApp(app);
 }
 
 async function ownerActivation(mode, paths) {
@@ -528,6 +577,10 @@ async function main() {
       'prepare',
       'prepare-initial',
       'activate',
+      'initial-state',
+      'rollback-initial',
+      'rollback-initial-existing',
+      'finish-initial',
       'prepare-executor',
       'activate-update',
       'activation-status',
@@ -565,6 +618,12 @@ async function main() {
     return ownerActivation(mode, { home, sha, data, app, releases });
   if (mode === 'prepare-initial') requireRootParent();
   await exclusive(path.join(data, 'activation.json'), async () => {
+    if (
+      ['initial-state', 'rollback-initial', 'rollback-initial-existing', 'finish-initial'].includes(
+        mode,
+      )
+    )
+      return settleInitial(mode, { sha, data, app });
     for (const dir of [app, releases, path.join(data, 'accepted'), path.join(data, 'tmp')])
       await ensureDir(dir);
     const keys = path.join(data, 'ssh');

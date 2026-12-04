@@ -371,6 +371,40 @@ async function canaryImpl(): Promise<string> {
   });
 }
 
+async function installedCanary(): Promise<string> {
+  const base = path.join(system, 'base');
+  try {
+    for (const [file, type, mode] of [
+      [base, 'directory', 0o755],
+      [path.join(base, 'node'), 'file', 0o755],
+      [path.join(base, 'install-platform.js'), 'file', 0o644],
+    ] as const) {
+      const info = await entry(file);
+      if (
+        info.type !== type ||
+        info.mode !== mode ||
+        info.uid !== 0 ||
+        info.acl.length ||
+        (type === 'file' && info.links !== 1)
+      )
+        return 'unavailable';
+    }
+    return await new Promise<string>((resolve) => {
+      execFile(
+        path.join(base, 'node'),
+        ['--disable-sigusr1', path.join(base, 'install-platform.js'), 'check-boundary'],
+        { cwd: '/', env: {}, timeout: 15000, maxBuffer: 1024 },
+        (error, stdout) => {
+          if (error?.code === 75 && stdout === 'busy') resolve('busy');
+          else resolve(error ? 'unavailable' : stdout);
+        },
+      );
+    });
+  } catch {
+    return 'unavailable';
+  }
+}
+
 async function runInstalledImpl(run: typeof runProgram) {
   if (process.platform !== 'darwin') return { ok: false as const, code: 'boundary-config' };
   const owner = os.userInfo();
@@ -441,7 +475,7 @@ async function runInstalledImpl(run: typeof runProgram) {
         channel: channelEntry,
         socket,
         adminMembers: match[1].trim().split(/\s+/),
-        canary: await canaryImpl(),
+        canary: await installedCanary(),
       });
     };
     type Chrome = Awaited<ReturnType<Options['launchChrome']>>;

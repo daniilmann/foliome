@@ -16,7 +16,7 @@ my $node = "$base/node";
 my $entry = "$base/install-root.js";
 my @modules = qw(
   activation-state.js first-install.js installation-release.js install-owner.js install-platform.js
-  install-production.js install-root.js install-transaction.js launch launcher.js publisher-verification.js
+  install-production.js install-root.js install-transaction.js launch launcher.js pf-reference.js publisher-verification.js
   read-release-file.pl release-materialization.js release-observation.js release-origin.js
   release-pipeline.js system-install-layout.js
 );
@@ -298,15 +298,16 @@ sub root_main {
 my $provision = <<'PROVISION';
 use strict;
 use warnings;
-use Digest::SHA qw(sha1_hex);
+use Digest::SHA qw(sha1_hex sha256_hex);
+use JSON::PP ();
 use Fcntl qw(:flock O_CREAT O_DIRECTORY O_NOFOLLOW O_NONBLOCK O_RDONLY O_RDWR);
 use File::Path qw(remove_tree);
 use File::Temp qw(tempdir tempfile);
 use IO::Handle ();
 
 sub refuse { die "install-provision: approved release, checks or keys differ\n"; }
-my ($sha, $proof, $work) = @ARGV;
-$^O eq 'darwin' && $< == 0 && $> == 0 && @ARGV == 3 && !keys(%ENV) &&
+my ($sha, $proof, $work, $mode) = @ARGV;
+$^O eq 'darwin' && $< == 0 && $> == 0 && @ARGV == 4 && !keys(%ENV) && ($mode eq 'fresh' || $mode eq 'reuse-v1.0.12') &&
   $work =~ m{\A/private/tmp/foliome-first\.[A-Za-z0-9]{8}\z} && $sha =~ /\A[a-f0-9]{40}\z/ && $proof =~ /\A[a-f0-9]{64}\z/ or refuse();
 my @console = lstat('/dev/console');
 @console && -c _ && $console[4] >= 501 or refuse();
@@ -358,6 +359,134 @@ for my $dir ('/', '/Library', $parent) {
   @s && -d _ && $s[4] == 0 && ($s[2] & 07022) == 0 or refuse();
   acl($dir, 1);
 }
+
+sub sync_dir {
+  my ($name) = @_;
+  sysopen(my $dir, $name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW) or refuse();
+  $dir->sync() && close($dir) or refuse();
+}
+
+sub absent {
+  my ($file) = @_;
+  return !lstat($file) && $!{ENOENT};
+}
+
+sub protected_bytes {
+  my ($file, $limit, $mode) = @_;
+  check($file, $mode, 0);
+  sysopen(my $fd, $file, O_RDONLY | O_NOFOLLOW | O_NONBLOCK) or refuse();
+  my @s = stat($fd);
+  @s && $s[7] > 0 && $s[7] <= $limit or refuse();
+  my $data = '';
+  while (length($data) <= $limit) {
+    my $n = sysread($fd, my $chunk, $limit + 1 - length($data));
+    defined($n) or refuse();
+    last unless $n;
+    $data .= $chunk;
+  }
+  close($fd) && length($data) == $s[7] or refuse();
+  return $data;
+}
+
+sub legacy_binding {
+  my ($old_sha) = @_;
+  my $ds = capture(4096, '/usr/bin/dscl', '.', '-read', '/Users/executor',
+    'RecordName', 'GeneratedUID', 'UniqueID', 'PrimaryGroupID', 'NFSHomeDirectory', 'UserShell', 'IsHidden');
+  my ($uid) = $ds =~ /^UniqueID: ([1-9][0-9]{2,4})$/m;
+  my ($guid) = $ds =~ /^GeneratedUID: ([0-9A-F]{8}(?:-[0-9A-F]{4}){3}-[0-9A-F]{12})$/m;
+  defined($uid) && $uid >= 503 && $uid <= 59999 && $uid != $console[4] && defined($guid) &&
+    $ds =~ /^RecordName: executor$/m && $ds =~ /^(?:dsAttrTypeNative:)?IsHidden: 1$/m &&
+    $ds =~ /^PrimaryGroupID: 20$/m && $ds =~ m{^NFSHomeDirectory: /Users/executor$}m &&
+    $ds =~ m{^UserShell: /bin/sh$}m or refuse();
+  my @home = lstat('/Users/executor');
+  @home && -d _ && $home[4] == $uid && $home[5] == 20 && ($home[2] & 07777) == 0700 or refuse();
+  acl('/Users/executor', 1);
+  return JSON::PP->new->canonical->encode({
+    previousSha => $old_sha, sha => $sha, ownerUid => 0 + $console[4],
+    uid => 0 + $uid, guid => $guid,
+    home => { dev => sprintf('%s', $home[0]), ino => sprintf('%s', $home[1]) },
+  });
+}
+
+sub prepare_legacy {
+  my $old = 'cb4c05fc027c3e72e64aebe4a77d63d2080dccdb';
+  my $backup = "$parent/.foliome-before-v1.0.12";
+  my $saved = "$backup/installation";
+  my $binding = "$backup/executor-binding.json";
+  if (!absent($saved)) {
+    check($backup, 0700, 1);
+    check($saved, 0755, 1);
+    protected_bytes($binding, 1024, 0600) eq legacy_binding($old) or refuse();
+    return;
+  }
+
+  check($root, 0755, 1);
+  check("$root/base", 0755, 1);
+  check("$root/.install", 0700, 1);
+  my $old_lock = "$root/.bootstrap.lock";
+  check($old_lock, 0600, 0);
+  sysopen(my $legacy, $old_lock, O_RDONLY | O_NOFOLLOW | O_NONBLOCK) or refuse();
+  flock($legacy, LOCK_EX | LOCK_NB) or refuse();
+  protected_bytes($approval, 106, 0600) =~ /\A\Q$old\E [a-f0-9]{64}\n\z/ or refuse();
+
+  my %digests = (
+    'base/activation-state.js' => '33c301dbc0141f1bdda75e5195456e896020fb05cb44cd47b299fe64b2087df9',
+    'base/first-install.js' => 'e97f0086a171c62db0d3a8aad7f5b03a5ccb90b7847ad2315f085c2911b6359e',
+    'base/installation-release.js' => 'c272084cf6fdbcc88f8308dbbb403b51740dadd7342d623235af577a734f03d1',
+    'base/install-owner.js' => '8a8d7367984cc368c00f775e31b6a903543d38cb3f7615ab91fc58e7b7312a21',
+    'base/install-platform.js' => '5411559c3b2471143d8bcd1a759fef948b7385768344e03ea6b3a7fb3e34b91f',
+    'base/install-production.js' => 'bb9a2834d57536179e601d0f43271256b4a6b8495bbbd76bf0bc3918af44c632',
+    'base/install-root.js' => 'c943f64cd5440f4e02c24296390a75f7be7ce9b8b6e9867360b1752ea3509394',
+    'base/install-transaction.js' => '3da60daca28a82369956a138417dbb3fa23ffed6d14b00f82afa3d8713b7dce3',
+    'base/launch' => '76708934b64c3e0c9071169ad426ad165b391408da917ee696c5679fd1ada12e',
+    'base/launcher.js' => '0c31a3f00daa029a3df4a7718bbaffe7e4c0298105d08f952c2ed192881b2fbb',
+    'base/publisher-verification.js' => 'e59d170a1e9cb632f68796dfed0c2c06e05c1716da46f8c734f4d8a00c8fee3e',
+    'base/read-release-file.pl' => 'c35ad0aa84ba9bbada85168df27947a97b228723eef3a19c1e9aabacf3e44a67',
+    'base/release-materialization.js' => 'b2a9bbedd1dc229fc5e0be6d1942572ae225200e7943b2cc52f8449cd7f27739',
+    'base/release-observation.js' => '6b67d5ae09b425b5096cc7b5020347495dae317ba902066ea5cdfa22f9b73d0b',
+    'base/release-origin.js' => 'dc64724dd2d2d034eeaf3182e448a45409fa6a2b9fecab9f2a4375f94bdfe529',
+    'base/release-pipeline.js' => '92079f5029c5846b4503bd02a0a466fafa6af69b175830c427de92cde362dba2',
+    'base/system-install-layout.js' => 'd4247b7bdc4b54fc6d8e52e270e374fec2adde7b2462bcd81df8b48f9dd64cf8',
+    'bootstrap-root.pl' => 'e0b699f66cc37e2ec186e3d29914a923767f952cc35743ecfdbfbf0b50c969cd',
+    'base/release-policy.ts' => 'b84b8d1352d98e6e64d57798e9be410da6c46bb6bdfcc75c2eb069dbb9e065cf',
+    'base/installed-config.ts' => 'ebbbebb71ea75c48fe358e60316c83b3f4eecd8be13a777ee7d9529308ea1e8b',
+  );
+  for my $name (keys %digests) {
+    my $mode = $name eq 'base/launch' ? 0755 : 0644;
+    sha256_hex(protected_bytes("$root/$name", 1048576, $mode)) eq $digests{$name} or refuse();
+  }
+  for my $file (
+    "$root/installation.json", "$root/installation-release.json", "$root/.update-pending",
+    "$root/.install/pending.json", "$root/.install/pending.next",
+    "$root/.install/executor-progress.json", "$root/.install/executor-progress.next",
+    '/private/etc/pf.anchors/foliome', '/Library/LaunchDaemons/foliome-pf.plist',
+  ) {
+    absent($file) or refuse();
+  }
+  for my $kind ('rules', 'Tables') {
+    capture(65536, '/sbin/pfctl', '-a', 'com.apple/foliome', '-s', $kind) !~ /\S/ or refuse();
+  }
+
+  my $record = legacy_binding($old);
+  if (absent($backup)) {
+    mkdir($backup, 0700) && chown(0, 0, $backup) == 1 or refuse();
+    sync_dir($parent);
+  }
+  check($backup, 0700, 1);
+  if (absent($binding)) {
+    my ($fd, $temp) = tempfile('.binding-XXXXXXXX', DIR => $backup, UNLINK => 1);
+    print $fd $record or refuse();
+    chown(0, 0, $temp) == 1 && chmod(0600, $temp) == 1 && $fd->flush() && $fd->sync() && close($fd) or refuse();
+    rename($temp, $binding) or refuse();
+    sync_dir($backup);
+  }
+  protected_bytes($binding, 1024, 0600) eq $record && absent($saved) or refuse();
+  rename($root, $saved) or refuse();
+  sync_dir($backup);
+  sync_dir($parent);
+  close($legacy) or refuse();
+}
+
 # Use a root-owned object store and stock Git before touching installed files.
 my $scratch = tempdir('.foliome-verify-XXXXXXXX', DIR => $parent, CLEANUP => 1);
 chown(0, 0, $scratch) == 1 or refuse();
@@ -393,6 +522,16 @@ my $bytes;
 }
 remove_tree($scratch, { safe => 1 });
 !lstat($scratch) && $!{ENOENT} or refuse();
+
+my $provision_lock = "$parent/.foliome-provision.lock";
+sysopen(my $shared, $provision_lock, O_RDWR | O_CREAT | O_NOFOLLOW | O_NONBLOCK, 0600) or refuse();
+check($provision_lock, 0600, 0);
+flock($shared, LOCK_EX | LOCK_NB) or refuse();
+if ($mode eq 'reuse-v1.0.12') {
+  prepare_legacy();
+} elsif (!absent("$parent/.foliome-before-v1.0.12/executor-binding.json")) {
+  absent("$root/installation-release.json") and refuse();
+}
 
 if (!lstat($root)) {
   $!{ENOENT} or refuse();
@@ -439,7 +578,7 @@ sub publish {
   my ($out, $temp) = tempfile('.provision-XXXXXXXX', DIR => $root, UNLINK => 1);
   binmode($out);
   print $out $contents or refuse();
-  chmod($mode, $temp) == 1 && $out->sync() && close($out) or refuse();
+  chmod($mode, $temp) == 1 && $out->flush() && $out->sync() && close($out) or refuse();
   rename($temp, $file) or refuse();
   sysopen(my $dir, $root, O_RDONLY | O_DIRECTORY | O_NOFOLLOW) or refuse();
   $dir->sync() && close($dir) or refuse();
@@ -464,13 +603,15 @@ if (!matches($approval, 0600, $stamp)) {
   publish($approval, 0600, $stamp);
 }
 publish($entry, 0644, $bytes) unless $exists;
-close($lock) or refuse();
+close($lock) && close($shared) or refuse();
 exec('/usr/bin/perl', $entry, $sha, '--initial', $work) or refuse();
 PROVISION
 
 sub owner_main {
-  my ($flag, $sha, $input, $work) = @ARGV;
-  $^O eq 'darwin' && @ARGV == 4 && $flag eq '--owner' && $< >= 501 && $< == $> &&
+  my ($flag, $sha, $input, $work, $mode) = @ARGV;
+  $mode //= 'fresh';
+  $^O eq 'darwin' && (@ARGV == 4 || @ARGV == 5) &&
+    ($mode eq 'fresh' || $mode eq 'reuse-v1.0.12') && $flag eq '--owner' && $< >= 501 && $< == $> &&
     $sha =~ /\A[a-f0-9]{40}\z/ && $work =~ m{\A/private/tmp/foliome-first\.[A-Za-z0-9]{8}\z} &&
     $0 eq "$work/bootstrap-root.pl" or refuse();
   my @s = lstat($work);
@@ -489,7 +630,7 @@ sub owner_main {
   $proof =~ /\A([a-f0-9]{64})\n\z/ or refuse();
   $proof = $1;
   command('/usr/bin/sudo', '--', '/usr/bin/env', '-i',
-    '/usr/bin/perl', '-e', $provision, '--', $sha, $proof, $work);
+    '/usr/bin/perl', '-e', $provision, '--', $sha, $proof, $work, $mode);
   command(@owner, 'finish', $sha, $input);
   print "Foliome is ready.\n";
 }

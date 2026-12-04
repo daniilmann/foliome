@@ -2,7 +2,7 @@
 
 This fork develops a trusted local application for controlled reading of a source in Chrome. Its kernel mediates preparation sessions, filters page snapshots, controls permitted reads, and records decisions. An owner interface and an isolated executor channel are included. Preparation keeps the executor disconnected while the browser observes a pending sign-in. Finish sign-in in the source window, then use the existing continuation action. The current implementation is an early local candidate, not a complete financial synchronization product.
 
-The installer checks the complete installed packet-filter rules and tables, then tests network access under the owner and executor identities before the loopback probe. A network check failure stops installation with `boundary-pf-effects`. The installer and each executor launch also use a short-lived local listener and require a refused connection while it remains active. This listener alone does not verify the effective network allow and deny policy. The first-install command below prepares the local application, the system boundary, and a Codex sign-in for the local executor. On macOS, the installer clears the system text encoding variable at startup and recognizes the system's confirmation that the executor has no sudo access with exit status 0 or 1. End-to-end acceptance uses the approved source in the owner's session on the intended Mac. Failure and interruption cases run in tests or CI with synthetic state. In CI, each browser scenario in the affected serial groups has its own timeout. Bank integrations, scheduled collection, transaction accounting, and the legacy dashboard are not part of the trusted application. The retained legacy source is not the trusted execution path; its standalone dashboard dependency manifests are not included.
+The installer and one-shot boot job check the complete packet-filter rules and tables, SSH configuration, and local connection denials before recording the boundary for the current boot. They use a short-lived local listener and require a refused connection while it remains active. The executor checks direct DNS and HTTPS reachability to OpenAI when starting Codex. Any network client that supplies those routes to the executor account can provide connectivity. An unavailable external route closes the Codex path while the local application and its collection functions remain available. The first-install command below prepares the local application, the system boundary, and a Codex sign-in for the local executor. On macOS, the installer clears the system text encoding variable at startup and recognizes the system's confirmation that the executor has no sudo access with exit status 0 or 1. End-to-end acceptance uses the approved source in the owner's session on the intended Mac. Failure and interruption cases run in tests or CI with synthetic state. In CI, each browser scenario in the affected serial groups has its own timeout. Bank integrations, scheduled collection, transaction accounting, and the legacy dashboard are not part of the trusted application. The retained legacy source is not the trusted execution path; its standalone dashboard dependency manifests are not included.
 
 This release is for first installation only. An installed base without the PF helper artifact contract rejects this manifest before system changes. A transition from that trusted base requires a separately planned trusted-base transition. First installation handles scoped bridge and tunnel routes and IPv4 route tables up to 32 MiB. It tests the physical gateway when present and verifies the local SSH host key using quiet OpenSSH output.
 
@@ -12,7 +12,14 @@ Run this from the owner's administrator account in the Mac's local Terminal on A
 
 First installation replaces SSH configuration and managed authorization files and installs a packet-filter anchor and its startup job. Before running the command, check the current packet-filter state and the ownership, permissions, and ACLs of SSH paths. The installer expects mode 0711 on an existing managed SSH keys directory. An existing executor must pass the installer checks for its /bin/sh login shell, home permissions, and group membership against the installer's allowlist. On compatible macOS configurations the installer also verifies the local SSH access group and recognized inherited groups. Check that shared resources grant no additional access to owner data before installation. Use the reviewed transition to preserve the existing account, home directory, host key, and developer SSH access. Preserve the affected files and service states with a recovery path from the Mac's local Terminal.
 
-After installation, verify the normal developer SSH connection and try controlled reading with the approved source. Verify the installed network allow and deny rules with harmless connection checks both before and after reboot. Test failure and interruption cases in dev or CI.
+After installation, verify the normal developer SSH connection and try controlled reading with the approved source. Verify the installed network allow and deny rules with harmless connection checks both before and after reboot. From the owner account, the following command checks the current boot record and loopback filter without administrator authorization:
+
+```sh
+(cd / && /usr/bin/env -i "/Library/Application Support/Foliome/base/node" --disable-sigusr1 \
+  "/Library/Application Support/Foliome/base/install-platform.js" check-boundary)
+```
+
+Test failure and interruption cases in dev or CI.
 
 Prepare `~/foliome-first-install.json` in the owner's private home with mode `0600`. Replace all illustrative values with the approved public key for the local `dev` account and the source settings supplied for this installation. Keep passwords, tokens, and private SSH keys out of this file. The installed boundary supplies the executor UID.
 
@@ -31,12 +38,12 @@ Prepare `~/foliome-first-install.json` in the owner's private home with mode `06
 
 Optionally prepare `~/foliome-archives` as a private directory (mode `0700`) containing the release files named `node`, `codex`, `playwrightCore`, and `pfHelper` (regular files, mode `0600`). Save the release asset `foliome-pf-arm64` as `pfHelper`. The files must be nonempty, with size limits of 128 MiB, 256 MiB, 32 MiB, and 1 MiB respectively. When the directory is absent, the installer downloads the release files under the owner account. A prepared directory with a missing or invalid file stops installation. Keep the originals for retries.
 
-Replace `APPROVED_INITIAL_SHA` in the command below. Enter the administrator password at the Terminal prompt. Then open the official device sign-in link shown by Codex and complete sign-in in the browser. The command opens Foliome when sign-in succeeds.
+Replace `APPROVED_INITIAL_SHA` in the command below. For approved recovery of an interrupted v1.0.12 installation, change the fourth argument from `fresh` to `reuse-v1.0.12`. That path verifies the previous base and binds the existing executor to the approved SHA. It moves the former root files into a protected backup and keeps the executor identity, home, and developer SSH configuration. Enter the administrator password at the Terminal prompt. Then open the official device sign-in link shown by Codex and complete sign-in in the browser. The command opens Foliome after the sign-in attempt. A failed Codex sign-in leaves the local application available.
 
 ```sh
 /usr/bin/env -i PATH=/usr/bin:/bin LC_ALL=C HOME=/dev/null \
   GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0 \
-  GIT_ALLOW_PROTOCOL=https /bin/sh -se -- 'APPROVED_INITIAL_SHA' "$HOME/foliome-first-install.json" "$HOME/foliome-archives" <<'FOLIOME'
+  GIT_ALLOW_PROTOCOL=https /bin/sh -se -- 'APPROVED_INITIAL_SHA' "$HOME/foliome-first-install.json" "$HOME/foliome-archives" fresh <<'FOLIOME'
 sha=$1
 input=$2
 case "$sha" in *[!0-9a-f]*|'') echo 'Use the approved 40-character SHA.' >&2; exit 1 ;; esac
@@ -92,7 +99,7 @@ blob=$(/usr/bin/perl -0777 -ne 'if (/\A100644 blob ([a-f0-9]{40})\tbase\/bootstr
 [ "${#blob}" -eq 40 ]
 git_object_store cat-file blob "$blob" > "$work/bootstrap-root.pl"
 [ "$(git_object_store hash-object -t blob --stdin < "$work/bootstrap-root.pl")" = "$blob" ]
-/usr/bin/env -i /usr/bin/perl "$work/bootstrap-root.pl" --owner "$sha" "$input" "$work"
+/usr/bin/env -i /usr/bin/perl "$work/bootstrap-root.pl" --owner "$sha" "$input" "$work" "$4"
 FOLIOME
 ```
 
@@ -100,7 +107,13 @@ Release downloads have no programmed time limit; press Ctrl+C to cancel.
 
 The installer checks the approved Git objects before loading the installer and obtains a signed Node binary without npm. It prepares the owner stage, installs the exact approved dispatcher through one administrator authorization, and independently checks the release again under root. The first release's workflow and CI file hashes are recorded under root ownership.
 
-If inputs or verification fail, check the approved SHA, the private file's format and permissions, and the release status. For a cancelled password prompt, interruption, or failed sign-in, rerun the same command with the same SHA and keys. If an installed dispatcher or existing keys differ, stop and report the error code to the release operator. A valid existing source configuration is preserved. If device sign-in is blocked, have the account or workspace enable it before retrying.
+If inputs or verification fail, check the approved SHA, the private file's format and permissions, and the release status. For a cancelled password prompt, interruption, or failed sign-in, rerun the same command with the same SHA and keys. If an installed dispatcher or existing keys differ, stop and report the error code to the release operator. A valid existing source configuration is preserved. If only the Codex sign-in failed after system installation, resume it from the owner Terminal without another administrator authorization. Use the same approved SHA and private input file. A network client that supplies the required routes can be started first.
+
+```sh
+(cd / && /usr/bin/env -i "/Library/Application Support/Foliome/base/node" --disable-sigusr1 \
+  "/Library/Application Support/Foliome/base/first-install.js" finish \
+  'APPROVED_INITIAL_SHA' "$HOME/foliome-first-install.json")
+```
 
 If first installation reports `boundary-pf-busy`, TCP port 49151 on 127.0.0.1 is occupied. Free the port and rerun the same command with the same SHA and keys.
 

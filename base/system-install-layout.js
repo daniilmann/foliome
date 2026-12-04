@@ -220,6 +220,8 @@ function pfRules(agent) {
     'block return in quick on lo0 inet proto tcp from any to ! 127.0.0.1 port 22',
     'block return in quick on lo0 inet6 proto tcp from any to any port 22',
     'block return-rst in quick on lo0 inet proto tcp from any to 127.0.0.1 port 49151',
+    // Let the executor's canary reach the inbound reject without creating a PF state.
+    `pass out quick on lo0 inet proto tcp from 127.0.0.1 to 127.0.0.1 port 49151 user ${agent.uid} no state`,
     `pass out quick inet proto tcp from any to <foliome_cloudflare4> port 443 user ${agent.uid} keep state`,
     `pass out quick inet6 proto tcp from any to <foliome_cloudflare6> port 443 user ${agent.uid} keep state`,
     // Darwin PF can attribute TCP and UDP to a socket UID.
@@ -229,7 +231,14 @@ function pfRules(agent) {
 
 function pfPlist(pfAnchor, installed) {
   const argv = installed
-    ? ['/sbin/pfctl', '-a', anchor, '-f', pfAnchor, '-e']
+    ? [
+        '/usr/bin/env',
+        '-i',
+        path.join(systemRoot, 'base/node'),
+        '--disable-sigusr1',
+        path.join(systemRoot, 'base/install-root.js'),
+        '--boot-pf',
+      ]
     : ['/sbin/pfctl', '-n', '-a', anchor, '-f', pfAnchor];
   return lines(
     '<?xml version="1.0" encoding="UTF-8"?>',
@@ -276,16 +285,17 @@ function ownerEntry(root, agent, { codex, home, codexHome, tmp, sha }) {
   const auth = executorEnvironment({ home, codexHome, tmp });
   return lines(
     ...workerGuard(root, agent),
-    ...verifyEntry(root, sha, 'executor-entry'),
     'case "${SSH_ORIGINAL_COMMAND-}" in',
     '  "")',
     '    [ -t 0 ] && [ -t 1 ] || exit 1',
+    ...verifyEntry(root, sha, 'executor-entry').map((line) => '    ' + line),
     '    case "${TERM-}" in ""|*[!A-Za-z0-9._+-]*) TERM=dumb;; esac',
     `    cd '${agent.home}'`,
     `    exec ${shell} "TERM=$TERM" USER=executor LOGNAME=executor SHELL=/bin/sh /bin/sh -i`,
     '    ;;',
     `  ${deviceAuthCommand})`,
     '    if [ -t 0 ] || [ -t 1 ]; then exit 1; fi',
+    ...verifyEntry(root, sha, 'executor-sign-in').map((line) => '    ' + line),
     `    ${auth} '${codex}' login status >/dev/null 2>&1 ||`,
     `      exec ${auth} '${codex}' login --device-auth`,
     '    ;;',

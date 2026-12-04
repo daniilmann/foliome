@@ -335,7 +335,16 @@ test('installed plan guards PF activation with a one-shot boundary check at boot
   const task = file(plan, '/Library/LaunchDaemons/foliome-pf.plist');
   assert.match(task.content, /<key>RunAtLoad<\/key><true\/>/);
   assert.doesNotMatch(task.content, /<key>KeepAlive<\/key>/);
-  assert.doesNotMatch(task.content, /<string>\/sbin\/pfctl<\/string>/);
+  const args = [...task.content.matchAll(/<string>([^<]+)<\/string>/g)].map((match) => match[1]);
+  assert.deepEqual(args, [
+    'com.foliome.pf',
+    '/usr/bin/env',
+    '-i',
+    '/Library/Application Support/Foliome/base/node',
+    '--disable-sigusr1',
+    '/Library/Application Support/Foliome/base/install-root.js',
+    '--boot-pf',
+  ]);
 });
 
 test('installed plan guards both executor SSH keys and keeps the separate dev entry', () => {

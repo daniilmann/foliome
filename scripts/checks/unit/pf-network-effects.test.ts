@@ -459,3 +459,47 @@ test('неподдержанные, сломанные и неоднозначн
     await assert.rejects(() => effect()(owner, agent, run), routes);
   }
 });
+
+test('локальная граница при загрузке проверяется при отсутствии сетевого маршрута', async () => {
+  const { checkLocalPfEffects } = require('../../../base/install-platform.js');
+  const { calls, run } = fixture({
+    routes: routeHeader + '127 127.0.0.1 UCS lo0\n',
+    responses: {
+      '501 https://iana.org/': undefined,
+      '503 https://api.openai.com/v1/models': undefined,
+      '503 https://iana.org/': undefined,
+    },
+  });
+  await checkLocalPfEffects(agent, run);
+  assert.deepEqual(
+    calls.map((call) => call.args.at(-1)),
+    ['telnet://127.0.0.1:22', 'inet'],
+  );
+});
+
+test('туннельный маршрут другого VPN-клиента не требует фирменного процесса', async () => {
+  const { calls, run } = fixture({ routes: vpnRoutes.replaceAll('utun0', 'ipsec2') });
+  await effect()(owner, agent, run);
+  assert.equal(calls.filter((call) => call.program === '/sbin/pfctl').length, 0);
+});
+
+test('локальная проверка принимает системный туннель с физической подсетью без default gateway', async () => {
+  const { checkLocalPfEffects } = require('../../../base/install-platform.js');
+  const routes = vpnRoutes + '192.168.10/24 link#4 UCS en0\n';
+  const { calls, run } = fixture({ routes });
+  await checkLocalPfEffects(agent, run);
+  assert.deepEqual(
+    calls.map((call) => call.args.at(-1)),
+    ['telnet://127.0.0.1:22', 'inet'],
+  );
+});
+
+test('локальная проверка PF не зависит от имени стороннего туннельного интерфейса', async () => {
+  const { checkLocalPfEffects } = require('../../../base/install-platform.js');
+  const { calls, run } = fixture({ routes: vpnRoutes.replaceAll('utun0', 'vpn7') });
+  await checkLocalPfEffects(agent, run);
+  assert.deepEqual(
+    calls.map((call) => call.args.at(-1)),
+    ['telnet://127.0.0.1:22', 'inet'],
+  );
+});

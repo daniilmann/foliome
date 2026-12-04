@@ -216,6 +216,7 @@ async function installedMain() {
   const entry = path.join(base, 'install-root.js');
   const node = path.join(base, 'node');
   const [sha, mode] = process.argv.slice(2);
+  const boot = sha === '--boot-pf' && process.argv.length === 3;
   // Keep the pre-exec environment check local until the module paths are trusted.
   if (process.platform === 'darwin') delete process.env.__CF_USER_TEXT_ENCODING;
   const cleanEnvironment = Object.keys(process.env).length === 0;
@@ -244,7 +245,7 @@ async function installedMain() {
     process.getgid() !== 0 ||
     process.getegid() !== 0 ||
     (process.argv.length !== 3 && (process.argv.length !== 4 || mode !== '--initial')) ||
-    !/^[a-f0-9]{40}$/.test(sha) ||
+    (!boot && !/^[a-f0-9]{40}$/.test(sha)) ||
     !cleanEnvironment ||
     process.execArgv.join(' ') !== '--disable-sigusr1' ||
     process.cwd() !== '/' ||
@@ -283,6 +284,7 @@ async function installedMain() {
     'install-root.js',
     'install-transaction.js',
     'launcher.js',
+    'pf-reference.js',
     'publisher-verification.js',
     'read-release-file.pl',
     'release-materialization.js',
@@ -295,13 +297,15 @@ async function installedMain() {
     await trusted(path.join(base, name), 0o644, false);
   for (const file of [node, path.join(base, 'launch')]) await trusted(file, 0o755, false);
   await trusted(path.join(system, 'bootstrap-root.pl'), 0o644, false);
-  await require('./install-production.js').installApprovedSystem(sha, mode === '--initial');
+  const production = require('./install-production.js');
+  if (boot) await production.restoreBootBoundary();
+  else await production.installApprovedSystem(sha, mode === '--initial');
 }
 
 if (require.main === module) {
   installedMain().catch((error) => {
     const code =
-      /^(boundary-(entry|permissions|base|account|config|pf(?:-busy|-effects)?|ssh|program|state|refused)|release-(verification|stage|materialization|invalid|observation)|restore-failed|network|network-timeout|ci-awaiting|self-check(?:-timeout|-unavailable)?|incompatible)$/.test(
+      /^(boundary-(entry|executor-busy|permissions|base|account|config|pf(?:-busy|-effects)?|ssh|program|state|refused)|release-(verification|stage|materialization|invalid|observation)|restore-failed|network|network-timeout|ci-awaiting|self-check(?:-timeout|-unavailable)?|incompatible)$/.test(
         error.message,
       )
         ? error.message

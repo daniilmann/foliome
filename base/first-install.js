@@ -409,9 +409,9 @@ async function main() {
     throw Error('owner-approval');
   if (mode === 'stage')
     return stageInstall(data, sha, dev, current, work, sourceMode === 'provided');
-  if (!current) throw Error('owner-approval');
+  if (!current || (await stat(path.join(system, '.update-pending')))) throw Error('owner-approval');
   await initializeConfig(data, source, current.executorUid);
-  if (!signIn(data)) throw Error('owner-sign-in');
+  const signedIn = signIn(data);
   await rootParents(path.join(system, 'base'));
   const launch = path.join(system, 'base/launch');
   if (!fileMode(await fs.lstat(launch), 0, 0o755, 0)) throw Error('owner-boundary');
@@ -424,6 +424,7 @@ async function main() {
       resolve();
     });
   });
+  if (!signedIn) throw Error('owner-sign-in');
 }
 
 module.exports = { ensureKeyPair, initializeConfig, publishStage, readPrivate };

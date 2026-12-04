@@ -20,6 +20,7 @@ const hostFile = path.join(ssh, 'ssh_host_ed25519_key');
 const pfFile = '/private/etc/pf.anchors/foliome';
 const plist = '/Library/LaunchDaemons/foliome-pf.plist';
 const rootFence = path.join(root, '.update-pending');
+const bootEvidence = path.join(root, 'pf-boot.json');
 const anchor = 'com.apple/foliome';
 const executor = 'executor';
 const executorHome = '/Users/executor';
@@ -204,6 +205,8 @@ const fixed = new Set([
   path.join(root, 'executor/root/channel-client'),
   path.join(root, 'executor/share'),
   path.join(root, 'installation-release.json'),
+  bootEvidence,
+  requireBootEvidence,
   path.join(ssh, 'authorized_keys'),
   path.join(ssh, 'authorized_keys/executor'),
   path.join(ssh, 'authorized_keys/dev'),
@@ -317,7 +320,7 @@ function matchesBootEvidence(value, authority, bootId) {
 
 /** @param {{sha: string, pfDigest: string, executorUid: number, executorGuid: string}} authority */
 async function requireBootEvidence(authority) {
-  const handle = await openProtectedFile(path.join(root, 'pf-boot.json'), 0o644, 2048);
+  const handle = await openProtectedFile(bootEvidence, 0o644, 2048);
   try {
     const bytes = Buffer.alloc(2049);
     let size = 0;
@@ -335,6 +338,31 @@ async function requireBootEvidence(authority) {
   } finally {
     await handle.close();
   }
+}
+
+async function checkOwnedBoundary() {
+  if (
+    process.platform !== 'darwin' ||
+    process.arch !== 'arm64' ||
+    process.execPath !== path.join(base, 'node') ||
+    __filename !== path.join(base, 'install-platform.js') ||
+    process.execArgv.join(' ') !== '--disable-sigusr1' ||
+    process.cwd() !== '/' ||
+    !hasCleanInstallerEnvironment()
+  )
+    throw Error('boundary-entry');
+  const { readInstallationRelease } = require('./installation-release.js');
+  const authority = await readInstallationRelease();
+  if (
+    authority.ownerUid !== process.getuid() ||
+    authority.ownerUid !== process.geteuid() ||
+    !authority.runtime?.pfHelper ||
+    (await stat(rootFence))
+  )
+    throw Error('boundary-entry');
+  await requireBootEvidence(authority);
+  await canary();
+  if (await stat(rootFence)) throw Error('boundary-entry');
 }
 
 /** @param {string} sha @param {string} mode */
@@ -363,7 +391,8 @@ async function requireExecutorEntry(sha, mode) {
 
   const { readInstallationRelease } = require('./installation-release.js');
   const authority = await readInstallationRelease();
-  if (authority.runtime?.pfHelper) await requireBootEvidence(authority);
+  if (!authority.runtime?.pfHelper) throw Error('boundary-entry');
+  await requireBootEvidence(authority);
   const agent = await account(executor, true);
   if (
     authority.sha !== sha ||
@@ -390,10 +419,10 @@ async function requireExecutorEntry(sha, mode) {
         authority.runtime.codex)
   )
     throw Error('boundary-entry');
+  await canary();
   await checkFence();
-  if (mode === 'executor-worker') {
+  if (mode === 'executor-worker' || mode === 'executor-sign-in')
     await waitForExecutorNetwork(checkFence);
-  }
 }
 
 /** @param {string} value */
@@ -460,9 +489,14 @@ async function profile(person) {
 async function localOwner() {
   const console = await fs.lstat('/dev/console');
   if (!console.isCharacterDevice() || console.uid < 501) throw Error('boundary-account');
-  const who = await account(await output('/usr/bin/id', ['-nu', String(console.uid)]));
-  if (who.uid !== console.uid || ['dev', executor].includes(who.name))
-    throw Error('boundary-account');
+  return installedOwner(console.uid);
+}
+
+/** @param {number} uid */
+async function installedOwner(uid) {
+  if (!Number.isSafeInteger(uid) || uid < 501) throw Error('boundary-account');
+  const who = await account(await output('/usr/bin/id', ['-nu', String(uid)]));
+  if (who.uid !== uid || ['dev', executor].includes(who.name)) throw Error('boundary-account');
   await profile(who);
   return who;
 }
@@ -838,12 +872,39 @@ function executorInstaller(
   }
 
   return {
-    /** @param {string} sha @param {{uid: number}} owner */
-    async prepare(sha, owner) {
+    /** @param {string} sha @param {{uid: number}} owner
+     *  @param {{uid: number, guid: string, home: {dev: string, ino: string}} | null} [legacy] */
+    async prepare(sha, owner, legacy = null) {
       if (!shaPattern.test(sha) || !Number.isInteger(owner.uid) || owner.uid < 501) fail();
       await effects.checkParents(users);
       let value = await progress();
       const exists = await effects.exists();
+      if (legacy) {
+        if (!exists) throw Error('boundary-account');
+        const adopted = await effects.validate(owner);
+        const accepted = {
+          sha,
+          ownerUid: owner.uid,
+          uid: legacy.uid,
+          guid: legacy.guid,
+          passwordSet: true,
+          home: legacy.home,
+        };
+        match(accepted, adopted);
+        const existingHome = await homeEntry(home);
+        if (!sameHome(existingHome, accepted)) fail();
+        if (value) {
+          if (
+            value.sha !== sha ||
+            value.ownerUid !== owner.uid ||
+            !value.passwordSet ||
+            !sameHome(existingHome, value)
+          )
+            fail();
+          match(value, adopted);
+        } else await save(accepted);
+        return adopted;
+      }
       if (!value && exists) fail();
       if (!value) {
         if (await homeEntry(home)) fail();
@@ -1080,41 +1141,50 @@ function canonicalCidr(cidr) {
   }
 }
 
+/** @param {string} expected */
+function pfPolicyFromRules(expected) {
+  const lines = expected.trim().split('\n');
+  const tables = new Map();
+  while (lines[0]?.startsWith('table ')) {
+    const match = /^table <([a-zA-Z0-9_]+)> const \{ (.*?) \}$/.exec(lines.shift() ?? '');
+    if (!match || tables.has(match[1])) return null;
+    const members = match[2].split(/[\s,]+/).map(canonicalCidr);
+    if (members.some((item) => item === null) || new Set(members).size !== members.length)
+      return null;
+    tables.set(match[1], members.sort());
+  }
+  if (!tables.size || !lines.length) return null;
+  return { tables, rules: lines.join('\n') };
+}
+
+/** @param {string} expected @param {Record<string, string[]>} tables @param {boolean} [subset] */
+function verifyPfTables(expected, tables, subset = false) {
+  const policy = pfPolicyFromRules(expected);
+  if (!policy || !tables || typeof tables !== 'object' || Array.isArray(tables)) return false;
+  const records = Object.entries(tables);
+  if (!subset && records.length !== policy.tables.size) return false;
+  return records.every(([name, entries]) => {
+    const members = policy.tables.get(name);
+    if (!members || !Array.isArray(entries) || entries.some((item) => typeof item !== 'string'))
+      return false;
+    const normal = entries.map(canonicalCidr);
+    return normal.every((item) => item !== null) && normal.sort().join(',') === members.join(',');
+  });
+}
+
 /** @param {unknown} expected @param {any} live */
 function verifyPfRules(expected, live) {
   if (
     typeof expected !== 'string' ||
     !live ||
     live.enabled !== true ||
-    typeof live.rules !== 'string' ||
-    !live.tables ||
-    typeof live.tables !== 'object' ||
-    Array.isArray(live.tables)
+    typeof live.rules !== 'string'
   )
     return false;
-  const lines = expected.trim().split('\n');
-  const tables = new Map();
-  while (lines[0]?.startsWith('table ')) {
-    const match = /^table <([a-zA-Z0-9_]+)> const \{ (.*?) \}$/.exec(lines.shift() ?? '');
-    if (!match || tables.has(match[1])) return false;
-    const members = match[2].split(/[\s,]+/).map(canonicalCidr);
-    if (members.some((item) => item === null) || new Set(members).size !== members.length)
-      return false;
-    tables.set(match[1], members.sort());
-  }
-  if (!tables.size || !lines.length || lines.join('\n') !== live.rules.trim()) return false;
-  if (Object.keys(live.tables).length !== tables.size) return false;
-  for (const [name, members] of tables) {
-    const actual = live.tables[name];
-    if (!Array.isArray(actual) || actual.some((item) => typeof item !== 'string')) return false;
-    const normalized = actual.map(canonicalCidr);
-    if (
-      normalized.some((item) => item === null) ||
-      normalized.sort().join(',') !== members.join(',')
-    )
-      return false;
-  }
-  return true;
+  const policy = pfPolicyFromRules(expected);
+  return (
+    policy !== null && live.rules.trim() === policy.rules && verifyPfTables(expected, live.tables)
+  );
 }
 
 /** @param {string} listing */
@@ -1129,10 +1199,11 @@ function parsePfTables(listing) {
   return names;
 }
 
-async function livePfPolicy() {
+async function livePfPolicy(requireAnchor = true) {
   const snapshot = await pfSnapshot();
   const siblings = await output('/sbin/pfctl', ['-a', 'com.apple', '-s', 'Anchors']);
   if (
+    requireAnchor &&
     !siblings.split('\n').some((line) => {
       const name = line.trim();
       return name === 'foliome' || name === anchor;
@@ -1151,10 +1222,21 @@ async function livePfPolicy() {
   return { ...snapshot, tables };
 }
 
-/** @param {string} file @param {boolean} enabled */
-async function loadPf(file, enabled) {
+/** @param {string} file */
+async function loadPf(file) {
   await run('/sbin/pfctl', ['-a', anchor, '-f', file]);
-  if (!enabled) await run('/sbin/pfctl', ['-e']);
+}
+
+/** @param {string} file */
+async function expectedPfPolicy(file) {
+  return output('/sbin/pfctl', ['-n', '-v', '-a', anchor, '-f', file]);
+}
+
+/** @param {Awaited<ReturnType<typeof livePfPolicy>>} original */
+async function clearOwnedPfTables(original) {
+  if (!Object.keys(original.tables).length) return;
+  // The caller has already proved the complete set of tables in this anchor.
+  await run('/sbin/pfctl', ['-a', anchor, '-F', 'Tables']);
 }
 
 /** @param {Awaited<ReturnType<typeof pfSnapshot>>} snapshot */
@@ -1244,8 +1326,8 @@ async function probeAsOwner(owner, runImpl = run) {
   throw Error('boundary-pf');
 }
 
-/** @param {string} listing */
-function physicalGateway(listing) {
+/** @param {string} listing @param {boolean} allowOffline */
+function physicalGateways(listing, allowOffline) {
   const lines = listing.trim().split('\n');
   const header = lines.findIndex((line) =>
     /^Destination\s+Gateway\s+Flags\s+Netif(?:\s+Expire)?\s*$/.test(line),
@@ -1259,9 +1341,9 @@ function physicalGateway(listing) {
       .join('\n') !== 'Routing tables\n\nInternet:'
   )
     throw Error('boundary-pf-effects');
-  let vpn = false;
-  let gateway = null;
+  const gateways = new Set();
   let physicalRoute = false;
+  let tunnelDefault = false;
   const ipv4Route = (value) => {
     if (!/^\d{1,3}(?:\.\d{1,3}){0,3}(?:\/\d{1,2})?$/.test(value)) return false;
     const [address, prefix] = value.split('/');
@@ -1281,15 +1363,15 @@ function physicalGateway(listing) {
       (fields.length === 5 && !/^(?:\d+|!)$/.test(fields[4]))
     )
       throw Error('boundary-pf-effects');
-    if (/^en\d+$/.test(fields[3])) physicalRoute = true;
-    else if (/^bridge\d+$/.test(fields[3])) physicalRoute = true;
-    else if (!/^(?:lo0|utun\d+)$/.test(fields[3])) throw Error('boundary-pf-effects');
+    if (!allowOffline && !/^(?:lo0|(?:en|bridge|utun|ipsec|ppp|tun)\d+)$/.test(fields[3]))
+      throw Error('boundary-pf-effects');
+    if (/^(?:en|bridge)\d+$/.test(fields[3])) physicalRoute = true;
     if (fields[0] !== 'default') continue;
     if (!fields[2].includes('U')) throw Error('boundary-pf-effects');
-    if (/^utun\d+$/.test(fields[3])) {
+    if (/^(?:utun|ipsec|ppp|tun)\d+$/.test(fields[3])) {
+      tunnelDefault = true;
       if (fields[1] !== fields[3] && net.isIP(fields[1]) !== 4 && !/^link#\d+$/.test(fields[1]))
         throw Error('boundary-pf-effects');
-      vpn = true;
     } else if (/^bridge\d+$/.test(fields[3])) {
       if (
         !/^link#\d+$/.test(fields[1]) ||
@@ -1301,7 +1383,7 @@ function physicalGateway(listing) {
       const address = fields[1];
       const octets = address.split('.').map(Number);
       if (
-        gateway !== null ||
+        (!allowOffline && gateways.size > 0) ||
         !fields[2].includes('G') ||
         net.isIP(address) !== 4 ||
         !(
@@ -1312,11 +1394,12 @@ function physicalGateway(listing) {
         )
       )
         throw Error('boundary-pf-effects');
-      gateway = address;
-    } else throw Error('boundary-pf-effects');
+      gateways.add(address);
+    } else if (!allowOffline) throw Error('boundary-pf-effects');
   }
-  if (gateway === null && (!vpn || physicalRoute)) throw Error('boundary-pf-effects');
-  return gateway;
+  if (!allowOffline && gateways.size === 0 && (physicalRoute || !tunnelDefault))
+    throw Error('boundary-pf-effects');
+  return gateways;
 }
 
 /** @param {string} listing @param {number} uid */
@@ -1389,19 +1472,68 @@ async function waitForExecutorNetwork(checkFence, runImpl = run, wait = delay) {
   throw Error('boundary-pf-effects');
 }
 
+/** @param {{uid: number, gid: number}} person */
+function requireProbeAccount(person) {
+  if (
+    !person ||
+    !Number.isSafeInteger(person.uid) ||
+    person.uid <= 0 ||
+    !Number.isSafeInteger(person.gid) ||
+    person.gid <= 0
+  )
+    throw Error('boundary-pf-effects');
+}
+
+/**
+ * @param {string} url
+ * @param {'inbound' | 'gateway' | 'dns'} type
+ * @param {{uid: number, gid: number}} agent
+ * @param {typeof run} runImpl
+ */
+async function requireDeniedProbe(url, type, agent, runImpl) {
+  const result = await networkProbe(url, runImpl, agent);
+  if (
+    !(type === 'inbound' ? [7, 28].includes(result.code) : result.code === 28) ||
+    result.status !== 0 ||
+    result.connect !== 0 ||
+    (type === 'dns' && result.dns <= 0)
+  )
+    throw Error('boundary-pf-effects');
+}
+
+/** @param {{uid: number, gid: number}} agent @param {typeof run} [runImpl] @param {boolean} [allowOffline] */
+async function checkLocalPfEffects(agent, runImpl = run, allowOffline = true) {
+  requireProbeAccount(agent);
+  try {
+    await requireDeniedProbe('telnet://127.0.0.1:22', 'inbound', agent, runImpl);
+    const routes = await runImpl('/usr/sbin/netstat', ['-rn', '-f', 'inet'], {
+      uid: agent.uid,
+      gid: agent.gid,
+      timeout: 10000,
+      limit: 32 * 1024 * 1024,
+    });
+    if (!routes) throw Error('boundary-pf-effects');
+    const gateways = physicalGateways(routes.toString('utf8'), allowOffline);
+    const packets = async () => {
+      const result = await runImpl('/sbin/pfctl', ['-a', anchor, '-v', '-s', 'rules']);
+      if (!result) throw Error('boundary-pf-effects');
+      return pfDropPackets(result.toString('utf8'), agent.uid);
+    };
+    for (const gateway of gateways) {
+      const before = await packets();
+      await requireDeniedProbe('telnet://' + gateway + ':443', 'gateway', agent, runImpl);
+      if ((await packets()) <= before) throw Error('boundary-pf-effects');
+    }
+  } catch {
+    throw Error('boundary-pf-effects');
+  }
+}
+
 /** @param {{uid: number, gid: number}} owner @param {{uid: number, gid: number}} agent
  * @param {typeof run} [runImpl] */
 async function checkPfEffects(owner, agent, runImpl = run) {
-  for (const person of [owner, agent]) {
-    if (
-      !person ||
-      !Number.isSafeInteger(person.uid) ||
-      person.uid <= 0 ||
-      !Number.isSafeInteger(person.gid) ||
-      person.gid <= 0
-    )
-      throw Error('boundary-pf-effects');
-  }
+  requireProbeAccount(owner);
+  requireProbeAccount(agent);
   if (owner.uid === agent.uid) throw Error('boundary-pf-effects');
   try {
     const positive = await networkProbe('https://iana.org/', runImpl, owner);
@@ -1409,40 +1541,8 @@ async function checkPfEffects(owner, agent, runImpl = run) {
       throw Error('boundary-pf-effects');
     const openai = await networkProbe(executorNetworkTarget, runImpl, agent);
     if (openai.code !== 0 || openai.status !== 401) throw Error('boundary-pf-effects');
-    const denied = async (url, mode) => {
-      const result = await networkProbe(url, runImpl, agent);
-      if (
-        !(mode === 'inbound' ? [7, 28].includes(result.code) : result.code === 28) ||
-        result.status !== 0 ||
-        result.connect !== 0 ||
-        (mode === 'dns' && result.dns <= 0)
-      )
-        throw Error('boundary-pf-effects');
-    };
-    await denied('https://iana.org/', 'dns');
-    await denied('telnet://127.0.0.1:22', 'inbound');
-    const routes = await runImpl('/usr/sbin/netstat', ['-rn', '-f', 'inet'], {
-      uid: agent.uid,
-      gid: agent.gid,
-      timeout: 10000,
-      // Native routing tables can exceed 12.6 MB; retain a bounded command-specific limit.
-      limit: 32 * 1024 * 1024,
-    });
-    if (!routes) throw Error('boundary-pf-effects');
-    const gateway = physicalGateway(routes.toString('utf8'));
-    if (gateway) {
-      // The counter is evidence only alongside the already verified complete PF policy;
-      // concurrent processes with this UID can also increment it.
-      const packets = async () => {
-        const result = await runImpl('/sbin/pfctl', ['-a', anchor, '-v', '-s', 'rules']);
-        if (!result) throw Error('boundary-pf-effects');
-        return pfDropPackets(result.toString('utf8'), agent.uid);
-      };
-      const before = await packets();
-      await denied('telnet://' + gateway + ':443', 'timeout');
-      const after = await packets();
-      if (after <= before) throw Error('boundary-pf-effects');
-    }
+    await requireDeniedProbe('https://iana.org/', 'dns', agent, runImpl);
+    await checkLocalPfEffects(agent, runImpl, false);
   } catch {
     throw Error('boundary-pf-effects');
   }
@@ -1498,6 +1598,13 @@ async function checkLiveBoundary(
 
 module.exports = {
   matchesBootEvidence,
+  bootEvidence,
+  requireBootEvidence,
+  clearOwnedPfTables,
+  expectedPfPolicy,
+  installedOwner,
+  livePfPolicy,
+  output,
   pfHelperFile,
   accountAttributes,
   checkExecutorGroups,
@@ -1510,7 +1617,9 @@ module.exports = {
   probeAsOwner,
   parsePfTables,
   checkPfEffects,
+  checkLocalPfEffects,
   verifyPfRules,
+  verifyPfTables,
   checkLiveBoundary,
   dirMode,
   etcAlias,
@@ -1547,9 +1656,19 @@ module.exports = {
 
 if (require.main === module) {
   const [, , mode, sha] = process.argv;
-  if (
+  if (process.argv.length === 3 && mode === 'check-boundary')
+    checkOwnedBoundary().then(
+      () => process.stdout.write('refused'),
+      (error) => {
+        if (error.message === 'boundary-pf-busy') {
+          process.stdout.write('busy');
+          process.exitCode = 75;
+        } else process.exitCode = 1;
+      },
+    );
+  else if (
     process.argv.length === 4 &&
-    ['executor-entry', 'executor-worker', 'executor-channel'].includes(mode)
+    ['executor-entry', 'executor-sign-in', 'executor-worker', 'executor-channel'].includes(mode)
   )
     requireExecutorEntry(sha, mode).catch((error) => {
       const code = error.message === 'boundary-pf-effects' ? error.message : 'boundary-entry';

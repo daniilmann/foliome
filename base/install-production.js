@@ -5,8 +5,14 @@ const path = require('node:path');
 const { createHash } = require('node:crypto');
 const { spawn } = require('node:child_process');
 const { serialize } = require('node:v8');
+const { setTimeout: delay } = require('node:timers/promises');
 const { exclusive, sameSelection } = require('./activation-state.js');
-const { installationJournal, syncDirectory } = require('./install-transaction.js');
+const {
+  applyBootBoundary,
+  installationJournal,
+  syncDirectory,
+} = require('./install-transaction.js');
+const { pfReference, native: runNative } = require('./pf-reference.js');
 const { planInstalledSystemInstall } = require('./system-install-layout.js');
 const { stageReleaseFromOrigin } = require('./release-pipeline.js');
 const {
@@ -19,6 +25,17 @@ const {
 const { verifiedRuntime } = require('./publisher-verification.js');
 const { materializeForInstaller } = require('./release-materialization.js');
 const {
+  bootEvidence,
+  checkLocalPfEffects,
+  clearOwnedPfTables,
+  expectedPfPolicy,
+  installedOwner,
+  livePfPolicy,
+  output,
+  probeAsOwner,
+  verifyPfRules,
+  verifyPfTables,
+  requireBootEvidence,
   authorize,
   base,
   checkLiveBoundary,
@@ -75,6 +92,7 @@ const trustedNames = [
   'install-transaction.js',
   'launch',
   'launcher.js',
+  'pf-reference.js',
   'publisher-verification.js',
   'read-release-file.pl',
   'release-materialization.js',
@@ -195,11 +213,11 @@ async function compareBase(tree) {
 
 const plannerPath = 'base/system-install-layout.js';
 
-async function readPfHelper(file, mode) {
-  const handle = await openProtectedFile(file, mode, maxPfHelper);
+async function readVerifiedFile(file, mode, limit) {
+  const handle = await openProtectedFile(file, mode, limit);
   try {
     const before = await handle.stat();
-    if (before.size < 1 || before.size > maxPfHelper) throw Error('boundary-base');
+    if (before.size < 1 || before.size > limit) throw Error('boundary-base');
     const bytes = Buffer.alloc(before.size);
     for (let offset = 0; offset < bytes.length;) {
       const { bytesRead } = await handle.read(bytes, offset, bytes.length - offset, offset);
@@ -213,6 +231,10 @@ async function readPfHelper(file, mode) {
   } finally {
     await handle.close();
   }
+}
+
+function readPfHelper(file, mode) {
+  return readVerifiedFile(file, mode, maxPfHelper);
 }
 
 async function installedRuntime(current) {
@@ -332,10 +354,36 @@ function activationDecision(state, selection) {
   throw Error('restore-failed');
 }
 
-async function settleSystem(journal, resolve = recoverActivation) {
+async function settleSystem(journal, resolve = recoverActivation, keepFence = false) {
   try {
-    await journal.recover(restoreExternal, resolve);
-    if (await stat(rootFence)) {
+    await journal.recover(
+      restoreExternal,
+      resolve,
+      async (external) => {
+        if (external) await restoreScopedPf(external);
+      },
+      async (initial, committed) => {
+        if (!committed) {
+          const mode = initial.preexisting ? 'rollback-initial-existing' : 'rollback-initial';
+          await asUser(await installedOwner(initial.ownerUid), mode, initial.sha);
+          return;
+        }
+        const info = await readInstallationRelease();
+        if (
+          info.sha !== initial.sha ||
+          info.initialSha !== initial.sha ||
+          info.ownerUid !== initial.ownerUid
+        )
+          throw Error('restore-failed');
+        const owner = await installedOwner(initial.ownerUid);
+        const agent = await localExecutor(owner);
+        if (info.executorUid !== agent.uid || info.executorGuid !== agent.guid)
+          throw Error('restore-failed');
+        await asUser(owner, 'finish-initial', initial.sha);
+        await executorInstaller(admin).finish(info, agent);
+      },
+    );
+    if (!keepFence && (await stat(rootFence))) {
       await trustedFile(rootFence, 0o644);
       await fs.unlink(rootFence);
       await syncDirectory(root);
@@ -424,6 +472,48 @@ async function requireInitialApproval(sha) {
   const approved = /^([a-f0-9]{40}) ([a-f0-9]{64})\n$/.exec(await fs.readFile(target, 'utf8'));
   if (!approved || approved[1] !== sha) throw Error('boundary-state');
   return approved[2];
+}
+
+async function readLegacyExecutor(sha, ownerUid) {
+  const directory = path.join(path.dirname(root), '.foliome-before-v1.0.12');
+  if (!(await stat(directory))) return null;
+  if (!dirMode(await fs.lstat(directory), 0, 0o700, 0)) throw Error('boundary-account');
+  await requireAcl(directory, []);
+  const backup = path.join(directory, 'installation');
+  if (!dirMode(await stat(backup), 0, 0o755, 0)) throw Error('boundary-account');
+  await requireAcl(backup, []);
+  const file = await openProtectedFile(path.join(directory, 'executor-binding.json'), 0o600, 1024);
+  try {
+    const bytes = Buffer.alloc(1025);
+    let size = 0;
+    while (size < bytes.length) {
+      const { bytesRead } = await file.read(bytes, size, bytes.length - size, size);
+      if (!bytesRead) break;
+      size += bytesRead;
+    }
+    if (size > 1024) throw Error('boundary-account');
+    const value = JSON.parse(bytes.subarray(0, size).toString('utf8'));
+    if (
+      !value ||
+      Object.keys(value).length !== 6 ||
+      value.previousSha !== 'cb4c05fc027c3e72e64aebe4a77d63d2080dccdb' ||
+      value.sha !== sha ||
+      value.ownerUid !== ownerUid ||
+      !Number.isInteger(value.uid) ||
+      value.uid < 503 ||
+      value.uid > 59999 ||
+      !/^[0-9A-F]{8}(?:-[0-9A-F]{4}){3}-[0-9A-F]{12}$/.test(value.guid) ||
+      !value.home ||
+      Object.keys(value.home).length !== 2 ||
+      !['dev', 'ino'].every(
+        (name) => typeof value.home[name] === 'string' && /^[0-9]{1,20}$/.test(value.home[name]),
+      )
+    )
+      throw Error('boundary-account');
+    return { uid: value.uid, guid: value.guid, home: value.home };
+  } finally {
+    await file.close();
+  }
 }
 
 async function systemDirectory(tx, { path: target, uid, gid, mode, acl }) {
@@ -564,9 +654,318 @@ async function replaceTrustedBase(tx, selected, executable, pfHelper) {
   );
 }
 
-async function restoreExternal({ pf, ssh }) {
-  await restoreSsh(ssh);
-  await restorePf(pf);
+async function restoreExternal({ pf, ssh, machine }) {
+  if (ssh && (!machine || machine.boot === (await bootId()))) await restoreSsh(ssh);
+  if (pf) await restorePf(pf);
+}
+
+async function bootId() {
+  const value = (await output('/usr/sbin/sysctl', ['-n', 'kern.bootsessionuuid'])).toLowerCase();
+  if (!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(value)) throw Error('boundary-pf');
+  return value;
+}
+
+const pfHome = path.join(admin, 'pf-reference');
+
+async function pfPort(binding, verified) {
+  const { boot, sha, helperSha } = binding;
+  if (typeof helperSha !== 'string' || !/^[a-f0-9]{64}$/.test(helperSha))
+    throw Error('boundary-base');
+  const privatePfHelper = path.join(pfHome, 'helper-' + helperSha);
+  if (verified) {
+    try {
+      await fs.mkdir(pfHome, { mode: 0o700 });
+      await syncDirectory(admin);
+    } catch (error) {
+      if (error.code !== 'EEXIST') throw error;
+    }
+  }
+  if (!dirMode(await stat(pfHome), 0, 0o700, 0)) throw Error('boundary-base');
+  await requireAcl(pfHome, []);
+  if (verified && !(await stat(privatePfHelper))) {
+    const next = privatePfHelper + '.next';
+    if (await stat(next)) {
+      await trustedFile(next, 0o500);
+      await fs.unlink(next);
+    }
+    const handle = await fs.open(next, 'wx', 0o500);
+    try {
+      await handle.writeFile(verified);
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+    await fs.rename(next, privatePfHelper);
+    await syncDirectory(pfHome);
+  }
+  if (hash(await readPfHelper(privatePfHelper, 0o500)) !== helperSha) throw Error('boundary-base');
+  const reference = pfReference({ directory: pfHome, boot, sha, helperSha });
+  const run = async (operation) => {
+    const result = await runNative(privatePfHelper, [operation]);
+    if (result.code !== 0 || (operation !== 'lo0-status' && result.stdout !== ''))
+      throw Error('boundary-pf');
+    return result.stdout;
+  };
+  return {
+    reference,
+    waitForIdle: (uid) => waitForQuietExecutor(privatePfHelper, uid),
+    async loopback() {
+      const response = await run('lo0-status');
+      if (response === 'filter\n' || response === 'skip\n') return response.trim();
+      throw Error('boundary-pf');
+    },
+    async setLoopback(target) {
+      if (target !== 'skip' && target !== 'filter') throw Error('restore-failed');
+      await run(target === 'skip' ? 'lo0-skip-on' : 'lo0-skip-off');
+      if ((await this.loopback()) !== target) throw Error('boundary-pf');
+    },
+  };
+}
+
+function samePfAnchor(first, second) {
+  if (first.rules !== second.rules) return false;
+  const names = Object.keys(first.tables).sort();
+  return (
+    JSON.stringify(names) === JSON.stringify(Object.keys(second.tables).sort()) &&
+    names.every(
+      (name) =>
+        JSON.stringify([...first.tables[name]].sort()) ===
+        JSON.stringify([...second.tables[name]].sort()),
+    )
+  );
+}
+
+async function waitForQuietExecutor(binary, uid) {
+  if (!Number.isInteger(uid) || uid < 503 || uid > 59999) throw Error('boundary-account');
+  for (const wait of [0, 100, 250, 500, 1000]) {
+    if (wait) await delay(wait);
+    const result = await runNative(binary, ['executor-idle', String(uid)]);
+    if (result.stdout !== '') throw Error('boundary-account');
+    if (result.code === 0) return;
+    if (result.code !== 75) throw Error('boundary-account');
+  }
+  throw Error('boundary-executor-busy');
+}
+
+async function preparePf(tx, binding, helper, config, previousConfig, ssh, executorUid) {
+  const port = await pfPort(binding, helper);
+  const initial = await livePfPolicy(false);
+  const expected = await expectedPfPolicy(config);
+  if (initial.rules || Object.keys(initial.tables).length) {
+    if (!previousConfig || !(await matchesPfConfig(previousConfig, initial)))
+      throw Error('boundary-pf');
+  } else previousConfig = null;
+  const loopback = await port.loopback();
+  const retained = await port.reference.observe();
+  const changed = !verifyPfRules(expected, { ...initial, enabled: true });
+  const transition = changed || loopback !== 'filter' || !retained;
+  if (transition) await port.waitForIdle(executorUid);
+  await tx.external({
+    ssh,
+    machine: { ...binding, initial, expected, previousConfig, loopback, retained },
+  });
+  if (changed) await loadPf(config);
+  await port.reference.ensure(helper);
+  if (loopback !== 'filter') await port.setLoopback('filter');
+  if (transition) await port.waitForIdle(executorUid);
+}
+
+async function matchesPfConfig(config, live) {
+  return withPfConfig(config, async (file) =>
+    verifyPfRules(await expectedPfPolicy(file), { ...live, enabled: true }),
+  );
+}
+
+async function withPfConfig(content, use, directory = pfHome) {
+  if (typeof content !== 'string' || content.length > 65536) throw Error('restore-failed');
+  const temp = await fs.mkdtemp(path.join(directory, 'config-'));
+  try {
+    const file = path.join(temp, 'anchor.conf');
+    await fs.writeFile(file, content, { mode: 0o600, flag: 'wx' });
+    return await use(file);
+  } finally {
+    await fs.rm(temp, { recursive: true });
+  }
+}
+
+async function restoreScopedPf({ machine }) {
+  if (!machine) return;
+  if (
+    typeof machine.boot !== 'string' ||
+    !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(machine.boot)
+  )
+    throw Error('restore-failed');
+  if (machine.boot !== (await bootId())) return;
+  const port = await pfPort(machine);
+  const live = await livePfPolicy(false);
+  if (!samePfAnchor(live, machine.initial)) {
+    const applied = verifyPfRules(machine.expected, { ...live, enabled: true });
+    const clearing =
+      machine.previousConfig === null &&
+      !live.rules &&
+      verifyPfTables(machine.expected, live.tables, true);
+    if (!applied && !clearing) throw Error('restore-failed');
+    if (machine.previousConfig !== null) await withPfConfig(machine.previousConfig, loadPf);
+    else {
+      if (applied) await loadPf('/dev/null');
+      const remaining = await livePfPolicy(false);
+      if (remaining.rules || !verifyPfTables(machine.expected, remaining.tables, true))
+        throw Error('restore-failed');
+      await clearOwnedPfTables(remaining);
+    }
+    if (!samePfAnchor(await livePfPolicy(false), machine.initial)) throw Error('restore-failed');
+  }
+  const loopback = await port.loopback();
+  if (machine.loopback === 'skip' && loopback === 'filter') await port.setLoopback('skip');
+  else if (loopback !== machine.loopback) throw Error('restore-failed');
+  if (!machine.retained) await port.reference.release();
+}
+
+async function checkBootBoundary(host, agent, owner) {
+  return checkLiveBoundary(host, agent, owner, {
+    output,
+    livePfPolicy,
+    checkPfEffects: (_owner, agent) => checkLocalPfEffects(agent),
+    probeAsOwner,
+  });
+}
+
+function publishBootEvidence(tx, info, boot) {
+  const { sha, pfDigest, executorUid, executorGuid } = info;
+  return systemFile(tx, {
+    path: bootEvidence,
+    mode: 0o644,
+    content: JSON.stringify({
+      bootId: boot,
+      sha,
+      pfDigest,
+      executorUid,
+      executorGuid,
+      checkedAt: new Date().toISOString(),
+    }),
+  });
+}
+
+async function checkApprovedBootFiles(info) {
+  const verified = [
+    [path.join(root, 'installation.json'), 0o644, []],
+    [path.join(root, 'executor/root/launch'), 0o755, []],
+    [path.join(root, 'executor/root/owner-entry'), 0o755, []],
+    [path.join(root, 'executor/root/channel-client'), 0o755, []],
+    ['/private/etc/ssh/authorized_keys/executor', 0o600, ['user:executor allow read']],
+    ['/private/etc/ssh/authorized_keys/dev', 0o600, ['user:dev allow read']],
+  ];
+  for (const [file, mode, acl] of verified) {
+    await rootParents(path.dirname(file));
+    if (!fileMode(await fs.lstat(file), 0, mode, 0)) throw Error('boundary-refused');
+    await requireAcl(file, acl);
+  }
+  const command = path.join(root, 'executor/root');
+  const userKeys = '/private/etc/ssh/authorized_keys';
+  const prefix = 'restrict,from="127.0.0.1"';
+  const ownerOptions =
+    prefix + ',pty,command="exec \'' + path.join(command, 'owner-entry') + '\'" ';
+  const workerOptions = prefix + ',command="exec \'' + path.join(command, 'launch') + '\'" ';
+  const executorKeys = (await fs.readFile(path.join(userKeys, 'executor'), 'utf8')).split('\n');
+  const developmentKey = await fs.readFile(path.join(userKeys, 'dev'), 'utf8');
+  if (
+    executorKeys.length !== 3 ||
+    executorKeys[2] !== '' ||
+    !executorKeys[0].startsWith(ownerOptions) ||
+    !executorKeys[1].startsWith(workerOptions) ||
+    !developmentKey.startsWith(prefix + ' ') ||
+    !developmentKey.endsWith('\n')
+  )
+    throw Error('boundary-ssh');
+  const keys = {
+    owner: executorKeys[0].slice(ownerOptions.length),
+    launch: executorKeys[1].slice(workerOptions.length),
+    dev: developmentKey.slice(prefix.length + 1, -1),
+  };
+  if (
+    Object.values(keys).some((key) => !/^ssh-ed25519 [A-Za-z0-9+/]{68}$/.test(key)) ||
+    keySetSha256(keys) !== info.keySetSha256
+  )
+    throw Error('boundary-ssh');
+  const config = await readVerifiedFile(pfFile, 0o644, 65536);
+  if (hash(config) !== info.pfDigest) throw Error('boundary-pf');
+  return new TextDecoder('utf-8', { fatal: true }).decode(config);
+}
+
+async function waitForSystemPf() {
+  for (const wait of [0, 250, 500, 1000, 2000, 4000, 8000]) {
+    if (wait) await delay(wait);
+    try {
+      await pfSnapshot();
+      return;
+    } catch (error) {
+      if (error.message !== 'boundary-pf' && error.message !== 'boundary-program') throw error;
+    }
+  }
+  throw Error('boundary-pf');
+}
+
+async function restoreBootBoundary() {
+  if (!dirMode(await stat(admin), 0, 0o700, 0)) throw Error('boundary-entry');
+  await requireAcl(admin, []);
+  await trustedFile(path.join(admin, 'install.lease.sqlite'), 0o600);
+  await exclusive(path.join(admin, 'install'), async () => {
+    const journal = installationJournal(admin, authorize, swapDirectories);
+    await applyBootBoundary(
+      {
+        async fence() {
+          if (await stat(rootFence)) await trustedFile(rootFence, 0o644);
+          else await publishRootFence();
+          await settleSystem(journal, recoverActivation, true);
+        },
+        async revoke() {
+          if (await stat(bootEvidence)) {
+            await trustedFile(bootEvidence, 0o644);
+            await fs.unlink(bootEvidence);
+            await syncDirectory(root);
+          }
+        },
+        journal,
+        settle: () => settleSystem(journal),
+      },
+      async (tx) => {
+        const info = await readInstallationRelease();
+        const { sha, runtime } = info;
+        if (!runtime?.pfHelper) throw Error('boundary-base');
+        const owner = await installedOwner(info.ownerUid);
+        const agent = await localExecutor(owner);
+        if (agent.uid !== info.executorUid || agent.guid !== info.executorGuid)
+          throw Error('boundary-account');
+        const boot = await bootId();
+        const helper = await readPfHelper(pfHelperFile, 0o755);
+        if (hash(helper) !== runtime.pfHelper) throw Error('boundary-base');
+        const config = await checkApprovedBootFiles(info);
+        await lintProfiles();
+        await checkSshContexts();
+        await waitForSystemPf();
+        const ssh = await sshSnapshot();
+        await withPfConfig(
+          config,
+          (file) =>
+            preparePf(
+              tx,
+              { boot, sha, helperSha: runtime.pfHelper },
+              helper,
+              file,
+              config,
+              ssh,
+              agent.uid,
+            ),
+          admin,
+        );
+        await startSsh(ssh);
+        const host = await verifyHostKey(hostFile);
+        const live = await checkBootBoundary(host, agent, owner);
+        if (live.rules !== info.pfRules) throw Error('boundary-pf');
+        await publishBootEvidence(tx, info, boot);
+      },
+    );
+  });
 }
 
 async function ownerPayload(materialized, settings) {
@@ -621,6 +1020,22 @@ async function apply(sha, initialInstall, scratch, journal, accounts) {
   }
   const existing =
     current && (await verifiedExecutor({ uid: current.executorUid, guid: current.executorGuid }));
+
+  if (initialInstall && current) {
+    if (initialProofSha256(sha, current.keySetSha256, current.initialWorkflow) !== initialProof)
+      throw Error('boundary-state');
+    await installedRuntime(current);
+    const boot = await bootId();
+    const port = await pfPort({ boot, sha, helperSha: current.runtime?.pfHelper });
+    if (!(await port.reference.observe()) || (await port.loopback()) !== 'filter')
+      throw Error('boundary-pf');
+    await requireBootEvidence(current);
+    await checkApprovedBootFiles(current);
+    await checkSshContexts();
+    const live = await checkBootBoundary(await verifyHostKey(hostFile), existing, owner);
+    if (live.rules !== current.pfRules) throw Error('boundary-pf');
+    return;
+  }
 
   const handoff = initialInstall
     ? null
@@ -688,16 +1103,27 @@ async function apply(sha, initialInstall, scratch, journal, accounts) {
   if (!materialized.ok) throw Error('release-materialization');
   const lastPf = await pfSnapshot();
   const lastSsh = await sshSnapshot();
-  if (
-    lastPf.rules &&
-    (!current ||
-      current.pfRules !== lastPf.rules ||
-      !fileMode(await fs.lstat(pfFile), 0, 0o644, 0) ||
-      hash(await fs.readFile(pfFile)) !== current.pfDigest)
-  )
-    throw Error('boundary-pf');
+  const currentBoot = await bootId();
+  if (!runtime.pfHelper) throw Error('boundary-base');
+  let previousConfig = null;
+  if (lastPf.rules) {
+    if (!current || current.pfRules !== lastPf.rules) throw Error('boundary-pf');
+    const prior = await readVerifiedFile(pfFile, 0o644, 65536);
+    if (hash(prior) !== current.pfDigest) throw Error('boundary-pf');
+    previousConfig = new TextDecoder('utf-8', { fatal: true }).decode(prior);
+  }
   if (handoff && !existing) throw Error('boundary-account');
-  const agent = handoff ? existing : (existing ?? (await accounts.prepare(sha, owner)));
+  let initial;
+  if (!current && initialInstall) {
+    const state = (await asUser(owner, 'initial-state', sha)).toString('utf8');
+    if (state !== 'existing' && state !== 'absent') throw Error('boundary-state');
+    initial = { sha, ownerUid: owner.uid, preexisting: state === 'existing' };
+  }
+  await publishRootFence();
+  const tx = await journal.begin(handoff ?? undefined, initial);
+  const agent = handoff
+    ? existing
+    : (existing ?? (await accounts.prepare(sha, owner, await readLegacyExecutor(sha, owner.uid))));
   const { plan, settings, host, newHostKey, pf, task } = await planFor(
     selected,
     owner,
@@ -722,9 +1148,7 @@ async function apply(sha, initialInstall, scratch, journal, accounts) {
         changesRuntime ? runtime.node : undefined,
         runtimeDigests.node,
       );
-      await publishRootFence();
     }
-    const tx = await journal.begin(handoff ?? undefined);
     for (const item of plan.directories) {
       if (
         item.path === root ||
@@ -748,8 +1172,6 @@ async function apply(sha, initialInstall, scratch, journal, accounts) {
     }
     await systemDirectory(tx, { path: sshDirectory, uid: 0, gid: 0, mode: 0o755, acl: [] });
     await systemFile(tx, pf);
-    await tx.external({ pf: lastPf, ssh: lastSsh });
-    await loadPf(pfFile, lastPf.enabled);
     if (newHostKey) await systemFile(tx, { path: hostFile, mode: 0o600, content: newHostKey });
     for (const file of plan.files.filter((item) => item.uid === 0 && item.path !== pfFile)) {
       if (file.gid !== 0 || ![0o600, 0o644, 0o755].includes(file.mode))
@@ -770,9 +1192,18 @@ async function apply(sha, initialInstall, scratch, journal, accounts) {
     await systemFile(tx, { path: plan.paths.codex, mode: 0o755, content: runtime.codex });
     await trustedFile(plan.paths.codex, 0o755);
     if (!(await fs.readFile(plan.paths.codex)).equals(runtime.codex)) throw Error('boundary-base');
+    await preparePf(
+      tx,
+      { boot: currentBoot, sha, helperSha: runtimeDigests.pfHelper },
+      runtime.pfHelper,
+      path.join(scratch, 'pf'),
+      previousConfig,
+      lastSsh,
+      agent.uid,
+    );
     await checkInstalledFiles(plan, host);
     await startSsh(lastSsh);
-    const live = await checkLiveBoundary(host, agent, owner);
+    const live = await checkBootBoundary(host, agent, owner);
     await requireAcl(path.join(root, 'channel'), ['user:executor allow search']);
     if (!handoff) {
       await asUser(agent, 'prepare-executor', sha);
@@ -803,10 +1234,14 @@ async function apply(sha, initialInstall, scratch, journal, accounts) {
       mode: 0o644,
       content: encodeInstallationRelease(accepted),
     });
+    await publishBootEvidence(tx, accepted, currentBoot);
     if (activation) {
       const state = await activation.select('commit');
       if (!state || !activationCommitted(state, handoff)) throw Error('boundary-state');
-    } else await tx.commit();
+    } else {
+      if (!current) await asUser(owner, 'activate', sha);
+      await tx.commit();
+    }
   } finally {
     try {
       await settleSystem(journal, async (selection) => {
@@ -819,8 +1254,6 @@ async function apply(sha, initialInstall, scratch, journal, accounts) {
       await activation?.close();
     }
   }
-  await accounts.finish({ initialSha: current?.initialSha ?? sha, ownerUid: owner.uid }, agent);
-  if (initialInstall) await asUser(owner, 'activate', sha);
 }
 
 async function publishRootFence() {
@@ -899,6 +1332,7 @@ async function installApprovedSystem(sha, initialInstall) {
 
 module.exports = {
   installApprovedSystem,
+  restoreBootBoundary,
   needsRoot,
   installedRuntime,
   ownerPayload,

@@ -11,6 +11,7 @@
 #include <inttypes.h>
 #include <libproc.h>
 #include <stdbool.h>
+#include <signal.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -236,11 +237,14 @@ find_reference(int fd, const char *name, pid_t pid, uint64_t since)
     size_t matches = 0;
     for (size_t index = 0; index < (size_t)query.length / sizeof(*items); index++) {
         const struct pfioc_token *row = &items[index];
-        if (row->pid == pid && row->timestamp >= since &&
-            memcmp(row->name, name, operation_length + 1) == 0) {
-            matches++;
-            token = row->token_value;
+        if (row->pid != pid || memcmp(row->name, name, operation_length + 1) != 0)
+            continue;
+        if (row->timestamp < since) {
+            free(items);
+            return EX_PROTOCOL;
         }
+        matches++;
+        token = row->token_value;
     }
     free(items);
     if (matches == 0)
@@ -301,6 +305,74 @@ publish_identity(const char *operation)
 }
 
 static int
+process_gone(pid_t pid, uint64_t start_sec, uint64_t start_usec)
+{
+    struct proc_bsdinfo info = {0};
+    if (proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, sizeof(info)) == sizeof(info)) {
+        if (info.pbi_start_tvsec != start_sec || info.pbi_start_tvusec != start_usec)
+            return EX_OK;
+        return EX_TEMPFAIL;
+    }
+    return kill(pid, 0) < 0 && errno == ESRCH ? EX_OK : EX_TEMPFAIL;
+}
+
+static bool
+pid_has_inet_sockets(pid_t pid, uint64_t expected_uid, struct proc_fdinfo *entries, int capacity)
+{
+    struct proc_bsdinfo info = {0};
+    if (proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, sizeof(info)) != sizeof(info))
+        return kill(pid, 0) == 0 || errno != ESRCH;
+    if (info.pbi_uid != expected_uid)
+        return false;
+    int length = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, entries, capacity);
+    if (length < 0 || length >= capacity || length % sizeof(*entries) != 0)
+        return true;
+    if (length == 0)
+        return kill(pid, 0) == 0 || errno != ESRCH;
+    for (int index = 0; index < length / (int)sizeof(*entries); index++) {
+        if (entries[index].proc_fdtype != PROX_FDTYPE_SOCKET)
+            continue;
+        struct socket_fdinfo sock = {0};
+        if (proc_pidfdinfo(pid, entries[index].proc_fd, PROC_PIDFDSOCKETINFO, &sock,
+            sizeof(sock)) != sizeof(sock))
+            return true;
+        if (sock.psi.soi_family == AF_INET || sock.psi.soi_family == AF_INET6)
+            return true;
+    }
+    return false;
+}
+
+static int
+executor_idle(uint64_t uid)
+{
+    const int max_pids = 8192, max_fds = 8192;
+    pid_t *pids = calloc(max_pids, sizeof(*pids));
+    struct proc_fdinfo *entries = calloc(max_fds, sizeof(*entries));
+    if (pids == NULL || entries == NULL) {
+        free(pids);
+        free(entries);
+        return EX_OSERR;
+    }
+    int pid_limit = (int)(max_pids * sizeof(*pids));
+    int length = proc_listpids(PROC_UID_ONLY, (uint32_t)uid, pids, pid_limit);
+    int result = EX_OK;
+    if (length < 0 || length >= pid_limit || length % sizeof(*pids) != 0) {
+        result = EX_TEMPFAIL;
+    } else {
+        for (int index = 0; index < length / (int)sizeof(*pids); index++) {
+            if (pids[index] > 0 && pid_has_inet_sockets(pids[index], uid, entries,
+                (int)(max_fds * sizeof(*entries)))) {
+                result = EX_TEMPFAIL;
+                break;
+            }
+        }
+    }
+    free(pids);
+    free(entries);
+    return result;
+}
+
+static int
 open_pf(void)
 {
     int fd = open("/dev/pf", O_RDWR | O_CLOEXEC | O_NOFOLLOW);
@@ -339,20 +411,32 @@ main(int argc, char **argv)
         return publish_identity(argv[2]) ? EX_OK : EX_PROTOCOL;
 
     bool acquire = argc == 3 && strcmp(command, "acquire") == 0;
-    bool release = argc == 2 && strcmp(command, "release") == 0;
+    bool release = argc == 3 && strcmp(command, "release") == 0;
     bool set_skip = argc == 2 && strcmp(command, "lo0-skip-on") == 0;
     bool clear_skip = argc == 2 && strcmp(command, "lo0-skip-off") == 0;
     bool find = argc == 5 && strcmp(command, "find-reference") == 0;
     bool status = argc == 2 && strcmp(command, "lo0-status") == 0;
-    uint64_t pid = 0, since = 0;
+    bool gone = argc == 5 && strcmp(command, "process-gone") == 0;
+    bool idle = argc == 3 && strcmp(command, "executor-idle") == 0;
+    uint64_t pid = 0, since = 0, usec = 0, uid = 0;
+    if (idle && (!positive_number(argv[2], &uid) || uid < 503 || uid > 59999))
+        return EX_PROTOCOL;
+    if (gone && (!positive_number(argv[2], &pid) || pid > INT32_MAX ||
+        !positive_number(argv[3], &since) ||
+        (strcmp(argv[4], "0") != 0 && !positive_number(argv[4], &usec)) || usec >= 1000000))
+        return EX_PROTOCOL;
     if (find && (!operation_name(argv[2]) || !positive_number(argv[3], &pid) ||
         pid > INT32_MAX || !positive_number(argv[4], &since) || !empty_witness()))
         return EX_PROTOCOL;
-    if (!(acquire || release || set_skip || clear_skip || find || status))
+    if (!(acquire || release || set_skip || clear_skip || find || status || gone || idle))
         return EX_USAGE;
     if (getuid() != 0 || geteuid() != 0)
         return EX_NOPERM;
 
+    if (gone)
+        return process_gone((pid_t)pid, since, usec);
+    if (idle)
+        return executor_idle(uid);
     if (acquire) {
         char grant;
         if (!private_input() || !empty_witness() || !publish_identity(argv[2]) ||
@@ -360,7 +444,7 @@ main(int argc, char **argv)
             return EX_PROTOCOL;
         }
     }
-    if (release && (!private_input() || !read_token(&token)))
+    if (release && (!private_input() || !publish_identity(argv[2]) || !read_token(&token)))
         return EX_PROTOCOL;
     if ((set_skip || clear_skip) && if_nametoindex("lo0") == 0)
         return EX_UNAVAILABLE;
