@@ -297,6 +297,18 @@ async function protectedDigest(file, mode, limit) {
   }
 }
 
+/** @param {string} sha @param {string} [expected] */
+async function installedCodexDigest(sha, expected) {
+  if (!shaPattern.test(sha)) throw Error('boundary-base');
+  const digest = await protectedDigest(
+    path.join(root, 'executor/share', sha, 'codex'),
+    0o755,
+    maxRuntimeBytes,
+  );
+  if (expected !== undefined && digest !== expected) throw Error('boundary-base');
+  return digest;
+}
+
 /**
  * @param {unknown} value
  * @param {{sha: string, pfDigest: string, executorUid: number, executorGuid: string}} authority
@@ -413,16 +425,7 @@ async function requireExecutorEntry(sha, mode) {
     (await protectedDigest(pfFile, 0o644, 65536)) !== authority.pfDigest
   )
     throw Error('boundary-entry');
-  if (
-    mode !== 'executor-channel' &&
-    (!authority.runtime ||
-      (await protectedDigest(
-        path.join(root, 'executor/share', sha, 'codex'),
-        0o755,
-        maxRuntimeBytes,
-      )) !== authority.runtime.codex)
-  )
-    throw Error('boundary-entry');
+  if (mode !== 'executor-channel') await installedCodexDigest(sha, authority.runtime.codex);
   await canary();
   await checkFence();
   if (mode === 'executor-worker' || mode === 'executor-sign-in')
@@ -1606,6 +1609,7 @@ module.exports = {
   requireBootEvidence,
   clearOwnedPfTables,
   expectedPfPolicy,
+  installedCodexDigest,
   installedOwner,
   livePfPolicy,
   output,
@@ -1637,6 +1641,7 @@ module.exports = {
   localExecutor,
   localOwner,
   openProtectedFile,
+  protectedDigest,
   pfFile,
   pfSnapshot,
   plist,

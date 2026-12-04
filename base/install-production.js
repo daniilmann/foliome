@@ -22,13 +22,14 @@ const {
   readInstallationRelease,
   releasePolicy,
 } = require('./installation-release.js');
-const { maxRuntimeBytes, verifiedRuntime } = require('./publisher-verification.js');
+const { verifiedRuntime } = require('./publisher-verification.js');
 const { materializeForInstaller } = require('./release-materialization.js');
 const {
   bootEvidence,
   checkLocalPfEffects,
   clearOwnedPfTables,
   expectedPfPolicy,
+  installedCodexDigest,
   installedOwner,
   livePfPolicy,
   output,
@@ -50,6 +51,7 @@ const {
   localExecutor,
   localOwner,
   openProtectedFile,
+  protectedDigest,
   pfFile,
   pfHelperFile,
   pfSnapshot,
@@ -238,27 +240,16 @@ function readPfHelper(file, mode) {
 }
 
 async function installedRuntime(current) {
-  const runtime = {};
-  const paths = {
-    node,
-    codex: path.join(root, 'executor/share', current.sha, 'codex'),
-    planner: path.join(base, 'system-install-layout.js'),
+  const runtime = {
+    node: await protectedDigest(node, 0o755, maxArtifact),
+    codex: await installedCodexDigest(current.sha, current.runtime?.codex),
+    planner: await protectedDigest(path.join(base, 'system-install-layout.js'), 0o644, maxArtifact),
   };
-  for (const [kind, file] of Object.entries(paths)) {
-    const opened = await openProtectedFile(
-      file,
-      kind === 'planner' ? 0o644 : 0o755,
-      kind === 'codex' ? maxRuntimeBytes : maxArtifact,
-    );
-    try {
-      const digest = createHash('sha256');
-      for await (const chunk of opened.createReadStream({ autoClose: false })) digest.update(chunk);
-      runtime[kind] = digest.digest('hex');
-      if (current.runtime && runtime[kind] !== current.runtime[kind]) throw Error('boundary-base');
-    } finally {
-      await opened.close();
-    }
-  }
+  if (
+    current.runtime &&
+    (runtime.node !== current.runtime.node || runtime.planner !== current.runtime.planner)
+  )
+    throw Error('boundary-base');
   if (current.runtime?.pfHelper) {
     runtime.pfHelper = hash(await readPfHelper(pfHelperFile, 0o755));
     if (runtime.pfHelper !== current.runtime.pfHelper) throw Error('boundary-base');
