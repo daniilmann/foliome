@@ -166,7 +166,8 @@ function artifactEvidence(checked, observations) {
   if (
     node.sha256 !== manifest.node.sha256 ||
     codex.sha256 !== manifest.codex.sha256 ||
-    integrity !== manifest.playwrightCore.integrity
+    integrity !== manifest.playwrightCore.integrity ||
+    byName.get('pfHelper')?.sha256 !== manifest.pfHelper?.sha256
   )
     throw Error();
   return {

@@ -32,7 +32,7 @@ const codexUrl =
   'https://github.com/openai/codex/releases/download/rust-v1.2.3/codex-aarch64-apple-darwin.tar.gz';
 const assetUrl = 'https://release-assets.githubusercontent.com/synthetic/archive';
 
-async function fixture() {
+async function fixture(withHelper = false) {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'release-pipeline-'));
   const repository = path.join(dir, 'repo');
   const stagingRoot = path.join(dir, 'stage');
@@ -46,6 +46,8 @@ async function fixture() {
     name,
     bytes: Buffer.from(`inert synthetic ${name} package\n`),
   }));
+  const helper = { name: 'pfHelper', bytes: Buffer.from('inert synthetic PF helper\n') };
+  if (withHelper) packets.push(helper);
   const artifacts = [];
   for (const packet of packets) {
     const archivePath = path.join(dir, `${packet.name}.bin`);
@@ -62,6 +64,7 @@ async function fixture() {
     node: { version: '26.13.0', sha256: sha256(node.bytes) },
     codex: { version: '1.2.3', sha256: sha256(codex.bytes), url: codexUrl },
     playwrightCore: { version: '1.64.0', integrity: integrity(playwright.bytes) },
+    ...(withHelper && { pfHelper: { sha256: sha256(helper.bytes) } }),
     securityFix: null,
     securityNarrowing: null,
     rootChange: false,
@@ -155,6 +158,7 @@ async function fixture() {
     'advisory',
     'migration',
     'publish',
+    ...(withHelper ? ['pf-helper'] : []),
   ].map((name) => ({
     name,
     run_id: 9,
@@ -200,6 +204,8 @@ async function fixture() {
   json('https://registry.npmjs.org/playwright-core', registry);
   routes.set(codexUrl, { status: 302, headers: { location: assetUrl }, body: Buffer.alloc(0) });
   routes.set(assetUrl, { status: 200, headers: {}, body: codex.bytes });
+  const pfUrl = 'https://github.com/example/project/releases/download/v2.0.0/foliome-pf-arm64';
+  if (withHelper) routes.set(pfUrl, { status: 200, headers: {}, body: helper.bytes });
   const verified: string[] = [];
   const verifyPublisher = async ({
     name,
@@ -243,8 +249,11 @@ async function fixture() {
   };
 }
 
-async function withFixture(run: (f: Awaited<ReturnType<typeof fixture>>) => Promise<void>) {
-  const f = await fixture();
+async function withFixture(
+  run: (f: Awaited<ReturnType<typeof fixture>>) => Promise<void>,
+  withHelper = false,
+) {
+  const f = await fixture(withHelper);
   try {
     await run(f);
   } finally {
@@ -282,6 +291,31 @@ test('ставит проверенные байты точного коммит
     assert.deepEqual(f.verified.sort(), ['codex', 'node', 'playwrightCore']);
     assert.equal((globalThis as any).syntheticReleaseExecuted, undefined);
   });
+});
+
+test('сверяет PF-помощник с манифестом до staging', async () => {
+  await withFixture(async (f) => {
+    const helper = f.artifacts.find((item) => item.name === 'pfHelper');
+    assert.ok(helper);
+    const result = await stage(f);
+    assert.equal(result.ok, true);
+    assert.equal(result.checks, 'pinned');
+    const staged = await fs.readFile(
+      path.join(result.stagingDir, '.release-artifacts', 'pfHelper'),
+    );
+    assert.equal(sha256(staged), f.manifest.pfHelper?.sha256);
+    assert.deepEqual(staged, await fs.readFile(helper.archivePath));
+  }, true);
+  await withFixture(async (f) => {
+    const helper = f.artifacts.find((item) => item.name === 'pfHelper');
+    assert.ok(helper);
+    const substitute = Buffer.from('different, internally consistent PF artifact');
+    await fs.writeFile(helper.archivePath, substitute);
+    helper.sha256 = sha256(substitute);
+    const verifyPublisher = async (artifact: Parameters<typeof f.verifyPublisher>[0]) =>
+      artifact.name === 'pfHelper' || f.verifyPublisher(artifact);
+    await refused(f, { ...f, verifyPublisher });
+  }, true);
 });
 
 test('классифицирует изменённые проверки по установленным закреплениям', async () => {

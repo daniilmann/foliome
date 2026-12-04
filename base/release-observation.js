@@ -281,9 +281,9 @@ async function observeRelease(input, prepare) {
       typeof configuration.verifyPublisher !== 'function'
     )
       throw Error();
-    const hasPreparedHelper =
-      prepare && configuration.artifacts.some((item) => item?.name === 'pfHelper');
-    if (configuration.artifacts.length !== (hasPreparedHelper ? 4 : 3)) throw Error();
+    const hasPfHelper = configuration.artifacts.some((item) => item?.name === 'pfHelper');
+    if ((!prepare && hasPfHelper) || configuration.artifacts.length !== (hasPfHelper ? 4 : 3))
+      throw Error();
     const names = new Set();
     for (const item of configuration.artifacts) {
       if (

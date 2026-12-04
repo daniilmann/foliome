@@ -100,7 +100,7 @@ async function withFixture(run: (f: Awaited<ReturnType<typeof fixture>>) => Prom
 }
 
 type PreparedRelease = {
-  artifacts: Awaited<ReturnType<typeof fixture>>['artifacts'];
+  artifacts: { name: string; bytes: Buffer; signature: Buffer; sha256: string }[];
   verifyPublisher: Awaited<ReturnType<typeof fixture>>['verifyPublisher'];
   validate: () => Promise<boolean>;
 };
@@ -127,22 +127,32 @@ test('наблюдает точный Git commit и проверяет реал�
 });
 
 test('ставит PF-помощник в staging только в проверенном составе релиза', async () => {
-  for (const kind of ['prepared', 'direct', 'extra', 'bad-hash']) {
+  for (const kind of ['prepared', 'direct', 'direct-replacement', 'extra', 'bad-hash']) {
     await withFixture(async (f) => {
       const helper = f.artifacts[0];
       assert.ok(helper);
       const bytes = await fs.readFile(helper.archivePath);
-      f.artifacts.push({
+      const artifact = {
         ...helper,
         name: kind === 'extra' ? 'extra' : 'pfHelper',
         sha256: kind === 'bad-hash' ? '0'.repeat(64) : digest(bytes),
-      });
+      };
+      if (kind === 'direct-replacement') f.artifacts[0] = artifact;
+      else f.artifacts.push(artifact);
       const prepare = async () => ({
-        artifacts: f.artifacts,
+        artifacts: await Promise.all(
+          f.artifacts.map(async ({ name, archivePath, signaturePath, sha256 }) => ({
+            name,
+            sha256,
+            bytes: await fs.readFile(archivePath),
+            signature: await fs.readFile(signaturePath),
+          })),
+        ),
         verifyPublisher: f.verifyPublisher,
         validate: async () => true,
       });
-      const result = await port().observeRelease(f, kind === 'direct' ? undefined : prepare);
+      const direct = kind === 'direct' || kind === 'direct-replacement';
+      const result = await port().observeRelease(f, direct ? undefined : prepare);
       if (kind === 'prepared') {
         assert.equal(result.ok, true);
         assert.deepEqual(f.verified, ['runtime', 'tool', 'registry', 'pfHelper']);
