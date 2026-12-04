@@ -12,7 +12,7 @@ const keyDer = Buffer.from(
   'MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEY6Ya7W++7aUPzvMTrezH6Ycx3c+HOKYCcNGybJZSCJq/fd7Qa8uuAKtdIkUQtQiEKERhAmE5lMMJhP8OkDOa2g==',
   'base64',
 );
-const limit = 512 * 1024 * 1024;
+const maxRuntimeBytes = 512 * 1024 * 1024;
 const timeout = 120000;
 const versionPattern = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
 const hashPattern = /^[a-f0-9]{64}$/;
@@ -46,7 +46,7 @@ async function extract(archive, member, destination) {
     let size = 0;
     for await (const chunk of child.stdout) {
       size += chunk.length;
-      if (size > limit) throw Error();
+      if (size > maxRuntimeBytes) throw Error();
       await handle.writeFile(chunk);
     }
     if (!size) throw Error();
@@ -269,4 +269,9 @@ async function verifiedRuntime(bytes, kind, { version, sha256 }, scratchRoot) {
   );
 }
 
-module.exports = { createProductionPublisherVerifier, registryReleaseSignature, verifiedRuntime };
+module.exports = {
+  createProductionPublisherVerifier,
+  maxRuntimeBytes,
+  registryReleaseSignature,
+  verifiedRuntime,
+};

@@ -22,7 +22,7 @@ const {
   readInstallationRelease,
   releasePolicy,
 } = require('./installation-release.js');
-const { verifiedRuntime } = require('./publisher-verification.js');
+const { maxRuntimeBytes, verifiedRuntime } = require('./publisher-verification.js');
 const { materializeForInstaller } = require('./release-materialization.js');
 const {
   bootEvidence,
@@ -245,7 +245,11 @@ async function installedRuntime(current) {
     planner: path.join(base, 'system-install-layout.js'),
   };
   for (const [kind, file] of Object.entries(paths)) {
-    const opened = await openProtectedFile(file, kind === 'planner' ? 0o644 : 0o755, maxArtifact);
+    const opened = await openProtectedFile(
+      file,
+      kind === 'planner' ? 0o644 : 0o755,
+      kind === 'codex' ? maxRuntimeBytes : maxArtifact,
+    );
     try {
       const digest = createHash('sha256');
       for await (const chunk of opened.createReadStream({ autoClose: false })) digest.update(chunk);

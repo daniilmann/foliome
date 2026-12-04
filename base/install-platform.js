@@ -9,6 +9,7 @@ const { spawn } = require('node:child_process');
 const { createHash, randomBytes, randomUUID } = require('node:crypto');
 const { setTimeout: delay } = require('node:timers/promises');
 const { stat, syncDirectory } = require('./install-transaction.js');
+const { maxRuntimeBytes } = require('./publisher-verification.js');
 
 const root = '/Library/Application Support/Foliome';
 const base = path.join(root, 'base');
@@ -415,8 +416,11 @@ async function requireExecutorEntry(sha, mode) {
   if (
     mode !== 'executor-channel' &&
     (!authority.runtime ||
-      (await protectedDigest(path.join(root, 'executor/share', sha, 'codex'), 0o755, 256 << 20)) !==
-        authority.runtime.codex)
+      (await protectedDigest(
+        path.join(root, 'executor/share', sha, 'codex'),
+        0o755,
+        maxRuntimeBytes,
+      )) !== authority.runtime.codex)
   )
     throw Error('boundary-entry');
   await canary();
