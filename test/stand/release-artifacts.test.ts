@@ -99,7 +99,15 @@ async function withFixture(run: (f: Awaited<ReturnType<typeof fixture>>) => Prom
   }
 }
 
-function port(): { observeRelease: (input: unknown) => Promise<any> } {
+type PreparedRelease = {
+  artifacts: Awaited<ReturnType<typeof fixture>>['artifacts'];
+  verifyPublisher: Awaited<ReturnType<typeof fixture>>['verifyPublisher'];
+  validate: () => Promise<boolean>;
+};
+
+function port(): {
+  observeRelease: (input: unknown, prepare?: () => Promise<PreparedRelease>) => Promise<any>;
+} {
   return require('../../base/release-observation.js');
 }
 
@@ -116,6 +124,38 @@ test('наблюдает точный Git commit и проверяет реал�
     assert.equal(path.dirname(result.stagingDir), f.stagingRoot);
     assert.deepEqual(await fs.readFile(path.join(result.stagingDir, 'marker.txt')), f.marker);
   });
+});
+
+test('ставит PF-помощник в staging только в проверенном составе релиза', async () => {
+  for (const kind of ['prepared', 'direct', 'extra', 'bad-hash']) {
+    await withFixture(async (f) => {
+      const helper = f.artifacts[0];
+      assert.ok(helper);
+      const bytes = await fs.readFile(helper.archivePath);
+      f.artifacts.push({
+        ...helper,
+        name: kind === 'extra' ? 'extra' : 'pfHelper',
+        sha256: kind === 'bad-hash' ? '0'.repeat(64) : digest(bytes),
+      });
+      const prepare = async () => ({
+        artifacts: f.artifacts,
+        verifyPublisher: f.verifyPublisher,
+        validate: async () => true,
+      });
+      const result = await port().observeRelease(f, kind === 'direct' ? undefined : prepare);
+      if (kind === 'prepared') {
+        assert.equal(result.ok, true);
+        assert.deepEqual(f.verified, ['runtime', 'tool', 'registry', 'pfHelper']);
+        assert.deepEqual(
+          await fs.readFile(path.join(result.stagingDir, '.release-artifacts', 'pfHelper')),
+          bytes,
+        );
+      } else {
+        assert.deepEqual(result, { ok: false, code: 'artifact' }, kind);
+        assert.deepEqual(await fs.readdir(f.stagingRoot), [], kind);
+      }
+    });
+  }
 });
 
 test('отклоняет несовпадающий commit, лишний путь, режим и недопустимое содержимое Git', async () => {

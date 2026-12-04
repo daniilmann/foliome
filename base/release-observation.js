@@ -278,10 +278,12 @@ async function observeRelease(input, prepare) {
     configuration = prepare ? await prepare(tree) : input;
     if (
       !Array.isArray(configuration.artifacts) ||
-      configuration.artifacts.length !== 3 ||
       typeof configuration.verifyPublisher !== 'function'
     )
       throw Error();
+    const hasPreparedHelper =
+      prepare && configuration.artifacts.some((item) => item?.name === 'pfHelper');
+    if (configuration.artifacts.length !== (hasPreparedHelper ? 4 : 3)) throw Error();
     const names = new Set();
     for (const item of configuration.artifacts) {
       if (

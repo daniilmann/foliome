@@ -1,4 +1,6 @@
-# Foliome 1.0.15
+# Foliome 1.0.16
+
+The installer verifies and stages the manifest-pinned PF helper together with the other three release artifacts.
 
 Release checks give each browser scenario an independent timeout. All scenarios remain in the release check. The PF helper is cross-built on the macOS Intel runner. The release checks verify its ARM64 architecture and the manifest hash. An Intel-only smoke binary checks the ABI constants and receipt parser.
 
