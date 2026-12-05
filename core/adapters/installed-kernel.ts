@@ -14,6 +14,8 @@ const path = require('node:path') as typeof import('node:path');
 const { DatabaseSync } = require('node:sqlite') as typeof import('node:sqlite');
 const { createActionProtocol } =
   require('./store/action-protocol.ts') as typeof import('./store/action-protocol.ts');
+const { toolTraceRefusals } =
+  require('./preparation-trace.ts') as typeof import('./preparation-trace.ts');
 const { createTechnicalLog } = require('./technical-log.ts') as typeof import('./technical-log.ts');
 const { createTextSnapshotStore } =
   require('./store/text-snapshot-store.ts') as typeof import('./store/text-snapshot-store.ts');
@@ -86,6 +88,10 @@ type Options = {
     instruction: string;
   };
 };
+
+function elapsed(startedAt: number) {
+  return { elapsedMs: Math.floor(performance.now() - startedAt) };
+}
 
 async function createInstalled(options: Options) {
   const url = new URL(options.source.url);
@@ -196,7 +202,9 @@ async function createInstalled(options: Options) {
         const operation =
           name === 'current_task' || name === 'snapshot' || name === 'readText' ? name : undefined;
         if (operation && !closed && token === generation) trace({ operation, outcome: 'start' });
+        const startedAt = performance.now();
         const response = await handler(request);
+        const timing = elapsed(startedAt);
         if (operation && !closed && token === generation) {
           const result = response as
             { error?: unknown; result?: { isError?: boolean } } | undefined;
@@ -212,29 +220,9 @@ async function createInstalled(options: Options) {
           }
           const failure = result as
             { error?: { code?: unknown }; result?: { content?: { text?: unknown }[] } } | undefined;
-          const allowed = [
-            'blocked',
-            'internal',
-            'protocol-unavailable',
-            'session-revoked',
-            'session-unavailable',
-            'stale',
-            'unsupported',
-            'blocked-payment',
-            'blocked-change',
-            'unclassified',
-            'secret-field',
-            'not-declared',
-            'limit',
-            'hidden',
-            'disabled',
-            'foreign-frame',
-            'ambiguous',
-            'not-found',
-          ] as const;
           const denial = failure?.result?.content?.[0]?.text;
           const reason =
-            allowed.find((code) => code === denial) ??
+            toolTraceRefusals[operation].find((code) => code === denial) ??
             (failure?.error?.code === -32602
               ? 'invalid-params'
               : failure?.error?.code === -32601
@@ -242,7 +230,12 @@ async function createInstalled(options: Options) {
                 : failure?.error?.code === -32002
                   ? 'not-initialized'
                   : 'internal');
-          trace({ operation, outcome: ok ? 'ok' : 'refused', ...(!ok ? { reason } : {}) });
+          trace({
+            operation,
+            outcome: ok ? 'ok' : 'refused',
+            ...(!ok ? { reason } : {}),
+            ...timing,
+          });
         }
         return response;
       };
@@ -374,7 +367,6 @@ async function createInstalled(options: Options) {
     const browser: Parameters<typeof createPreparationRuntime>[0]['browser'] = {
       async openSource(sessionId) {
         const token = generation;
-        const startedAt = performance.now();
         if (firstSession) {
           firstSession = false;
           pruneSnapshots();
@@ -389,21 +381,27 @@ async function createInstalled(options: Options) {
           if (closed || generation !== token) throw new Error('session-unavailable');
         };
         let openingStage: Trace['operation'] = 'source-chrome';
-        try {
-          trace({ operation: 'source-chrome', outcome: 'start' });
-          sourceBrowser = await options.launchChrome();
-          if (generation === token && !closed) trace({ operation: 'source-chrome', outcome: 'ok' });
-          check();
-          openingStage = 'source-context';
-          trace({ operation: 'source-context', outcome: 'start' });
-          sourceContext = await sourceBrowser.newContext({ serviceWorkers: 'block' });
+        const startStage = (operation: Trace['operation']) => {
+          openingStage = operation;
+          trace({ operation, outcome: 'start' });
+          return performance.now();
+        };
+        const completeStage = (startedAt: number) => {
           if (generation === token && !closed)
-            trace({ operation: 'source-context', outcome: 'ok' });
+            trace({ operation: openingStage, outcome: 'ok', ...elapsed(startedAt) });
+        };
+        let stageStartedAt = startStage('source-chrome');
+        try {
+          sourceBrowser = await options.launchChrome();
+          completeStage(stageStartedAt);
           check();
-          openingStage = 'source-page';
-          trace({ operation: 'source-page', outcome: 'start' });
+          stageStartedAt = startStage('source-context');
+          sourceContext = await sourceBrowser.newContext({ serviceWorkers: 'block' });
+          completeStage(stageStartedAt);
+          check();
+          stageStartedAt = startStage('source-page');
           sourcePage = await sourceContext.newPage();
-          if (generation === token && !closed) trace({ operation: 'source-page', outcome: 'ok' });
+          completeStage(stageStartedAt);
           check();
           const page = sourcePage;
           const record = runtime!.bindBrowserEvents();
@@ -437,6 +435,7 @@ async function createInstalled(options: Options) {
             void runtime?.closeSource().catch(() => {});
           };
           page.on('close', () => revokeSource('source-window-closed'));
+          stageStartedAt = startStage('source-network');
           await sourceContext.route('**/*', async (route) => {
             try {
               const request = route.request();
@@ -468,8 +467,6 @@ async function createInstalled(options: Options) {
           check();
           const network: Parameters<typeof protectSourceNetwork>[0] =
             await sourceContext.newCDPSession(page);
-          openingStage = 'source-network';
-          trace({ operation: 'source-network', outcome: 'start' });
           await protectSourceNetwork(
             network,
             url.origin,
@@ -487,20 +484,20 @@ async function createInstalled(options: Options) {
             },
           );
           check();
-          trace({ operation: 'source-network', outcome: 'ok' });
+          completeStage(stageStartedAt);
+          stageStartedAt = startStage('source-collector');
           cdp = await sourceContext.newCDPSession(page);
           check();
-          openingStage = 'source-collector';
-          trace({ operation: 'source-collector', outcome: 'start' });
           collector = await prepare(cdp, {
             sourceHost: url.hostname,
             sourceOrigin: url.origin,
             loginOrigin,
           });
           check();
-          trace({ operation: 'source-collector', outcome: 'ok' });
+          completeStage(stageStartedAt);
           const localCollector = collector;
           finishLogin = () => {
+            const startedAt = performance.now();
             let policyMismatch = false;
             return localCollector
               .finishLoginObservation(
@@ -533,6 +530,7 @@ async function createInstalled(options: Options) {
                     trace({
                       operation: event.operation,
                       outcome: event.outcome,
+                      ...(event.elapsedMs !== undefined ? { elapsedMs: event.elapsedMs } : {}),
                       ...(event.reason
                         ? {
                             reason:
@@ -547,7 +545,12 @@ async function createInstalled(options: Options) {
               .catch(() => {
                 if (!closed && generation === token)
                   trace(
-                    { operation: 'login-confirmation', outcome: 'failed', reason: 'internal' },
+                    {
+                      operation: 'login-confirmation',
+                      outcome: 'failed',
+                      reason: 'internal',
+                      ...elapsed(startedAt),
+                    },
                     true,
                   );
                 recordFailure('login-observation-failed');
@@ -563,6 +566,7 @@ async function createInstalled(options: Options) {
             raw: string,
           ) => {
             if (closed || generation !== token || collector !== localCollector) return;
+            const startedAt = performance.now();
             let recorded: boolean;
             try {
               const address = localCollector.eventAddress(raw, raw === url.href);
@@ -583,7 +587,7 @@ async function createInstalled(options: Options) {
                 level: 'debug',
                 code: 'browser-event',
                 kind,
-                elapsedMs: Math.floor(performance.now() - startedAt),
+                ...elapsed(startedAt),
               });
           };
           events.on('framenavigated', ((frame: { url(): string }) => {
@@ -610,8 +614,6 @@ async function createInstalled(options: Options) {
             }
             if (method !== 'GET') write('non-get-request', method, request.url());
           }) as (value: never) => void);
-          openingStage = 'source-navigation';
-          trace({ operation: 'source-navigation', outcome: 'start' });
           events.on('response', ((response: {
             request(): { isNavigationRequest(): boolean; frame(): unknown };
             status(): number;
@@ -654,12 +656,21 @@ async function createInstalled(options: Options) {
               /* Frame is no longer available. */
             }
           }) as (value: never) => void);
+          stageStartedAt = startStage('source-navigation');
           await page.goto(url.href);
           check();
-          trace({ operation: 'source-navigation', outcome: 'ok' });
+          completeStage(stageStartedAt);
         } catch (error) {
           if (generation === token) {
-            trace({ operation: openingStage, outcome: 'failed', reason: 'internal' }, true);
+            trace(
+              {
+                operation: openingStage,
+                outcome: 'failed',
+                reason: 'internal',
+                ...elapsed(stageStartedAt),
+              },
+              true,
+            );
             await closeSource();
           }
           throw error;
@@ -736,12 +747,21 @@ async function createInstalled(options: Options) {
         const token = generation;
         if (closed) return false;
         trace({ operation: 'login-confirmation', outcome: 'start' });
+        const startedAt = performance.now();
         let result: 'confirmed' | 'login-pending' | 'refused';
         try {
           result = await runtime!.confirmLogin(sessionId);
         } catch (error) {
           if (!closed && token === generation)
-            trace({ operation: 'login-confirmation', outcome: 'failed', reason: 'internal' }, true);
+            trace(
+              {
+                operation: 'login-confirmation',
+                outcome: 'failed',
+                reason: 'internal',
+                ...elapsed(startedAt),
+              },
+              true,
+            );
           throw error;
         }
         if (!closed && token === generation)
@@ -749,23 +769,30 @@ async function createInstalled(options: Options) {
             operation: 'login-confirmation',
             outcome:
               result === 'confirmed' ? 'ok' : result === 'login-pending' ? 'pending' : 'refused',
+            ...elapsed(startedAt),
           });
         if (closed || token !== generation || result === 'refused') return false;
         if (result === 'login-pending') return result;
         workers++;
         void (async () => {
           let observation: Observation | undefined;
+          trace({ operation: 'boundary-observation', outcome: 'start' });
+          const observationStartedAt = performance.now();
           try {
-            trace({ operation: 'boundary-observation', outcome: 'start' });
             observation = await options.observeMacOS(options.paths);
             if (!closed && token === generation)
-              trace({ operation: 'boundary-observation', outcome: 'ok' });
+              trace({
+                operation: 'boundary-observation',
+                outcome: 'ok',
+                ...elapsed(observationStartedAt),
+              });
           } catch {
             if (!closed && token === generation)
               trace({
                 operation: 'boundary-observation',
                 outcome: 'failed',
                 reason: 'unavailable',
+                ...elapsed(observationStartedAt),
               });
           }
           const result = await startExecutor(
@@ -810,15 +837,28 @@ async function createInstalled(options: Options) {
               run: async (...args) => {
                 if (closed || token !== generation) throw new Error('revoked');
                 trace({ operation: 'worker-launch', outcome: 'start' });
+                const launchStartedAt = performance.now();
                 try {
                   const process = await options.runProcess(...args);
                   if (!closed && token === generation)
-                    trace({ operation: 'worker-launch', outcome: 'ok' });
+                    trace({
+                      operation: 'worker-launch',
+                      outcome: 'ok',
+                      // A returned exit status may include the whole worker lifetime.
+                      ...(typeof process === 'object' && process !== null
+                        ? elapsed(launchStartedAt)
+                        : {}),
+                    });
                   return process;
                 } catch (error) {
                   if (!closed && token === generation)
                     trace(
-                      { operation: 'worker-launch', outcome: 'failed', reason: 'internal' },
+                      {
+                        operation: 'worker-launch',
+                        outcome: 'failed',
+                        reason: 'internal',
+                        ...elapsed(launchStartedAt),
+                      },
                       true,
                     );
                   throw error;

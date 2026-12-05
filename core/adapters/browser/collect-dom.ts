@@ -2028,6 +2028,7 @@ async function prepare(
       let reason: Trace['reason'] = 'transport';
       let operation: Trace['operation'] = 'login-document';
       let traceOpen = true;
+      let phaseStartedAt: number;
       const emit = (outcome: Trace['outcome'], why?: Trace['reason']) => {
         if (!finish || !traceOpen) return;
         try {
@@ -2036,6 +2037,9 @@ async function prepare(
             code: 'preparation-trace',
             operation,
             outcome,
+            ...(outcome === 'start'
+              ? {}
+              : { elapsedMs: Math.floor(performance.now() - phaseStartedAt) }),
             ...(why ? { reason: why } : {}),
           });
         } catch {
@@ -2047,6 +2051,7 @@ async function prepare(
         operation = next;
         reason = 'transport';
         emit('start');
+        phaseStartedAt = performance.now();
       };
       const fail: (why: Trace['reason']) => never = (why) => {
         reason = why;
@@ -2057,6 +2062,7 @@ async function prepare(
           reason = 'timeout';
         });
       emit('start');
+      phaseStartedAt = performance.now();
       const manualAtConfirmation = manualInputSeen;
       const revisionAtConfirmation = frameRevision;
       try {
@@ -2316,13 +2322,13 @@ async function prepare(
         });
       } catch {
         overflow = true;
+        emit('failed', reason);
+        traceOpen = false;
         try {
           if (finish) report?.(phase);
         } catch {
           // Diagnostics must not change the refusal.
         }
-        emit('failed', reason);
-        traceOpen = false;
         throw new Error('internal');
       }
     }
@@ -2350,7 +2356,8 @@ async function prepare(
         report?: (code: PreparationFailure) => void,
         trace?: (event: Trace) => void,
       ): Promise<'finished' | 'login-pending'> {
-        const refuse = () => {
+        const refuse = (startedAt: number) => {
+          const elapsedMs = Math.floor(performance.now() - startedAt);
           try {
             report?.('login-document-check');
           } catch {
@@ -2363,15 +2370,18 @@ async function prepare(
               operation: 'login-document',
               outcome: 'failed',
               reason: closed ? 'session-closed' : 'stale-document',
+              elapsedMs,
             });
           } catch {
             /* Diagnostics cannot affect refusal. */
           }
           throw new Error('internal');
         };
-        if (closed || overflow || observationFinished) refuse();
+        const startedAt = performance.now();
+        if (closed || overflow || observationFinished) refuse(startedAt);
         const observed = await verifyLogin(true, finalize, report, trace);
-        if (closed || overflow) refuse();
+        const checkedAt = performance.now();
+        if (closed || overflow) refuse(checkedAt);
         if (observed === undefined) throw new Error('internal');
         return observed;
       },
