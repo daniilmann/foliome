@@ -479,9 +479,31 @@ for (const change of [
       report('started');
       report('manual');
       assert.equal(collector.loginObservations().hasKnownSecret, false);
+      const traces: { operation?: string; outcome?: string; reason?: string }[] = [];
+      const finish = collector.finishLoginObservation as (
+        finalize?: undefined,
+        report?: undefined,
+        trace?: (event: { operation?: string; outcome?: string; reason?: string }) => void,
+      ) => Promise<'finished' | 'login-pending'>;
       if (change === 'none' || change === 'hidden-inputs' || change === 'native-field-history')
         assert.equal(await collector.finishLoginObservation(), 'finished');
-      else await assert.rejects(collector.finishLoginObservation(), { message: 'internal' });
+      else if (change === 'preflight-closed-root') {
+        await assert.rejects(
+          finish(undefined, undefined, (event) => traces.push(event)),
+          {
+            message: 'internal',
+          },
+        );
+        assert.ok(
+          traces.some(
+            (event) =>
+              event.operation === 'login-structure' &&
+              event.outcome === 'failed' &&
+              event.reason === 'closed-shadow',
+          ),
+          'closed ShadowRoot must produce its bounded diagnostic',
+        );
+      } else await assert.rejects(collector.finishLoginObservation(), { message: 'internal' });
       if (change === 'native-field-history') {
         assert.equal(collector.loginObservations().hasKnownSecret, true);
         const address = new URL(

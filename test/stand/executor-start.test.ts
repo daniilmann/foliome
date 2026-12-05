@@ -699,6 +699,43 @@ test(
   },
 );
 
+test(
+  'штатный выход после запроса задачи до чтения сохраняет причину в трассе',
+  { timeout: 90_000 },
+  async () => {
+    await executorStand({}, async ({ kernel, paths, calls, connect, finishProcess }: any) => {
+      await createLogParent(paths.data);
+      await openTraceSource(kernel);
+      await confirmOwner(kernel, calls);
+      const client = await connect();
+      await traceReady(client);
+      assert.equal(calls.length, 1);
+      assert.notEqual((await client.call('current_task')).result?.isError, true);
+      finishProcess(0);
+      await waitUntil(
+        async () => (await client.call('current_task')).result?.isError === true,
+        'worker exit did not revoke channel',
+      );
+      await waitUntil(
+        async () =>
+          (await technicalRows(paths.data)).some(
+            (row: any) => row.code === 'preparation-trace' && row.operation === 'worker-exit',
+          ),
+        'worker exit did not flush trace',
+      );
+      const rows = await traceRows(paths.data);
+      const task = traceContains(rows, 'current_task', 'ok');
+      const exit = rows[traceContains(rows, 'worker-exit', 'failed', task)];
+      assert.equal(exit.exitCode, 0);
+      assert.equal(exit.reason, 'exit-before-read');
+      assert.equal(
+        rows.some((row: any) => row.operation === 'readText'),
+        false,
+      );
+    });
+  },
+);
+
 test('закрытие окна источника сохраняет предшествующую трассу', { timeout: 90_000 }, async () => {
   await executorStand({}, async ({ kernel, paths }: any) => {
     await createLogParent(paths.data);
