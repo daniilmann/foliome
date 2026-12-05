@@ -116,6 +116,8 @@ test(
   { timeout: 60_000 },
   async () => {
     await executorStand({}, async ({ kernel, paths, calls, connect, stopCount }: any) => {
+      const { mkdir } = require('node:fs/promises');
+      await mkdir(paths.data, { mode: 0o700 });
       const { client } = await openBeforeConfirmation(kernel, calls, connect);
       await kernel.sourcePage().close();
       const code = await kernel
