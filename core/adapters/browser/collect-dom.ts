@@ -771,6 +771,13 @@ function observationScript(origin: string, loginOrigin?: string): string {
     };
     function handle(event) {
       const type = event.type;
+      const target = event.composedPath()[0];
+      if (!stopped && valid && event.isTrusted &&
+          ['beforeinput', 'input', 'change', 'paste'].includes(type) &&
+          control(target) && !target.readOnly && !target.matches(':disabled') &&
+          visible(target) && frameVisible()) {
+        report({ type: 'edit' });
+      }
       if (!stopped && valid && !manualSent && manualLoginAction(event) && frameVisible()) {
         manualSent = true;
         report({ type: 'manual' });
@@ -788,6 +795,11 @@ function observationScript(origin: string, loginOrigin?: string): string {
       report({ type: 'checkpoint' });
       return true;
     }
+    function initialCheckpoint() {
+      if (!scan()) return false;
+      report({ type: 'initial-checkpoint' });
+      return true;
+    }
     function hide() {
       if (finishing) finishing.changed = true;
       checkpoint();
@@ -795,7 +807,7 @@ function observationScript(origin: string, loginOrigin?: string): string {
     function show() {
       if (finishing) finishing.changed = true;
       report({ type: 'resumed' });
-      checkpoint();
+      initialCheckpoint();
     }
     const observedScopes = new WeakSet();
     const observer = new MutationObserver(scan);
@@ -848,7 +860,7 @@ function observationScript(origin: string, loginOrigin?: string): string {
       },
     };
     report({ type: 'started' });
-    checkpoint();
+    initialCheckpoint();
   })()`;
 }
 const deadline = 5000;
@@ -1567,6 +1579,7 @@ async function prepare(
   let historySize = 0,
     overflow = false,
     manualInputSeen = false,
+    interactionSeen = false,
     observationFinished = false;
   let sourceHost = '';
   let sourceOrigin = '';
@@ -1661,8 +1674,14 @@ async function prepare(
         contexts.set(id, { ...context });
         loginDocuments.set(id, false);
       } else if (data.type === 'checkpoint') loginDocuments.set(id, true);
-      else if (data.type === 'manual') manualInputSeen = true;
-      else if (
+      else if (data.type === 'initial-checkpoint') {
+        if (!interactionSeen && history.size === 0 && !overflow && loginDocuments.has(id))
+          loginDocuments.set(id, true);
+      } else if (data.type === 'edit' || data.type === 'manual') {
+        interactionSeen = true;
+        loginDocuments.set(id, false);
+        if (data.type === 'manual') manualInputSeen = true;
+      } else if (
         data.type === 'field' &&
         typeof data.value === 'string' &&
         (data.kind === 'login' || data.kind === 'password' || data.kind === 'code')
