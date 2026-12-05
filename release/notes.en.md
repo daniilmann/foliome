@@ -1,3 +1,3 @@
-# Foliome 1.0.22
+# Foliome 1.0.23
 
-If the source closes during preparation or the login check fails, the owner window shows the affected phase. The technical log records a fixed code even at its default level. Return to the main window to see the status. Install this release through the in-app updater.
+The local technical log traces browser setup, login checks, executor startup and the first controlled read. It records predefined operation and result codes. On failure it saves the preceding diagnostic events at the default log level. Use Debug for detailed traces on successful runs. Install this release through the in-app updater.
