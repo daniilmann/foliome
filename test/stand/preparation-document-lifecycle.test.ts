@@ -11,7 +11,7 @@ async function withDocuments(
   run: (fixture: {
     page: import('playwright-core').Page;
     collector: Awaited<ReturnType<typeof prepareDomCollector>>;
-    events: { type: string; id: number; dropped: boolean }[];
+    events: { type: string; id: number; dropped: boolean; payload: unknown }[];
     dropLateCheckpoint(id: number): void;
     flush(): Promise<void>;
   }) => Promise<void>,
@@ -37,7 +37,7 @@ async function withDocuments(
     const cdp = await context.newCDPSession(page);
     const on = cdp.on.bind(cdp) as (event: string, listener: (...args: any[]) => void) => unknown;
     const off = cdp.off.bind(cdp) as typeof on;
-    const events: { type: string; id: number; dropped: boolean }[] = [];
+    const events: { type: string; id: number; dropped: boolean; payload: unknown }[] = [];
     let oldDocument: number | undefined;
     let bindingListener: ((event: Binding) => void) | undefined;
     const proxy = {
@@ -46,9 +46,10 @@ async function withDocuments(
       on(event: string, listener: (...args: any[]) => void) {
         if (event !== 'Runtime.bindingCalled') return on(event, listener);
         bindingListener = (message) => {
-          const type = JSON.parse(message.payload).type as string;
+          const payload: unknown = JSON.parse(message.payload);
+          const type = (payload as { type: string }).type;
           const dropped = message.executionContextId === oldDocument && type === 'checkpoint';
-          events.push({ type, id: message.executionContextId, dropped });
+          events.push({ type, id: message.executionContextId, dropped, payload });
           if (!dropped) listener(message);
         };
         return on(event, bindingListener);
@@ -140,3 +141,71 @@ test(
     });
   },
 );
+
+for (const checkpoint of [false, true]) {
+  test(
+    `отменённый доверенный ввод: потеря документа ${checkpoint ? 'с отметкой' : 'без отметки'}`,
+    { timeout: 30_000 },
+    async () => {
+      await withDocuments(async ({ page, collector, events, flush, dropLateCheckpoint }) => {
+        const started = events.find((event) => event.type === 'started');
+        assert.ok(started);
+        await page.evaluate(() => {
+          const input = document.createElement('input');
+          input.setAttribute('aria-label', 'Neutral input');
+          input.addEventListener('beforeinput', (event) => {
+            input.dataset.trusted = String(event.isTrusted);
+            event.preventDefault();
+          });
+          document.body.append(input);
+        });
+        const input = page.getByLabel('Neutral input');
+        await input.focus();
+        await page.keyboard.press('a');
+        await flush();
+        assert.equal(await input.getAttribute('data-trusted'), 'true');
+        assert.equal(await input.inputValue(), '');
+        const edits = events.filter((event) => event.id === started.id && event.type === 'edit');
+        assert.equal(edits.length, 1);
+        assert.deepEqual(edits[0]?.payload, { type: 'edit' });
+        assert.equal(events.filter((event) => event.type === 'field').length, 0);
+        assert.deepEqual(collector.loginObservations(), {
+          manualInputSeen: false,
+          hasKnownSecret: false,
+        });
+        await page.evaluate(() =>
+          dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true })),
+        );
+        await flush();
+        const prior = events.filter((event) => event.id === started.id);
+        const resumedIndex = prior.findLastIndex((event) => event.type === 'resumed');
+        assert.ok(resumedIndex > prior.findIndex((event) => event.type === 'edit'));
+        assert.equal(prior[resumedIndex + 1]?.type, 'initial-checkpoint');
+        if (checkpoint) {
+          await collector.checkpointLogin();
+          assert.ok(
+            events
+              .slice(events.indexOf(prior[resumedIndex + 1]!) + 1)
+              .some((event) => event.id === started.id && event.type === 'checkpoint'),
+          );
+        }
+        dropLateCheckpoint(started.id);
+        await page.evaluate(() => dispatchEvent(new PageTransitionEvent('pagehide')));
+        await page.goto(`${origin}/second`);
+        assert.ok(events.some((event) => event.id === started.id && event.dropped));
+        assert.equal(events.filter((event) => event.type === 'field').length, 0);
+        assert.equal(collector.loginObservations().manualInputSeen, false);
+        if (!checkpoint) {
+          assert.throws(() => collector.eventAddress(`${origin}/second`), /internal/);
+          await assert.rejects(collector.checkpointLogin(), /internal/);
+          await assert.rejects(collector.finishLoginObservation(), /internal/);
+        } else {
+          assert.doesNotThrow(() => collector.eventAddress(`${origin}/second`));
+          await collector.checkpointLogin();
+          assert.equal(await collector.finishLoginObservation(), 'login-pending');
+          assert.equal(collector.loginObservations().manualInputSeen, false);
+        }
+      });
+    },
+  );
+}
