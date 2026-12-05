@@ -1,3 +1,3 @@
-# Foliome 1.0.20
+# Foliome 1.0.21
 
-Preparation stays open through ordinary cabinet page changes after sign-in. Finish signing in and confirm once in the owner window. Foliome checks each document separately and keeps known login values masked across navigation. If a document containing login input disappears before its final scan, preparation still stops. Install this release through the in-app updater.
+Foliome recognizes the stock macOS restriction on deleting the owner’s home directory when starting the executor. Complete sign-in and confirm once in the owner window. The home directory must have the expected owner and private mode. Install this release through the in-app updater.
