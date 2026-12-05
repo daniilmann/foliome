@@ -30,6 +30,7 @@ const entry = `${sourceOrigin}/sign-in`;
 const login = `${loginOrigin}/form`;
 const submit = `${loginOrigin}/submit`;
 const cabinet = `${sourceOrigin}/overview`;
+const nextCabinet = `${sourceOrigin}/details`;
 const password = 'SyntheticAdmissionValue';
 const loginText = 'Sign-in waiting room';
 const cabinetText = 'Cabinet overview is ready';
@@ -54,6 +55,7 @@ async function interceptSyntheticSignIn(cdp: CDPSession) {
       { responseCode: 303, responseHeaders: [{ name: 'Location', value: cabinet }] },
     ],
     [`GET ${cabinet}`, { responseCode: 200, body: '' }],
+    [`GET ${nextCabinet}`, { responseCode: 200, body: '' }],
   ]);
   // Intercept each redirect hop in Chrome before any network request is sent.
   cdp.on('Fetch.requestPaused', async ({ requestId, request }) => {
@@ -66,7 +68,7 @@ async function interceptSyntheticSignIn(cdp: CDPSession) {
       return;
     }
     const body =
-      request.url === cabinet
+      request.url === cabinet || request.url === nextCabinet
         ? `<!doctype html><p>${cabinetText}</p><p>${submittedValue.replace(/[&<>"']/g, (char) => `&#${char.charCodeAt(0)};`)}</p>`
         : response.body;
     await cdp.send('Fetch.fulfillRequest', {
@@ -98,7 +100,31 @@ test(
       await interceptSyntheticSignIn(await context.newCDPSession(page));
       const cdp = await context.newCDPSession(page);
       const config = { sourceHost, sourceOrigin, loginOrigin };
-      const collector = await prepareDomCollector(cdp, config);
+      const on = cdp.on.bind(cdp) as (event: string, listener: (...args: any[]) => void) => unknown;
+      const off = cdp.off.bind(cdp) as typeof on;
+      const events: { type: string; id: number; dropped: boolean }[] = [];
+      let outgoing: number | undefined;
+      let bindingListener:
+        ((message: { payload: string; executionContextId: number }) => void) | undefined;
+      const proxy = {
+        send: (method: string, params?: Record<string, unknown>) =>
+          cdp.send(method as Parameters<typeof cdp.send>[0], params),
+        on(event: string, listener: (...args: any[]) => void) {
+          if (event !== 'Runtime.bindingCalled') return on(event, listener);
+          bindingListener = (message) => {
+            const type = (JSON.parse(message.payload) as { type: string }).type;
+            const dropped = message.executionContextId === outgoing && type === 'checkpoint';
+            events.push({ type, id: message.executionContextId, dropped });
+            if (!dropped) listener(message);
+          };
+          return on(event, bindingListener);
+        },
+        off(event: string, listener: (...args: any[]) => void) {
+          return off(event, event === 'Runtime.bindingCalled' ? bindingListener! : listener);
+        },
+        detach: cdp.detach.bind(cdp),
+      };
+      const collector = await prepareDomCollector(proxy, config);
       const now = () => Date.now();
       const runtime = createPreparationRuntime(
         {
@@ -167,6 +193,22 @@ test(
         assert.equal(await page.locator('body').innerText(), `${cabinetText}\n\n${password}`);
         assert.deepEqual(await snapshot(), unavailable);
         assert.deepEqual(db.prepare('SELECT snapshot_json FROM text_snapshots').all(), []);
+        await cdp.send('Runtime.evaluate', { expression: '1' });
+        const cabinetDocument = events.findLast((event) => event.type === 'started');
+        assert.ok(cabinetDocument);
+        const eventCount = events.length;
+        outgoing = cabinetDocument.id;
+        await page.evaluate(() => dispatchEvent(new PageTransitionEvent('pagehide')));
+        await cdp.send('Runtime.evaluate', { expression: '1' });
+        assert.ok(events.filter((event) => event.id === outgoing && event.dropped).length >= 1);
+        await page.goto(nextCabinet);
+        await cdp.send('Runtime.evaluate', { expression: '1' });
+        assert.ok(
+          events
+            .slice(eventCount)
+            .some((event) => event.type === 'started' && event.id !== outgoing),
+        );
+        assert.deepEqual(await snapshot(), unavailable);
         assert.equal(await runtime.confirmLogin(sessionId), 'confirmed');
 
         const response = (await snapshot()) as {
@@ -178,8 +220,9 @@ test(
         const published = JSON.parse(text);
         assert.equal(published.snapshot, 1);
         assert.equal(published.page.host, sourceHost);
-        assert.equal(published.page.path, '/overview');
+        assert.equal(published.page.path, '/details');
         assert.ok(text.includes(cabinetText));
+        assert.ok(text.includes('[секрет]'));
         const persisted = db.prepare('SELECT snapshot_json FROM text_snapshots').all();
         assert.deepEqual(
           persisted.map((row) => JSON.parse(String(row.snapshot_json))),
