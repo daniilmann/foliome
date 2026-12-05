@@ -84,7 +84,38 @@ async function stand(overrides: any, run: (fixture: any) => Promise<void>) {
     adminMembers: ['root', 'synthetic-owner'],
     canary: 'refused',
   };
-  const observation = { ...good, ...overrides.observation };
+  const observation = overrides.stockHomeAcl
+    ? require('../../../core/adapters/system-observation.ts').classifySystemObservation({
+        ownerUid: 501,
+        ownerName: 'synthetic-owner',
+        executorName: 'synthetic-executor',
+        home: {
+          type: 'directory',
+          uid: 501,
+          mode: 0o700,
+          links: 1,
+          acl: ['0: group:everyone deny delete'],
+        },
+        app: { type: 'directory', uid: 501, mode: 0o700, links: 1, acl: [] },
+        data: { type: 'directory', uid: 501, mode: 0o700, links: 1, acl: [] },
+        channel: {
+          type: 'directory',
+          uid: 501,
+          mode: 0o700,
+          links: 1,
+          acl: ['0: user:synthetic-executor allow search'],
+        },
+        socket: {
+          type: 'socket',
+          uid: 501,
+          mode: 0o600,
+          links: 1,
+          acl: ['0: user:synthetic-executor allow write'],
+        },
+        adminMembers: good.adminMembers,
+        canary: good.canary,
+      })
+    : { ...good, ...overrides.observation };
   const executorUid = process.platform === 'darwin' && process.getuid ? process.getuid() : 777;
   let kernel: any;
   try {

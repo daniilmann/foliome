@@ -300,72 +300,89 @@ test('запускает без данных при исправной гран�
         assert.equal(calls.length, 1, 'one successful confirmation must start the executor once');
       }),
   );
-  for (const closing of ['source', 'owner'] as const) {
+  for (const closing of ['source', 'owner', 'stock home ACL'] as const) {
     await t.test(`success and ${closing} close revocation`, { timeout: 120_000 }, async () =>
-      executorStand({}, async ({ kernel, paths, calls, connect, stopCount }: any) => {
-        const { client, confirmations } = await openBeforeConfirmation(kernel, calls, connect);
-        await confirmOwner(kernel, calls);
-        assert.equal(confirmations.length, 1);
-        await waitUntil(() => calls.length > 0, 'executor launch missing after owner POST');
-        assert.deepEqual(calls, [
-          ['/usr/bin/ssh', ['-F', paths.sshConfig, 'executor-core'], { stdio: 'ignore', env: {} }],
-        ]);
-        await waitUntil(async () => {
-          const response = await client.call('current_task');
-          if (response.result?.isError === true) {
-            unavailable(response);
-            return false;
-          }
-          assert.equal(response.result?.content?.[0]?.type, 'text');
-          assert.deepEqual(JSON.parse(response.result.content[0].text), {
-            type: 'preparation',
-            sourceId: 'synthetic-source',
-            instruction: 'Inspect the synthetic overview',
-          });
-          return true;
-        }, 'session did not become available');
-        await kernel.ownerPage().goto(`${ownerOrigin}/`);
-        assert.equal(
-          await kernel.ownerPage().locator('form').count(),
-          0,
-          'confirmation is single-use',
-        );
-        assert.equal(calls.length, 1);
-        assert.equal(confirmations.length, 1);
-        if (closing === 'source') {
-          await kernel.sourcePage().close();
+      executorStand(
+        { stockHomeAcl: closing === 'stock home ACL' },
+        async ({ kernel, paths, calls, connect, stopCount }: any) => {
+          const { client, confirmations } = await openBeforeConfirmation(kernel, calls, connect);
+          await confirmOwner(kernel, calls);
+          assert.equal(confirmations.length, 1);
+          await waitUntil(async () => {
+            if (closing === 'stock home ACL') {
+              assert.ok(
+                !(await kernel.ownerPage().locator('body').innerText()).includes(
+                  'boundary-permissions',
+                ),
+                'boundary-permissions',
+              );
+            }
+            return calls.length > 0;
+          }, 'executor launch missing after owner POST');
+          assert.deepEqual(calls, [
+            [
+              '/usr/bin/ssh',
+              ['-F', paths.sshConfig, 'executor-core'],
+              { stdio: 'ignore', env: {} },
+            ],
+          ]);
           await waitUntil(async () => {
             const response = await client.call('current_task');
-            return (
-              response.result?.isError === true &&
-              response.result?.content?.[0]?.text === 'session-unavailable'
-            );
-          }, 'old connection was not revoked');
-          unavailable(await (await connect()).call('current_task'));
-        } else {
-          await kernel.ownerPage().close();
-          for (const getClient of [async () => client, connect]) {
+            if (response.result?.isError === true) {
+              unavailable(response);
+              return false;
+            }
+            assert.equal(response.result?.content?.[0]?.type, 'text');
+            assert.deepEqual(JSON.parse(response.result.content[0].text), {
+              type: 'preparation',
+              sourceId: 'synthetic-source',
+              instruction: 'Inspect the synthetic overview',
+            });
+            return true;
+          }, 'session did not become available');
+          await kernel.ownerPage().goto(`${ownerOrigin}/`);
+          assert.equal(
+            await kernel.ownerPage().locator('form').count(),
+            0,
+            'confirmation is single-use',
+          );
+          assert.equal(calls.length, 1);
+          assert.equal(confirmations.length, 1);
+          if (closing === 'source' || closing === 'stock home ACL') {
+            await kernel.sourcePage().close();
             await waitUntil(async () => {
-              try {
-                const response = await (await getClient()).call('current_task');
-                if (response.result?.isError !== true) return false;
-                unavailable(response);
-                return true;
-              } catch (error: any) {
-                if (
-                  ['channel closed', 'ECONNREFUSED', 'ENOENT', 'ECONNRESET', 'EPIPE'].some(
-                    (value) => error.message.includes(value) || error.code === value,
-                  )
-                )
+              const response = await client.call('current_task');
+              return (
+                response.result?.isError === true &&
+                response.result?.content?.[0]?.text === 'session-unavailable'
+              );
+            }, 'old connection was not revoked');
+            unavailable(await (await connect()).call('current_task'));
+          } else {
+            await kernel.ownerPage().close();
+            for (const getClient of [async () => client, connect]) {
+              await waitUntil(async () => {
+                try {
+                  const response = await (await getClient()).call('current_task');
+                  if (response.result?.isError !== true) return false;
+                  unavailable(response);
                   return true;
-                throw error;
-              }
-            }, 'connection remained available after owner window closed');
+                } catch (error: any) {
+                  if (
+                    ['channel closed', 'ECONNREFUSED', 'ENOENT', 'ECONNRESET', 'EPIPE'].some(
+                      (value) => error.message.includes(value) || error.code === value,
+                    )
+                  )
+                    return true;
+                  throw error;
+                }
+              }, 'connection remained available after owner window closed');
+            }
           }
-        }
-        await kernel.close();
-        assert.equal(stopCount(), 1, 'closing a live worker must request stop once');
-      }),
+          await kernel.close();
+          assert.equal(stopCount(), 1, 'closing a live worker must request stop once');
+        },
+      ),
     );
   }
   await t.test(
