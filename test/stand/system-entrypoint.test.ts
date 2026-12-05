@@ -182,6 +182,81 @@ test('обычный вход передаёт проверенные наблю
   }
 });
 
+test('обычный старт выбирает loginOrigin из локальной настройки владельца', async (t: import('node:test').TestContext) => {
+  const { runProgram } = require('../../core/system-entrypoint.ts');
+  const f = await fixture();
+  try {
+    await fs.writeFile(f.paths.config, JSON.stringify(f.config), { mode: 0o600 });
+    const policyFile = path.join(f.paths.data, 'source-login.json');
+    const policy = { sourceOrigin: 'https://cabinet.invalid', authOrigin: 'https://login.invalid' };
+    const selections: unknown[] = [];
+    const ports = {
+      observe: async () => observation(evidence()),
+      createInstalledKernel: async (
+        options: Parameters<typeof import('../../core/main.ts').createInstalledKernel>[0],
+      ) => {
+        selections.push(Reflect.get(options, 'loginOrigin'));
+        return { close: async () => {} };
+      },
+      launchChrome: async () => {
+        throw Error('unexpected browser');
+      },
+      runProcess: async () => {
+        throw Error('unexpected process');
+      },
+    };
+    const run = async (expected: string | undefined, label = 'выбор loginOrigin') => {
+      selections.length = 0;
+      const result = await runProgram({ argv: [], env: cleanEnv(), paths: f.paths, ports });
+      assert.deepEqual(result, { ok: true }, label);
+      assert.deepEqual(selections, [expected], label);
+    };
+
+    await t.test('без файла допуск выключен', async () => {
+      await run(undefined);
+    });
+    await t.test('применяет точную настройку из файла владельца с режимом 0600', async () => {
+      await fs.writeFile(policyFile, JSON.stringify(policy), { mode: 0o600 });
+      await run(policy.authOrigin);
+    });
+    await t.test('следующий старт читает изменённый адрес входа', async () => {
+      const authOrigin = 'https://next-login.invalid';
+      await fs.writeFile(policyFile, JSON.stringify({ ...policy, authOrigin }));
+      await run(authOrigin);
+    });
+    await t.test('открывает приложение без допуска при неверной настройке', async () => {
+      for (const invalid of [
+        '{',
+        JSON.stringify({ ...policy, extra: true }),
+        JSON.stringify({ authOrigin: policy.authOrigin }),
+        JSON.stringify({ ...policy, sourceOrigin: 'https://other.invalid' }),
+        JSON.stringify({ ...policy, sourceOrigin: 'https://cabinet.invalid/' }),
+        ...[
+          'http://login.invalid',
+          'https://LOGIN.invalid',
+          'https://login.invalid/',
+          'https://login.invalid:443',
+          'https://login.invalid:8443',
+          'https://login.invalid/sign-in',
+          'https://login.invalid?step=1',
+          'https://login.invalid#sign-in',
+          'https://user@login.invalid',
+        ].map((authOrigin) => JSON.stringify({ ...policy, authOrigin })),
+      ]) {
+        await fs.writeFile(policyFile, invalid);
+        await run(undefined, invalid);
+      }
+    });
+    await t.test('открывает приложение без допуска при режиме файла 0644', async () => {
+      await fs.writeFile(policyFile, JSON.stringify(policy));
+      await fs.chmod(policyFile, 0o644);
+      await run(undefined);
+    });
+  } finally {
+    await fs.rm(f.dir, { recursive: true, force: true });
+  }
+});
+
 test('admin и canary определяют допуск без сетевых действий', async () => {
   const { startExecutor } = require('../../core/adapters/executor/start.ts');
   for (const [members, canary, expected] of [
