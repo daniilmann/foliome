@@ -67,7 +67,12 @@ type Cdp = {
   ): unknown;
   off(event: FrameChange, listener: () => void): unknown;
 };
-type FrameTree = { frame: { id: string; url: string }; childFrames?: FrameTree[] };
+type FrameTree = {
+  frame: { id: string; url: string; loaderId?: string };
+  childFrames?: FrameTree[];
+};
+type LoginDocument = { frameId: string; loaderId: string; url: string; backendNodeId: number };
+type FinalizeLogin = (document: LoginDocument) => Promise<void>;
 type FrameFact = { index: number; host: string; foreign: boolean; unavailable: boolean };
 type NodeFact = {
   n: number;
@@ -654,32 +659,14 @@ function observationScript(origin: string, loginOrigin?: string): string {
     const submitControl = el =>
       el instanceof HTMLButtonElement && el.type === 'submit' ||
       el instanceof HTMLInputElement && ['submit', 'image'].includes(el.type);
-    if (location.origin === ${JSON.stringify(loginOrigin ?? null)}) {
-      if (window !== top) return;
-      const editable = el => control(el) && !el.readOnly && !el.matches(':disabled') && visible(el);
-      const manualAction = event => {
-        if (!event.isTrusted) return;
-        const path = event.composedPath();
-        if (event.type === 'input') {
-          if (!(event instanceof InputEvent) || !editable(path[0])) return;
-        } else {
-          const submitter = path.find(submitControl);
-          if (!submitter?.form || submitter.matches(':disabled') || !visible(submitter) ||
-              !Array.from(submitter.form.elements).some(editable)) return;
-        }
-        removeEventListener('input', manualAction, true);
-        removeEventListener('click', manualAction, true);
-        report({ type: 'manual' });
-      };
-      addEventListener('input', manualAction, true);
-      addEventListener('click', manualAction, true);
-      return;
+    const authDocument = location.origin === ${JSON.stringify(loginOrigin ?? null)};
+    if (authDocument ? window !== top : location.origin !== ${JSON.stringify(origin)}) return;
+    if (!authDocument) {
+      try {
+        for (let frame = window; frame !== top; frame = frame.parent)
+          if (frame.parent.location.origin !== location.origin) return;
+      } catch { return; }
     }
-    if (location.origin !== ${JSON.stringify(origin)}) return;
-    try {
-      for (let frame = window; frame !== top; frame = frame.parent)
-        if (frame.parent.location.origin !== location.origin) return;
-    } catch { return; }
     let previous = new WeakMap();
     let stopped = false, valid = true, manualSent = false;
     let finishing;
@@ -716,15 +703,18 @@ function observationScript(origin: string, loginOrigin?: string): string {
     };
     const manualLoginAction = event => {
       if (!event.isTrusted) return false;
+      const editable = el => authDocument ?
+        control(el) && !el.readOnly && !el.matches(':disabled') && visible(el) :
+        loginControl(el, true) && !el.matches(':disabled');
       const path = event.composedPath();
       if (event.type === 'input' && event instanceof InputEvent) {
         const el = path[0];
-        return loginControl(el, true) && !el.readOnly && !el.matches(':disabled');
+        return editable(el) && !el.readOnly;
       }
       if (event.type !== 'click') return false;
       const submitter = path.find(submitControl);
       return !!submitter?.form && !submitter.matches(':disabled') && visible(submitter) &&
-        Array.from(submitter.form.elements).some(el => loginControl(el, true) && !el.matches(':disabled'));
+        Array.from(submitter.form.elements).some(editable);
     };
     const observe = el => {
       const fieldControl = control(el);
@@ -1494,7 +1484,7 @@ async function childRegion(
     return;
   return { x, y, clip };
 }
-function tree(value: unknown): FrameTree {
+function tree(value: unknown, includeLoader = false): FrameTree {
   if (
     !record(value) ||
     !record(value.frame) ||
@@ -1503,9 +1493,10 @@ function tree(value: unknown): FrameTree {
     (value.childFrames !== undefined && !Array.isArray(value.childFrames))
   )
     throw new Error('internal');
+  const { id, url, loaderId } = value.frame;
   return {
-    frame: { id: value.frame.id, url: value.frame.url },
-    childFrames: (value.childFrames ?? []).map(tree),
+    frame: { id, url, ...(includeLoader && typeof loaderId === 'string' && { loaderId }) },
+    childFrames: (value.childFrames ?? []).map((child) => tree(child, includeLoader)),
   };
 }
 function host(url: string): string {
@@ -1656,17 +1647,10 @@ async function prepare(
     if (closed || observationFinished || event.name !== bindingName) return;
     const id = event.executionContextId;
     const context = contexts.get(id);
-    if (loginOrigin && context?.origin === loginOrigin) {
-      if (
-        context.frameId === mainFrameId &&
-        frameOrigins.get(mainFrameId) === loginOrigin &&
-        event.payload === '{"type":"manual"}'
-      )
-        manualInputSeen = true;
-      return;
-    }
-    if (!context || context.origin !== sourceOrigin) return;
-    if (frameOrigins.get(context.frameId) !== sourceOrigin) {
+    if (!context) return;
+    const authDocument = loginOrigin !== undefined && context.origin === loginOrigin;
+    if (authDocument ? context.frameId !== mainFrameId : context.origin !== sourceOrigin) return;
+    if (frameOrigins.get(context.frameId) !== context.origin) {
       overflow = true;
       return;
     }
@@ -2003,7 +1987,10 @@ async function prepare(
       });
       return { candidates };
     }
-    async function verifyLogin(finish: boolean): Promise<'finished' | 'login-pending' | undefined> {
+    async function verifyLogin(
+      finish: boolean,
+      finalize?: FinalizeLogin,
+    ): Promise<'finished' | 'login-pending' | undefined> {
       if (loginOrigin && frameOrigins.get(mainFrameId) === loginOrigin)
         return finish ? 'login-pending' : undefined;
       const manualAtConfirmation = manualInputSeen;
@@ -2012,7 +1999,8 @@ async function prepare(
         return await bounded(async () => {
           const response = await cdp.send('Page.getFrameTree');
           if (!record(response)) throw new Error();
-          const initial = tree(response.frameTree);
+          const includeLoader = finish && loginOrigin !== undefined;
+          const initial = tree(response.frameTree, includeLoader);
           if (
             !closed &&
             loginOrigin &&
@@ -2154,7 +2142,10 @@ async function prepare(
 
           async function checkDocuments(finalized = false) {
             const check = await cdp.send('Page.getFrameTree');
-            if (!record(check) || JSON.stringify(tree(check.frameTree)) !== JSON.stringify(initial))
+            if (
+              !record(check) ||
+              JSON.stringify(tree(check.frameTree, includeLoader)) !== JSON.stringify(initial)
+            )
               throw new Error();
             assertDocumentsCurrent(finalized);
           }
@@ -2195,6 +2186,15 @@ async function prepare(
           if (fieldRevision !== fieldsAtCheckpoint) throw new Error();
           assertLoginSnapshot(snapshot, expected, initial.frame.id, sourceOrigin, remember);
           if (overflow) throw new Error();
+          if (includeLoader) {
+            const { id: frameId, url, loaderId } = initial.frame;
+            const document = expected.get(frameId);
+            if (frameId !== mainFrameId || !loaderId || !document) throw new Error();
+            // Keep observing while the installed adapter narrows the browser policy.
+            await finalize?.({ frameId, loaderId, url, backendNodeId: document.backendNodeId });
+            await checkDocuments(true);
+            if (fieldRevision !== fieldsAtCheckpoint) throw new Error();
+          }
           observationFinished = true;
           removeListeners();
           loginDocuments.clear();
@@ -2249,9 +2249,11 @@ async function prepare(
         if (closed || overflow) throw new Error('internal');
         if (!observationFinished) await verifyLogin(false);
       },
-      async finishLoginObservation(): Promise<'finished' | 'login-pending'> {
+      async finishLoginObservation(
+        finalize?: FinalizeLogin,
+      ): Promise<'finished' | 'login-pending'> {
         if (closed || overflow || observationFinished) throw new Error('internal');
-        const observed = await verifyLogin(true);
+        const observed = await verifyLogin(true, finalize);
         if (closed || overflow) throw new Error('internal');
         if (observed === undefined) throw new Error('internal');
         return observed;

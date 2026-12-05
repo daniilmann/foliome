@@ -54,13 +54,16 @@ async function metadata(): Promise<{ executorName: string; executorUid: number }
     await handle.close();
   }
 }
-async function entry(file: string) {
-  const stat = await fs.lstat(file);
+async function readAcl(file: string): Promise<string[]> {
   const output = await command('/bin/ls', ['-lde', file]);
   const lines = output.trimEnd().split('\n');
   if (lines.length > 8 || lines.some((line) => line.length > 1024)) throw Error();
   const acl = lines.slice(1).map((line) => line.trim());
   if (acl.some((line) => !/^\d+: /.test(line))) throw Error();
+  return acl;
+}
+async function entry(file: string) {
+  const stat = await fs.lstat(file);
   return {
     type: stat.isDirectory()
       ? 'directory'
@@ -72,7 +75,7 @@ async function entry(file: string) {
     uid: stat.uid,
     mode: stat.mode & 0o7777,
     links: stat.nlink,
-    acl,
+    acl: await readAcl(file),
   };
 }
 type SocketOptions = {
@@ -82,6 +85,21 @@ type SocketOptions = {
   recoverStale?: boolean;
 };
 type Stat = Awaited<ReturnType<typeof fs.lstat>>;
+async function checkNoAcl(file: string, expected: Stat): Promise<void> {
+  const sameEntry = (stat: Stat) =>
+    stat.dev === expected.dev &&
+    stat.ino === expected.ino &&
+    stat.mode === expected.mode &&
+    stat.uid === expected.uid &&
+    stat.nlink === expected.nlink &&
+    stat.ctimeMs === expected.ctimeMs;
+  if (
+    !sameEntry(await fs.lstat(file)) ||
+    (await readAcl(file)).length ||
+    !sameEntry(await fs.lstat(file))
+  )
+    throw Error();
+}
 const sameSocket = (a: Stat, b: Stat) =>
   a.isSocket() && b.isSocket() && a.dev === b.dev && a.ino === b.ino;
 async function socketLease(file: string, lost: () => void): Promise<() => Promise<void>> {
@@ -601,16 +619,19 @@ async function runInstalledImpl(run: typeof runProgram) {
   }
 }
 export declare const canary: typeof canaryImpl;
+export declare const checkPrivateEntryAcl: typeof checkNoAcl;
 export declare const runInstalled: typeof runInstalledImpl;
 export declare const openSystemSocket: typeof openSocket;
 export declare const createSocketConfiguration: typeof socketConfiguration;
 declare const exports: {
   canary: typeof canaryImpl;
+  checkPrivateEntryAcl: typeof checkNoAcl;
   runInstalled: typeof runInstalledImpl;
   openSystemSocket: typeof openSocket;
   createSocketConfiguration: typeof socketConfiguration;
 };
 exports.canary = canaryImpl;
+exports.checkPrivateEntryAcl = checkNoAcl;
 exports.runInstalled = runInstalledImpl;
 exports.openSystemSocket = openSocket;
 exports.createSocketConfiguration = socketConfiguration;

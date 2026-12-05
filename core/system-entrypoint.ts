@@ -1,4 +1,5 @@
 import type { createInstalledKernel } from './main.ts';
+import type { Stats } from 'node:fs';
 import type { DatabaseSync } from 'node:sqlite';
 
 type KernelOptions = Parameters<typeof createInstalledKernel>[0];
@@ -19,6 +20,8 @@ const { parseInstalledConfig } =
   require('./domain/installed-config.ts') as typeof import('./domain/installed-config.ts');
 const { parseLoginOrigin } =
   require('./adapters/browser/source-origin.ts') as typeof import('./adapters/browser/source-origin.ts');
+const { checkPrivateEntryAcl } =
+  require('./adapters/system/darwin.ts') as typeof import('./adapters/system/darwin.ts');
 const shaPattern = /^[a-f0-9]{40}$/;
 const maxDatabase = 1024 * 1024 * 1024;
 
@@ -47,7 +50,10 @@ function cleanEnvironment(env: NodeJS.ProcessEnv): boolean {
     ['HOME', 'PATH', 'TMPDIR', '__CF_USER_TEXT_ENCODING'].includes(key),
   );
 }
-async function readPrivateJson(file: string): Promise<unknown> {
+async function readPrivateJson(
+  file: string,
+  verify?: (stat: Stats) => Promise<void>,
+): Promise<unknown> {
   const handle = await fs.open(
     file,
     constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
@@ -70,6 +76,7 @@ async function readPrivateJson(file: string): Promise<unknown> {
       length += bytesRead;
     }
     if (length > 65536) throw Error();
+    if (verify) await verify(stat);
     return JSON.parse(bytes.subarray(0, length).toString('utf8'));
   } finally {
     await handle.close();
@@ -79,8 +86,13 @@ async function readLoginOrigin(data: string, sourceOrigin: string): Promise<stri
   try {
     const uid = process.getuid?.();
     if (uid === undefined) return;
-    await checkDirectory(data, uid);
-    const policy = await readPrivateJson(path.join(data, 'source-login.json'));
+    const directory = await checkDirectory(data, uid);
+    const file = path.join(data, 'source-login.json');
+    const policy = await readPrivateJson(file, async (stat) => {
+      if (process.platform !== 'darwin') return;
+      await checkPrivateEntryAcl(file, stat);
+      await checkPrivateEntryAcl(data, directory);
+    });
     if (
       !policy ||
       typeof policy !== 'object' ||
@@ -95,7 +107,7 @@ async function readLoginOrigin(data: string, sourceOrigin: string): Promise<stri
     return undefined;
   }
 }
-async function checkDirectory(dir: string, uid: number, privateMode = true): Promise<void> {
+async function checkDirectory(dir: string, uid: number, privateMode = true): Promise<Stats> {
   const stat = await fs.lstat(dir);
   if (
     !stat.isDirectory() ||
@@ -103,6 +115,7 @@ async function checkDirectory(dir: string, uid: number, privateMode = true): Pro
     (privateMode ? (stat.mode & 0o7777) !== 0o700 : (stat.mode & 0o7022) !== 0)
   )
     throw Error();
+  return stat;
 }
 function privateDatabase(stat: import('node:fs').Stats, uid: number): boolean {
   return stat.isFile() && stat.nlink === 1 && stat.uid === uid && (stat.mode & 0o7777) === 0o600;

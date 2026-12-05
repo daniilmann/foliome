@@ -382,22 +382,26 @@ async function createInstalled(options: Options) {
           });
           check();
           const localCollector = collector;
-          finishLogin = async () => {
-            const result = await localCollector.finishLoginObservation();
-            if (result === 'finished' && loginPolicy) {
-              check();
-              manualLogin = false;
-              // Check the current document after narrowing. The network guard also
-              // revokes on a later commit of a navigation already in flight.
-              await closeWithin(async () => {
-                const { frameTree } = await network.send('Page.getFrameTree');
-                if (httpsRequestOrigin(frameTree.frame.url) !== url.origin)
-                  throw new Error('session-unavailable');
-              });
-              check();
-            }
-            return result;
-          };
+          finishLogin = () =>
+            localCollector.finishLoginObservation(
+              loginPolicy &&
+                (async (document) => {
+                  check();
+                  manualLogin = false;
+                  const { frameTree } = await network.send('Page.getFrameTree');
+                  const frame = frameTree?.frame;
+                  if (
+                    frame?.id !== document.frameId ||
+                    frame.loaderId !== document.loaderId ||
+                    frame.url !== document.url
+                  )
+                    throw new Error('session-unavailable');
+                  const { root } = await network.send('DOM.getDocument', { depth: 0 });
+                  if (root?.nodeType !== 9 || root.backendNodeId !== document.backendNodeId)
+                    throw new Error('session-unavailable');
+                  check();
+                }),
+            );
           let navigationMethod = 'GET';
           type EventPage = { on(event: string, listener: (value: never) => void): unknown };
           const events = page as unknown as EventPage;
