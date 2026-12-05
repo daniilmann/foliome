@@ -1,0 +1,142 @@
+const assert: typeof import('node:assert/strict') = require('node:assert/strict');
+const test = require('node:test');
+const { chromium }: typeof import('playwright-core') = require('playwright-core');
+const { prepareDomCollector } =
+  require('../../core/adapters/browser/collect-dom.ts') as typeof import('../../core/adapters/browser/collect-dom.ts');
+
+type Binding = { name: string; payload: string; executionContextId: number };
+const origin = 'https://source.example';
+
+async function withDocuments(
+  run: (fixture: {
+    page: import('playwright-core').Page;
+    collector: Awaited<ReturnType<typeof prepareDomCollector>>;
+    events: { type: string; id: number; dropped: boolean }[];
+    dropLateCheckpoint(id: number): void;
+    flush(): Promise<void>;
+  }) => Promise<void>,
+) {
+  const browser = await chromium.launch({
+    channel: 'chrome',
+    headless: true,
+    chromiumSandbox: true,
+  });
+  try {
+    const context = await browser.newContext({ serviceWorkers: 'block' });
+    await context.route('**/*', (route) => {
+      const address = route.request().url();
+      if (address === `${origin}/first` || address === `${origin}/second`) {
+        return route.fulfill({
+          contentType: 'text/html',
+          body: '<!doctype html><title>Synthetic document</title><input type="password" aria-label="Synthetic input">',
+        });
+      }
+      return route.abort();
+    });
+    const page = await context.newPage();
+    const cdp = await context.newCDPSession(page);
+    const on = cdp.on.bind(cdp) as (event: string, listener: (...args: any[]) => void) => unknown;
+    const off = cdp.off.bind(cdp) as typeof on;
+    const events: { type: string; id: number; dropped: boolean }[] = [];
+    let oldDocument: number | undefined;
+    let bindingListener: ((event: Binding) => void) | undefined;
+    const proxy = {
+      send: (method: string, params?: Record<string, unknown>) =>
+        cdp.send(method as Parameters<typeof cdp.send>[0], params),
+      on(event: string, listener: (...args: any[]) => void) {
+        if (event !== 'Runtime.bindingCalled') return on(event, listener);
+        bindingListener = (message) => {
+          const type = JSON.parse(message.payload).type as string;
+          const dropped = message.executionContextId === oldDocument && type === 'checkpoint';
+          events.push({ type, id: message.executionContextId, dropped });
+          if (!dropped) listener(message);
+        };
+        return on(event, bindingListener);
+      },
+      off(event: string, listener: (...args: any[]) => void) {
+        return off(event, event === 'Runtime.bindingCalled' ? bindingListener! : listener);
+      },
+      detach: cdp.detach.bind(cdp),
+    };
+    const collector = await prepareDomCollector(proxy, { sourceHost: 'source.example' });
+    try {
+      await page.goto(`${origin}/first`);
+      const flush = async () => {
+        await cdp.send('Runtime.evaluate', { expression: '1' });
+      };
+      await flush();
+      await run({ page, collector, events, flush, dropLateCheckpoint: (id) => (oldDocument = id) });
+    } finally {
+      await collector.close();
+    }
+  } finally {
+    await browser.close();
+  }
+}
+
+for (const lifecycle of ['started', 'resumed'] as const) {
+  test(
+    `чистый документ ${lifecycle} допускает смену без завершающей отметки`,
+    { timeout: 30_000 },
+    async () => {
+      await withDocuments(async ({ page, collector, events, flush, dropLateCheckpoint }) => {
+        const started = events.find((event) => event.type === 'started');
+        assert.ok(started, 'initial document must report started');
+        if (lifecycle === 'resumed') {
+          await page.evaluate(() =>
+            dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true })),
+          );
+          await flush();
+          assert.ok(events.some((event) => event.id === started.id && event.type === 'resumed'));
+        }
+        assert.deepEqual(collector.loginObservations(), {
+          manualInputSeen: false,
+          hasKnownSecret: false,
+        });
+        dropLateCheckpoint(started.id);
+        await page.evaluate(() => dispatchEvent(new PageTransitionEvent('pagehide')));
+        await page.goto(`${origin}/second`);
+        assert.ok(
+          events.some((event) => event.id === started.id && event.dropped),
+          'old pagehide checkpoint must be dropped',
+        );
+        assert.ok(events.some((event) => event.type === 'started' && event.id !== started.id));
+        assert.doesNotThrow(
+          () => collector.eventAddress(`${origin}/second`),
+          'clean navigation must not overflow',
+        );
+        const firstEvents = events.filter((event) => event.id === started.id && !event.dropped);
+        const startedIndex = firstEvents.findIndex((event) => event.type === 'started');
+        assert.equal(firstEvents[startedIndex + 1]?.type, 'checkpoint');
+        if (lifecycle === 'resumed') {
+          const resumedIndex = firstEvents.findLastIndex((event) => event.type === 'resumed');
+          assert.equal(firstEvents[resumedIndex + 1]?.type, 'checkpoint');
+        }
+        await collector.checkpointLogin();
+        assert.equal(await collector.finishLoginObservation(), 'login-pending');
+        assert.equal(collector.loginObservations().manualInputSeen, false);
+      });
+    },
+  );
+}
+
+test(
+  'грязное наблюдение без завершающей отметки не допускает вход',
+  { timeout: 30_000 },
+  async () => {
+    await withDocuments(async ({ page, collector, events, flush, dropLateCheckpoint }) => {
+      const started = events.find((event) => event.type === 'started');
+      assert.ok(started);
+      await page.getByLabel('Synthetic input').fill('synthetic');
+      await flush();
+      assert.equal(collector.loginObservations().hasKnownSecret, true);
+      dropLateCheckpoint(started.id);
+      await page.evaluate(() => dispatchEvent(new PageTransitionEvent('pagehide')));
+      await page.goto(`${origin}/second`);
+      assert.ok(events.some((event) => event.id === started.id && event.dropped));
+      assert.throws(() => collector.eventAddress(`${origin}/second`), /internal/);
+      await assert.rejects(collector.checkpointLogin(), /internal/);
+      await assert.rejects(collector.finishLoginObservation(), /internal/);
+    });
+  },
+);
