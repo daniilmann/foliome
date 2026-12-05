@@ -143,8 +143,12 @@ async function createInstalled(options: Options) {
     }
   }
   let eligibleCall = false;
+  let successfulRead = false;
+  let progressGeneration = generation;
   function startLogSession(sessionId: string) {
     eligibleCall = false;
+    successfulRead = false;
+    progressGeneration = generation;
     // Protocol validation remains authoritative for identifiers from installation configuration.
     if (!/^[A-Za-z0-9_-]{1,128}$/.test(sessionId)) return;
     log.beginSession(sessionId);
@@ -197,8 +201,48 @@ async function createInstalled(options: Options) {
           const result = response as
             { error?: unknown; result?: { isError?: boolean } } | undefined;
           const ok = !!result?.result && !result.error && result.result.isError !== true;
-          if (ok) eligibleCall = true;
-          trace({ operation, outcome: ok ? 'ok' : 'refused' });
+          if (ok) {
+            if (progressGeneration !== token) {
+              eligibleCall = false;
+              successfulRead = false;
+              progressGeneration = token;
+            }
+            eligibleCall = true;
+            if (operation === 'readText') successfulRead = true;
+          }
+          const failure = result as
+            { error?: { code?: unknown }; result?: { content?: { text?: unknown }[] } } | undefined;
+          const allowed = [
+            'blocked',
+            'internal',
+            'protocol-unavailable',
+            'session-revoked',
+            'session-unavailable',
+            'stale',
+            'unsupported',
+            'blocked-payment',
+            'blocked-change',
+            'unclassified',
+            'secret-field',
+            'not-declared',
+            'limit',
+            'hidden',
+            'disabled',
+            'foreign-frame',
+            'ambiguous',
+            'not-found',
+          ] as const;
+          const denial = failure?.result?.content?.[0]?.text;
+          const reason =
+            allowed.find((code) => code === denial) ??
+            (failure?.error?.code === -32602
+              ? 'invalid-params'
+              : failure?.error?.code === -32601
+                ? 'method-not-found'
+                : failure?.error?.code === -32002
+                  ? 'not-initialized'
+                  : 'internal');
+          trace({ operation, outcome: ok ? 'ok' : 'refused', ...(!ok ? { reason } : {}) });
         }
         return response;
       };
@@ -456,8 +500,9 @@ async function createInstalled(options: Options) {
           check();
           trace({ operation: 'source-collector', outcome: 'ok' });
           const localCollector = collector;
-          finishLogin = () =>
-            localCollector
+          finishLogin = () => {
+            let policyMismatch = false;
+            return localCollector
               .finishLoginObservation(
                 loginPolicy &&
                   (async (document) => {
@@ -469,30 +514,34 @@ async function createInstalled(options: Options) {
                       frame?.id !== document.frameId ||
                       frame.loaderId !== document.loaderId ||
                       frame.url !== document.url
-                    )
+                    ) {
+                      policyMismatch = true;
                       throw new Error('session-unavailable');
+                    }
                     const { root } = await network.send('DOM.getDocument', { depth: 0 });
-                    if (root?.nodeType !== 9 || root.backendNodeId !== document.backendNodeId)
+                    if (root?.nodeType !== 9 || root.backendNodeId !== document.backendNodeId) {
+                      policyMismatch = true;
                       throw new Error('session-unavailable');
+                    }
                     check();
                   }),
                 (code) => {
-                  const operation =
-                    code === 'login-document-check'
-                      ? 'login-document'
-                      : code === 'login-structure-check'
-                        ? 'login-structure'
-                        : code === 'login-snapshot-check'
-                          ? 'login-snapshot'
-                          : code === 'login-policy-check'
-                            ? 'login-policy'
-                            : undefined;
-                  if (operation && !closed && generation === token)
-                    trace({
-                      operation,
-                      outcome: 'failed',
-                    });
                   recordFailure(code);
+                },
+                (event) => {
+                  if (!closed && generation === token)
+                    trace({
+                      operation: event.operation,
+                      outcome: event.outcome,
+                      ...(event.reason
+                        ? {
+                            reason:
+                              policyMismatch && event.operation === 'login-policy'
+                                ? 'frame-mismatch'
+                                : event.reason,
+                          }
+                        : {}),
+                    });
                 },
               )
               .catch(() => {
@@ -504,6 +553,7 @@ async function createInstalled(options: Options) {
                 recordFailure('login-observation-failed');
                 throw new Error('internal');
               });
+          };
           let navigationMethod = 'GET';
           type EventPage = { on(event: string, listener: (value: never) => void): unknown };
           const events = page as unknown as EventPage;
@@ -803,13 +853,19 @@ async function createInstalled(options: Options) {
                 if (worker !== started || closed || token !== generation) return;
                 const valid =
                   typeof code === 'number' && Number.isInteger(code) && code >= 0 && code <= 255;
-                const failed = code !== 0 || !eligibleCall;
+                const read = progressGeneration === token && successfulRead;
+                const called = progressGeneration === token && eligibleCall;
+                const failed = code !== 0 || !read;
                 trace(
                   {
                     operation: 'worker-exit',
                     outcome: failed ? 'failed' : 'closed',
                     ...(valid ? { exitCode: code } : {}),
-                    ...(code !== 0 ? { reason: valid ? 'nonzero-exit' : 'exit-unknown' } : {}),
+                    ...(code !== 0
+                      ? { reason: valid ? 'nonzero-exit' : 'exit-unknown' }
+                      : !read
+                        ? { reason: called ? 'exit-before-read' : 'exit-before-call' }
+                        : {}),
                   },
                   failed,
                 );

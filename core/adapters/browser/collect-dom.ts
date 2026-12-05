@@ -1,3 +1,4 @@
+import type { Trace } from '../preparation-trace.ts';
 import type { PreparationFailure } from '../preparation-failure.ts';
 import type { ActionFacts } from '../../domain/action-verdict.ts';
 import type { ExpectedDocument } from './login-snapshot.ts';
@@ -866,9 +867,12 @@ function observationScript(origin: string, loginOrigin?: string): string {
 }
 const deadline = 5000;
 class NavigationError extends Error {}
-function bounded<T>(operation: () => Promise<T>): Promise<T> {
+function bounded<T>(operation: () => Promise<T>, onTimeout?: () => void): Promise<T> {
   return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error('internal')), deadline);
+    const timer = setTimeout(() => {
+      onTimeout?.();
+      reject(new Error('internal'));
+    }, deadline);
     Promise.resolve()
       .then(operation)
       .then(
@@ -2016,28 +2020,65 @@ async function prepare(
       finish: boolean,
       finalize?: FinalizeLogin,
       report?: (code: PreparationFailure) => void,
+      trace?: (event: Trace) => void,
     ): Promise<'finished' | 'login-pending' | undefined> {
       if (loginOrigin && frameOrigins.get(mainFrameId) === loginOrigin)
         return finish ? 'login-pending' : undefined;
       let phase: PreparationFailure = 'login-document-check';
+      let reason: Trace['reason'] = 'transport';
+      let operation: Trace['operation'] = 'login-document';
+      let traceOpen = true;
+      const emit = (outcome: Trace['outcome'], why?: Trace['reason']) => {
+        if (!finish || !traceOpen) return;
+        try {
+          trace?.({
+            level: 'debug',
+            code: 'preparation-trace',
+            operation,
+            outcome,
+            ...(why ? { reason: why } : {}),
+          });
+        } catch {
+          /* Diagnostics cannot affect refusal. */
+        }
+      };
+      const stage = (next: Trace['operation']) => {
+        emit('ok');
+        operation = next;
+        reason = 'transport';
+        emit('start');
+      };
+      const fail: (why: Trace['reason']) => never = (why) => {
+        reason = why;
+        throw new Error();
+      };
+      const loginBounded = <T>(work: () => Promise<T>) =>
+        bounded(work, () => {
+          reason = 'timeout';
+        });
+      emit('start');
       const manualAtConfirmation = manualInputSeen;
       const revisionAtConfirmation = frameRevision;
       try {
-        return await bounded(async () => {
+        return await loginBounded(async () => {
           const response = await cdp.send('Page.getFrameTree');
-          if (!record(response)) throw new Error();
+          if (!record(response)) fail('frame-mismatch');
           const includeLoader = finish && loginOrigin !== undefined;
+          reason = 'frame-mismatch';
           const initial = tree(response.frameTree, includeLoader);
+          reason = 'transport';
           if (
             !closed &&
             loginOrigin &&
             initial.frame.id === mainFrameId &&
             httpsRequestOrigin(initial.frame.url) === loginOrigin
-          )
+          ) {
+            emit('ok');
             return finish ? 'login-pending' : undefined;
+          }
           if (!finish && initial.frame.url === 'about:blank' && !loginDocuments.size) return;
           if (!trustedPage(initial.frame.url) || new URL(initial.frame.url).origin !== sourceOrigin)
-            throw new Error();
+            fail('unexpected-origin');
           let count = 0;
           let activeLogin = false;
           const visited = new Map<number, { context: NamedContext; url: string }>();
@@ -2048,7 +2089,7 @@ async function prepare(
             method: 'checkpoint' | 'loginActive' | 'prepareFinish' | 'finishHistory',
             argument?: number | [number, string][],
           ): Promise<boolean> {
-            if (closed || overflow) throw new Error();
+            if (closed || overflow) fail('stale-document');
             const args = argument === undefined ? '' : JSON.stringify(argument);
             const checked = await cdp.send('Runtime.evaluate', {
               expression: `location.href === ${JSON.stringify(url)} ? globalThis.__foliomeLogin?.${method}(${args}) : null`,
@@ -2061,19 +2102,20 @@ async function prepare(
               !record(checked.result) ||
               typeof checked.result.value !== 'boolean'
             )
-              throw new Error();
+              fail('evaluation');
             return checked.result.value;
           }
 
           const frameParents = new Map<string, string | null>();
           const verify = async (frame: FrameTree, parent: string | null): Promise<void> => {
-            if (closed || overflow || ++count > 256) throw new Error();
+            if (closed || overflow) fail('stale-document');
+            if (++count > 256) fail('structure-limit');
             const url = new URL(frame.frame.url);
             if (url.protocol !== 'https:' || url.origin !== sourceOrigin) return;
             const entries = [...contexts].filter(
               ([id, known]) => known.frameId === frame.frame.id && loginDocuments.has(id),
             );
-            if (entries.length !== 1) throw new Error();
+            if (entries.length !== 1) fail('missing-context');
             const [contextId, context] = entries[0];
             const observed = await checkDocument(
               contextId,
@@ -2081,9 +2123,9 @@ async function prepare(
               finish ? 'loginActive' : 'checkpoint',
             );
             if (finish) activeLogin ||= observed;
-            else if (!observed) throw new Error();
+            else if (!observed) fail('stale-document');
             visited.set(contextId, { context, url: url.href });
-            if (frameParents.has(frame.frame.id)) throw new Error();
+            if (frameParents.has(frame.frame.id)) fail('frame-mismatch');
             frameParents.set(frame.frame.id, parent);
             for (const child of frame.childFrames ?? []) await verify(child, frame.frame.id);
           };
@@ -2092,7 +2134,7 @@ async function prepare(
           async function checkShadows(expected?: ReadonlyMap<string, ExpectedDocument>) {
             if (closed || overflow) throw new Error();
             const dom = await cdp.send('DOM.getDocument', { depth: -1, pierce: true });
-            if (!record(dom) || !record(dom.root)) throw new Error();
+            if (!record(dom) || !record(dom.root)) fail('coverage-invalid');
             // A backend ID is useful only in the same document generation as the scan.
             function coverage(frameId: string, document: unknown) {
               const entry = expected?.get(frameId);
@@ -2116,14 +2158,15 @@ async function prepare(
             let nodes = 0;
             while (pending.length) {
               const { node, frameId, document, parentId } = pending.pop()!;
-              if (!record(node) || ++nodes > 20000 || node.shadowRootType === 'closed')
-                throw new Error();
+              if (!record(node)) fail('coverage-invalid');
+              if (++nodes > 20000) fail('structure-limit');
+              if (node.shadowRootType === 'closed') fail('closed-shadow');
               const id = positiveId(node.backendNodeId) ? node.backendNodeId : null;
               const openHost =
                 Array.isArray(node.shadowRoots) &&
                 node.shadowRoots.some((root) => record(root) && root.shadowRootType === 'open');
               if (document && id !== null && node.nodeType === 1) {
-                if (document.coveredNodes.has(id)) throw new Error();
+                if (document.coveredNodes.has(id)) fail('coverage-invalid');
                 document.coveredNodes.set(id, { parentId, openHost });
               }
               for (const child of Array.isArray(node.children) ? node.children : [])
@@ -2164,33 +2207,44 @@ async function prepare(
                   (finalized && loginDocuments.get(id)?.checked !== true),
               )
             )
-              throw new Error();
+              fail('stale-document');
           }
 
           async function checkDocuments(finalized = false) {
             const check = await cdp.send('Page.getFrameTree');
+            reason = 'frame-mismatch';
             if (
               !record(check) ||
               JSON.stringify(tree(check.frameTree, includeLoader)) !== JSON.stringify(initial)
             )
-              throw new Error();
+              fail('frame-mismatch');
+            reason = 'transport';
             assertDocumentsCurrent(finalized);
           }
 
           phase = 'login-structure-check';
+          stage('login-structure');
           await checkShadows();
           await checkDocuments();
           if (!finish) return;
-          if (activeLogin || !manualAtConfirmation) return 'login-pending';
+          if (activeLogin || !manualAtConfirmation) {
+            emit('ok');
+            return 'login-pending';
+          }
           const identifier = scriptId;
-          if (!identifier) throw new Error();
+          if (!identifier) fail('missing-context');
           const expected = new Map<string, ExpectedDocument>();
           for (const [id, { url, context }] of visited) {
-            if (!(await checkDocument(id, url, 'prepareFinish', id))) throw new Error();
+            if (!(await checkDocument(id, url, 'prepareFinish', id))) fail('stale-document');
             const parent = frameParents.get(context.frameId);
-            if (parent === undefined) throw new Error();
+            if (parent === undefined) fail('frame-mismatch');
             const backendNodeId = await loginDocumentBackendId(cdp, id);
-            expected.set(context.frameId, { url, parent, backendNodeId, coveredNodes: new Map() });
+            expected.set(context.frameId, {
+              url,
+              parent,
+              backendNodeId,
+              coveredNodes: new Map(),
+            });
           }
           await checkShadows(expected);
           await checkDocuments(true);
@@ -2205,26 +2259,31 @@ async function prepare(
               [...visited].map(([id, { url }]) => [id, url]),
             ))
           )
-            throw new Error();
+            fail('stale-document');
           assertDocumentsCurrent(true);
           phase = 'login-snapshot-check';
+          stage('login-snapshot');
           const snapshot = await cdp.send('DOMSnapshot.captureSnapshot', {
             computedStyles: loginSnapshotStyles,
           });
           assertDocumentsCurrent(true);
-          if (fieldRevision !== fieldsAtCheckpoint) throw new Error();
+          if (fieldRevision !== fieldsAtCheckpoint) fail('stale-document');
+          reason = 'snapshot-invalid';
           assertLoginSnapshot(snapshot, expected, initial.frame.id, sourceOrigin, remember);
-          if (overflow) throw new Error();
+          reason = 'transport';
+          if (overflow) fail('stale-document');
           if (includeLoader) {
             phase = 'login-policy-check';
+            stage('login-policy');
             const { id: frameId, url, loaderId } = initial.frame;
             const document = expected.get(frameId);
-            if (frameId !== mainFrameId || !loaderId || !document) throw new Error();
+            if (frameId !== mainFrameId || !loaderId || !document) fail('frame-mismatch');
             // Keep observing while the installed adapter narrows the browser policy.
             await finalize?.({ frameId, loaderId, url, backendNodeId: document.backendNodeId });
             await checkDocuments(true);
-            if (fieldRevision !== fieldsAtCheckpoint) throw new Error();
+            if (fieldRevision !== fieldsAtCheckpoint) fail('stale-document');
           }
+          emit('ok');
           observationFinished = true;
           removeListeners();
           loginDocuments.clear();
@@ -2262,6 +2321,8 @@ async function prepare(
         } catch {
           // Diagnostics must not change the refusal.
         }
+        emit('failed', reason);
+        traceOpen = false;
         throw new Error('internal');
       }
     }
@@ -2287,10 +2348,30 @@ async function prepare(
       async finishLoginObservation(
         finalize?: FinalizeLogin,
         report?: (code: PreparationFailure) => void,
+        trace?: (event: Trace) => void,
       ): Promise<'finished' | 'login-pending'> {
-        if (closed || overflow || observationFinished) throw new Error('internal');
-        const observed = await verifyLogin(true, finalize, report);
-        if (closed || overflow) throw new Error('internal');
+        const refuse = () => {
+          try {
+            report?.('login-document-check');
+          } catch {
+            /* Diagnostics cannot affect refusal. */
+          }
+          try {
+            trace?.({
+              level: 'debug',
+              code: 'preparation-trace',
+              operation: 'login-document',
+              outcome: 'failed',
+              reason: closed ? 'session-closed' : 'stale-document',
+            });
+          } catch {
+            /* Diagnostics cannot affect refusal. */
+          }
+          throw new Error('internal');
+        };
+        if (closed || overflow || observationFinished) refuse();
+        const observed = await verifyLogin(true, finalize, report, trace);
+        if (closed || overflow) refuse();
         if (observed === undefined) throw new Error('internal');
         return observed;
       },

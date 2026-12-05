@@ -37,13 +37,16 @@ type Child = {
 const deadlineMs = 5000;
 const boundaryError = () => new Error('source-network');
 
-async function timed<T>(work: Promise<T>): Promise<T> {
+async function timed<T>(work: Promise<T>, onTimeout?: () => void): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     return await Promise.race([
       work,
       new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(boundaryError()), deadlineMs);
+        timer = setTimeout(() => {
+          onTimeout?.();
+          reject(boundaryError());
+        }, deadlineMs);
       }),
     ]);
   } finally {
@@ -51,23 +54,36 @@ async function timed<T>(work: Promise<T>): Promise<T> {
   }
 }
 
-function childSession(parent: Send, sessionId: string) {
+function childSession(parent: Send, sessionId: string, detail: (reason: Trace['reason']) => void) {
   const pending = new Map<number, Pending>();
   const listeners = new Map<string, (value: never) => void>();
   let serial = 0;
   let closed = false;
   const send: Send = async (method, params) => {
-    if (closed) throw boundaryError();
+    if (closed) {
+      detail('session-closed');
+      throw boundaryError();
+    }
     const id = ++serial;
     try {
       return await timed(
         new Promise((resolve, reject) => {
-          pending.set(id, { resolve, reject: () => reject(boundaryError()) });
+          pending.set(id, {
+            resolve,
+            reject: () => {
+              detail(closed ? 'session-closed' : 'transport');
+              reject(boundaryError());
+            },
+          });
           void parent('Target.sendMessageToTarget', {
             sessionId,
             message: JSON.stringify({ id, method, params }),
-          }).catch(() => reject(boundaryError()));
+          }).catch(() => {
+            detail('transport');
+            reject(boundaryError());
+          });
         }),
+        () => detail('timeout'),
       );
     } finally {
       pending.delete(id);
@@ -135,10 +151,17 @@ async function protect(
   const rootOn: Listen = (event, listener) => session.on(event, listener);
   const { frameTree } = await timed(session.send('Page.getFrameTree'));
   const rootId = frameTree?.frame?.id;
-  if (!rootId || frameTree.frame.url !== 'about:blank' || frameTree.childFrames?.length)
+  if (!rootId || frameTree.frame.url !== 'about:blank' || frameTree.childFrames?.length) {
+    emit('source-frame', 'refused', 'frame-mismatch');
     throw boundaryError();
+  }
 
-  async function guard(send: Send, on: Listen, frameId: string | undefined) {
+  async function guard(
+    send: Send,
+    on: Listen,
+    frameId: string | undefined,
+    setup?: (reason: Trace['reason']) => void,
+  ) {
     const children = new Map<string, Child>();
     const descendants = new Set<string>();
     if (frameId) {
@@ -194,10 +217,14 @@ async function protect(
       try {
         children.get(sessionId)?.receive(message);
       } catch {
-        if (active()) revoke('source-target-message');
+        if (active()) {
+          emit('source-child', 'failed', 'message-invalid');
+          revoke('source-target-message');
+        }
       }
     });
     on('Target.detachedFromTarget', ({ sessionId }) => {
+      if (children.has(sessionId)) emit('source-child', 'closed', 'session-closed');
       children.get(sessionId)?.close();
       children.delete(sessionId);
     });
@@ -217,27 +244,41 @@ async function protect(
         revoke('source-target-unsupported');
         return;
       }
-      const child = childSession(send, sessionId);
+      let detail: Trace['reason'];
+      const child = childSession(send, sessionId, (reason) => {
+        detail = reason;
+      });
       children.set(sessionId, child);
       void (async () => {
-        await guard(child.send, child.on, isFrame ? targetInfo.targetId : undefined);
-        if (active() && waitingForDebugger) await child.send('Runtime.runIfWaitingForDebugger');
+        await guard(child.send, child.on, isFrame ? targetInfo.targetId : undefined, (reason) => {
+          detail = reason;
+          emit('source-child', 'start', reason);
+        });
+        if (active() && waitingForDebugger) {
+          detail = 'setup-resume';
+          emit('source-child', 'start', detail);
+          await child.send('Runtime.runIfWaitingForDebugger');
+        }
       })().catch(() => {
         if (active() && children.get(sessionId) === child) {
-          emit('source-child', 'failed', 'setup');
+          emit('source-child', 'failed', detail ?? 'setup');
           revoke('source-target-setup');
         }
       });
     });
     if (frameId) {
+      setup?.('setup-page');
       await timed(send('Page.enable'));
+      setup?.('setup-bypass');
       await timed(send('Network.setBypassServiceWorker', { bypass: true }));
       // Chrome exposes a dedicated worker's requests through the owning frame's Fetch domain.
+      setup?.('setup-fetch');
       await timed(
         send('Fetch.enable', { patterns: [{ urlPattern: '*', requestStage: 'Request' }] }),
       );
     }
     // Related targets can have separate loaders. Attach and install the guard before resuming them.
+    setup?.('setup-attach');
     await timed(
       send('Target.setAutoAttach', {
         autoAttach: true,
