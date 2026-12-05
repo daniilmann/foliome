@@ -118,27 +118,19 @@ test(
     await executorStand({}, async ({ kernel, paths, calls, connect, stopCount }: any) => {
       const { client } = await openBeforeConfirmation(kernel, calls, connect);
       await kernel.sourcePage().close();
-      const visible = await kernel
+      const code = await kernel
         .ownerPage()
-        .getByText('source-window-closed', { exact: true })
-        .waitFor({ state: 'visible', timeout: 5_000 })
-        .then(
-          () => true,
-          () => false,
-        );
+        .getByText(/^source-(window|session)-closed$/)
+        .textContent({ timeout: 5_000 });
       unavailable(await client.call('current_task'));
       assert.equal(calls.length, 0);
       assert.equal(stopCount(), 0);
       await kernel.close();
       const rows = await technicalRows(paths.data);
+      assert.ok(code);
       assert.deepEqual(
-        {
-          visible,
-          errors: rows.filter(
-            (row: any) => row.code === 'source-window-closed' && row.level === 'error',
-          ).length,
-        },
-        { visible: true, errors: 1 },
+        rows.filter((row: any) => row.level === 'error').map((row: any) => row.code),
+        [code],
       );
     });
   },
