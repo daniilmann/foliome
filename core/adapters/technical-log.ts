@@ -1,4 +1,5 @@
 import type { PreparationFailure } from './preparation-failure.ts';
+import type { Trace } from './preparation-trace.ts';
 import type { Stats } from 'node:fs';
 
 const { constants } = require('node:fs') as typeof import('node:fs');
@@ -8,10 +9,14 @@ const path = require('node:path') as typeof import('node:path');
 const { failureCodes } =
   require('./preparation-failure.ts') as typeof import('./preparation-failure.ts');
 
+const { validatePreparationTrace } =
+  require('./preparation-trace.ts') as typeof import('./preparation-trace.ts');
+
 const levels = Object.freeze(['error', 'warn', 'info', 'debug'] as const);
 export type TechnicalLogLevel = (typeof levels)[number];
 type BrowserKind = 'main-frame-navigation' | 'non-get-request';
 type Event =
+  | Trace
   | Readonly<{
       level: 'error';
       code: 'protocol-unavailable' | 'action-denial-limit' | PreparationFailure;
@@ -71,6 +76,7 @@ function checked(value: Event): Event {
   const fields = Object.getOwnPropertyDescriptors(value as object);
   const level: unknown = fields.level?.value;
   const code: unknown = fields.code?.value;
+  if (code === 'preparation-trace') return validatePreparationTrace(value) ?? invalid();
   const browser = level === 'debug' && code === 'browser-event';
   for (const key of Reflect.ownKeys(fields)) {
     if (

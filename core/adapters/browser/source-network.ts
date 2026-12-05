@@ -1,3 +1,4 @@
+import type { Trace } from '../preparation-trace.ts';
 import type { PreparationFailure } from '../preparation-failure.ts';
 import type { CDPSession } from 'playwright-core';
 import type { LoginPolicy } from './source-origin.ts';
@@ -109,7 +110,26 @@ async function protect(
   active: () => boolean,
   revoke: (reason: PreparationFailure) => void,
   login?: LoginPolicy,
+  trace?: (event: Trace) => void,
 ): Promise<void> {
+  const emit = (
+    operation: Trace['operation'],
+    outcome: Trace['outcome'],
+    reason?: Trace['reason'],
+  ) => {
+    if (!active()) return;
+    try {
+      trace?.({
+        level: 'debug',
+        code: 'preparation-trace',
+        operation,
+        outcome,
+        ...(reason ? { reason } : {}),
+      });
+    } catch {
+      /* Diagnostics cannot affect the guard. */
+    }
+  };
   const policy = login && parseLoginOrigin(login.authOrigin, origin) ? login : undefined;
   const rootSend: Send = session.send.bind(session);
   const rootOn: Listen = (event, listener) => session.on(event, listener);
@@ -135,8 +155,14 @@ async function protect(
             frameId === rootId &&
             !policy.manualLoginActive() &&
             httpsRequestOrigin(frame.url) !== origin)
-        )
+        ) {
+          emit(
+            'source-frame',
+            'refused',
+            frame.id !== frameId ? 'frame-mismatch' : 'unexpected-origin',
+          );
           revoke('source-frame-changed');
+        }
       });
     }
     on('Fetch.requestPaused', (event) => {
@@ -179,6 +205,15 @@ async function protect(
       if (!active()) return;
       const isFrame = targetInfo.type === 'iframe';
       if (!isFrame && targetInfo.type !== 'worker') {
+        const reason =
+          targetInfo.type === 'shared_worker'
+            ? 'target-shared-worker'
+            : targetInfo.type === 'service_worker'
+              ? 'target-service-worker'
+              : targetInfo.type === 'page'
+                ? 'target-page'
+                : 'target-other';
+        emit('source-child', 'refused', reason);
         revoke('source-target-unsupported');
         return;
       }
@@ -188,7 +223,10 @@ async function protect(
         await guard(child.send, child.on, isFrame ? targetInfo.targetId : undefined);
         if (active() && waitingForDebugger) await child.send('Runtime.runIfWaitingForDebugger');
       })().catch(() => {
-        if (active() && children.get(sessionId) === child) revoke('source-target-setup');
+        if (active() && children.get(sessionId) === child) {
+          emit('source-child', 'failed', 'setup');
+          revoke('source-target-setup');
+        }
       });
     });
     if (frameId) {
@@ -209,7 +247,10 @@ async function protect(
     );
   }
   session.on('close', () => {
-    if (active()) revoke('source-session-closed');
+    if (active()) {
+      emit('source-session', 'closed', 'session-closed');
+      revoke('source-session-closed');
+    }
   });
   await guard(rootSend, rootOn, rootId);
 }

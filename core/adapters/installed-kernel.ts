@@ -1,3 +1,4 @@
+import type { Trace } from './preparation-trace.ts';
 import type { PreparationFailure } from './preparation-failure.ts';
 import type { Socket } from 'node:net';
 import type { createPreparationRuntime } from '../main.ts';
@@ -134,7 +135,16 @@ async function createInstalled(options: Options) {
       else runtime?.recordLogUnavailable(sessionId, code);
     },
   });
+  function trace(event: Omit<Trace, 'level' | 'code'>, terminal = false) {
+    try {
+      log.write({ level: terminal ? 'error' : 'debug', code: 'preparation-trace', ...event });
+    } catch {
+      /* Diagnostics cannot change the operation. */
+    }
+  }
+  let eligibleCall = false;
   function startLogSession(sessionId: string) {
+    eligibleCall = false;
     // Protocol validation remains authoritative for identifiers from installation configuration.
     if (!/^[A-Za-z0-9_-]{1,128}$/.test(sessionId)) return;
     log.beginSession(sessionId);
@@ -173,7 +183,26 @@ async function createInstalled(options: Options) {
       }
       log.write({ level: 'warn', code: 'channel-denied' });
     },
-    createHandler: () => runtime!.createHandler(),
+    createHandler: () => {
+      const token = generation;
+      const handler = runtime!.createHandler();
+      if (!closed && token === generation) trace({ operation: 'channel-open', outcome: 'ok' });
+      return async (request) => {
+        const name = request.method === 'tools/call' ? request.params?.name : undefined;
+        const operation =
+          name === 'current_task' || name === 'snapshot' || name === 'readText' ? name : undefined;
+        if (operation && !closed && token === generation) trace({ operation, outcome: 'start' });
+        const response = await handler(request);
+        if (operation && !closed && token === generation) {
+          const result = response as
+            { error?: unknown; result?: { isError?: boolean } } | undefined;
+          const ok = !!result?.result && !result.error && result.result.isError !== true;
+          if (ok) eligibleCall = true;
+          trace({ operation, outcome: ok ? 'ok' : 'refused' });
+        }
+        return response;
+      };
+    },
   });
   server.on('connection', (socket: Socket) => {
     sockets.add(socket);
@@ -315,12 +344,22 @@ async function createInstalled(options: Options) {
         const check = () => {
           if (closed || generation !== token) throw new Error('session-unavailable');
         };
+        let openingStage: Trace['operation'] = 'source-chrome';
         try {
+          trace({ operation: 'source-chrome', outcome: 'start' });
           sourceBrowser = await options.launchChrome();
+          if (generation === token && !closed) trace({ operation: 'source-chrome', outcome: 'ok' });
           check();
+          openingStage = 'source-context';
+          trace({ operation: 'source-context', outcome: 'start' });
           sourceContext = await sourceBrowser.newContext({ serviceWorkers: 'block' });
+          if (generation === token && !closed)
+            trace({ operation: 'source-context', outcome: 'ok' });
           check();
+          openingStage = 'source-page';
+          trace({ operation: 'source-page', outcome: 'start' });
           sourcePage = await sourceContext.newPage();
+          if (generation === token && !closed) trace({ operation: 'source-page', outcome: 'ok' });
           check();
           const page = sourcePage;
           const record = runtime!.bindBrowserEvents();
@@ -385,22 +424,37 @@ async function createInstalled(options: Options) {
           check();
           const network: Parameters<typeof protectSourceNetwork>[0] =
             await sourceContext.newCDPSession(page);
+          openingStage = 'source-network';
+          trace({ operation: 'source-network', outcome: 'start' });
           await protectSourceNetwork(
             network,
             url.origin,
             () => !closed && generation === token,
             revokeSource,
             loginPolicy,
+            (event) => {
+              if (!closed && generation === token) {
+                try {
+                  log.write(event);
+                } catch {
+                  /* Diagnostic only. */
+                }
+              }
+            },
           );
           check();
+          trace({ operation: 'source-network', outcome: 'ok' });
           cdp = await sourceContext.newCDPSession(page);
           check();
+          openingStage = 'source-collector';
+          trace({ operation: 'source-collector', outcome: 'start' });
           collector = await prepare(cdp, {
             sourceHost: url.hostname,
             sourceOrigin: url.origin,
             loginOrigin,
           });
           check();
+          trace({ operation: 'source-collector', outcome: 'ok' });
           const localCollector = collector;
           finishLogin = () =>
             localCollector
@@ -422,9 +476,31 @@ async function createInstalled(options: Options) {
                       throw new Error('session-unavailable');
                     check();
                   }),
-                recordFailure,
+                (code) => {
+                  const operation =
+                    code === 'login-document-check'
+                      ? 'login-document'
+                      : code === 'login-structure-check'
+                        ? 'login-structure'
+                        : code === 'login-snapshot-check'
+                          ? 'login-snapshot'
+                          : code === 'login-policy-check'
+                            ? 'login-policy'
+                            : undefined;
+                  if (operation && !closed && generation === token)
+                    trace({
+                      operation,
+                      outcome: 'failed',
+                    });
+                  recordFailure(code);
+                },
               )
               .catch(() => {
+                if (!closed && generation === token)
+                  trace(
+                    { operation: 'login-confirmation', outcome: 'failed', reason: 'internal' },
+                    true,
+                  );
                 recordFailure('login-observation-failed');
                 throw new Error('internal');
               });
@@ -484,10 +560,58 @@ async function createInstalled(options: Options) {
             }
             if (method !== 'GET') write('non-get-request', method, request.url());
           }) as (value: never) => void);
+          openingStage = 'source-navigation';
+          trace({ operation: 'source-navigation', outcome: 'start' });
+          events.on('response', ((response: {
+            request(): { isNavigationRequest(): boolean; frame(): unknown };
+            status(): number;
+          }) => {
+            if (closed || generation !== token) return;
+            try {
+              const request = response.request();
+              if (!request.isNavigationRequest() || request.frame() !== page.mainFrame()) return;
+              const status = response.status();
+              const reason =
+                status >= 100 && status < 200
+                  ? 'http-1xx'
+                  : status >= 200 && status < 300
+                    ? 'http-2xx'
+                    : status >= 300 && status < 400
+                      ? 'http-3xx'
+                      : status >= 400 && status < 500
+                        ? 'http-4xx'
+                        : status >= 500 && status < 600
+                          ? 'http-5xx'
+                          : 'http-other';
+              trace({ operation: 'source-response', outcome: 'ok', reason });
+            } catch {
+              /* Frame or response is no longer available. */
+            }
+          }) as (value: never) => void);
+          events.on('requestfailed', ((request: {
+            isNavigationRequest(): boolean;
+            frame(): unknown;
+          }) => {
+            if (closed || generation !== token) return;
+            try {
+              if (request.isNavigationRequest() && request.frame() === page.mainFrame())
+                trace({
+                  operation: 'source-response',
+                  outcome: 'failed',
+                  reason: 'request-failed',
+                });
+            } catch {
+              /* Frame is no longer available. */
+            }
+          }) as (value: never) => void);
           await page.goto(url.href);
           check();
+          trace({ operation: 'source-navigation', outcome: 'ok' });
         } catch (error) {
-          if (generation === token) await closeSource();
+          if (generation === token) {
+            trace({ operation: openingStage, outcome: 'failed', reason: 'internal' }, true);
+            await closeSource();
+          }
           throw error;
         }
       },
@@ -561,35 +685,94 @@ async function createInstalled(options: Options) {
       async onLoginComplete(sessionId) {
         const token = generation;
         if (closed) return false;
-        const result = await runtime!.confirmLogin(sessionId);
+        trace({ operation: 'login-confirmation', outcome: 'start' });
+        let result: 'confirmed' | 'login-pending' | 'refused';
+        try {
+          result = await runtime!.confirmLogin(sessionId);
+        } catch (error) {
+          if (!closed && token === generation)
+            trace({ operation: 'login-confirmation', outcome: 'failed', reason: 'internal' }, true);
+          throw error;
+        }
+        if (!closed && token === generation)
+          trace({
+            operation: 'login-confirmation',
+            outcome:
+              result === 'confirmed' ? 'ok' : result === 'login-pending' ? 'pending' : 'refused',
+          });
         if (closed || token !== generation || result === 'refused') return false;
         if (result === 'login-pending') return result;
         workers++;
         void (async () => {
           let observation: Observation | undefined;
           try {
+            trace({ operation: 'boundary-observation', outcome: 'start' });
             observation = await options.observeMacOS(options.paths);
+            if (!closed && token === generation)
+              trace({ operation: 'boundary-observation', outcome: 'ok' });
           } catch {
-            /* Fail closed. */
+            if (!closed && token === generation)
+              trace({
+                operation: 'boundary-observation',
+                outcome: 'failed',
+                reason: 'unavailable',
+              });
           }
           const result = await startExecutor(
             {
-              permissions: async () =>
-                !!observation &&
-                (['home', 'app', 'data', 'channel', 'socket'] as const).every(
-                  (key) => observation!.permissions?.[key] === true,
-                ),
-              adminGroup: async () =>
-                !!observation &&
-                options.ownerName !== 'root' &&
-                observation.adminMembers?.length === 2 &&
-                new Set(observation.adminMembers).size === 2 &&
-                observation.adminMembers.includes('root') &&
-                observation.adminMembers.includes(options.ownerName),
-              pfCanary: async () => observation?.canary ?? '',
+              permissions: async () => {
+                let valid = !!observation;
+                for (const key of ['home', 'app', 'data', 'channel', 'socket'] as const) {
+                  const ok = observation?.permissions?.[key] === true;
+                  if (!closed && token === generation)
+                    trace({
+                      operation: `boundary-${key}`,
+                      outcome: ok ? 'ok' : 'refused',
+                      ...(!observation ? { reason: 'unavailable' } : {}),
+                    });
+                  valid &&= ok;
+                }
+                return valid;
+              },
+              adminGroup: async () => {
+                const ok =
+                  !!observation &&
+                  options.ownerName !== 'root' &&
+                  observation.adminMembers?.length === 2 &&
+                  new Set(observation.adminMembers).size === 2 &&
+                  observation.adminMembers.includes('root') &&
+                  observation.adminMembers.includes(options.ownerName);
+                if (!closed && token === generation)
+                  trace({ operation: 'boundary-admin', outcome: ok ? 'ok' : 'refused' });
+                return ok;
+              },
+              pfCanary: async () => {
+                const value = observation?.canary ?? '';
+                if (!closed && token === generation)
+                  trace({
+                    operation: 'boundary-pf',
+                    outcome: value === 'refused' ? 'ok' : 'refused',
+                    reason:
+                      value === 'busy' ? 'busy' : value === 'refused' ? 'refused' : 'unavailable',
+                  });
+                return value;
+              },
               run: async (...args) => {
                 if (closed || token !== generation) throw new Error('revoked');
-                return options.runProcess(...args);
+                trace({ operation: 'worker-launch', outcome: 'start' });
+                try {
+                  const process = await options.runProcess(...args);
+                  if (!closed && token === generation)
+                    trace({ operation: 'worker-launch', outcome: 'ok' });
+                  return process;
+                } catch (error) {
+                  if (!closed && token === generation)
+                    trace(
+                      { operation: 'worker-launch', outcome: 'failed', reason: 'internal' },
+                      true,
+                    );
+                  throw error;
+                }
               },
             },
             { sshConfigPath: options.paths.sshConfig },
@@ -616,14 +799,31 @@ async function createInstalled(options: Options) {
             worker = started;
             running = true;
             void started.finished.then(
-              () => {
-                if (worker !== started) return;
+              (code) => {
+                if (worker !== started || closed || token !== generation) return;
+                const valid =
+                  typeof code === 'number' && Number.isInteger(code) && code >= 0 && code <= 255;
+                const failed = code !== 0 || !eligibleCall;
+                trace(
+                  {
+                    operation: 'worker-exit',
+                    outcome: failed ? 'failed' : 'closed',
+                    ...(valid ? { exitCode: code } : {}),
+                    ...(code !== 0 ? { reason: valid ? 'nonzero-exit' : 'exit-unknown' } : {}),
+                  },
+                  failed,
+                );
                 worker = undefined;
                 running = false;
+                if (failed) window?.setStatus('executor-launch');
                 void runtime?.closeSource().catch(() => {});
               },
               () => {
-                if (worker !== started) return;
+                if (worker !== started || closed || token !== generation) return;
+                trace(
+                  { operation: 'worker-exit', outcome: 'failed', reason: 'exit-unknown' },
+                  true,
+                );
                 worker = undefined;
                 running = false;
                 window?.setStatus('executor-launch');
@@ -632,8 +832,24 @@ async function createInstalled(options: Options) {
             );
           } else {
             workers--;
-            if (!closed && token === generation)
+            if (!closed && token === generation) {
+              if (result.ok) {
+                const code = result.exitCode;
+                trace(
+                  {
+                    operation: 'worker-exit',
+                    outcome: 'failed',
+                    ...(typeof code === 'number' ? { exitCode: code } : {}),
+                    reason:
+                      code === null ? 'exit-unknown' : code === 0 ? 'unavailable' : 'nonzero-exit',
+                  },
+                  true,
+                );
+              } else {
+                trace({ operation: 'worker-launch', outcome: 'failed', reason: 'refused' }, true);
+              }
               window?.setStatus(result.ok ? 'executor-launch' : result.code);
+            }
           }
         })().catch(() => {
           workers--;
