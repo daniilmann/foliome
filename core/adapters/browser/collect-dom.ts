@@ -5,6 +5,8 @@ const { filterTextSnapshot, filterEventAddress, detectPaintMasks } =
   require('../../domain/snapshot-filter.ts') as typeof import('../../domain/snapshot-filter.ts');
 const { assertLoginSnapshot, loginSnapshotStyles, loginFieldValueLimit } =
   require('./login-snapshot.ts') as typeof import('./login-snapshot.ts');
+const { httpsRequestOrigin, parseLoginOrigin } =
+  require('./source-origin.ts') as typeof import('./source-origin.ts');
 const { createHmac, randomBytes } = require('node:crypto') as typeof import('node:crypto');
 
 const readLimit = 32 * 1024;
@@ -641,24 +643,48 @@ const documentObservation = `(() => {
 })()`;
 const bindingName = '__foliomeLoginObservation';
 // Only this adapter-owned script can call the binding in the named isolated world.
-function observationScript(origin: string): string {
+function observationScript(origin: string, loginOrigin?: string): string {
   return String.raw`(() => {
-    if (location.protocol !== 'https:' || location.origin !== ${JSON.stringify(origin)} ||
-        globalThis.__foliomeLogin) return;
+    if (location.protocol !== 'https:' || globalThis.__foliomeLogin) return;
+    const report = facts => globalThis.${bindingName}(JSON.stringify(facts));
+    const control = el => el instanceof HTMLTextAreaElement || el instanceof HTMLInputElement &&
+      ['text', 'password', 'email', 'tel', 'url', 'search', 'number'].includes(el.type);
+    const visible = el => el.checkVisibility({ opacityProperty: true, visibilityProperty: true }) &&
+      Array.from(el.getClientRects()).some(rect => rect.width > 0 && rect.height > 0);
+    const submitControl = el =>
+      el instanceof HTMLButtonElement && el.type === 'submit' ||
+      el instanceof HTMLInputElement && ['submit', 'image'].includes(el.type);
+    if (location.origin === ${JSON.stringify(loginOrigin ?? null)}) {
+      if (window !== top) return;
+      const editable = el => control(el) && !el.readOnly && !el.matches(':disabled') && visible(el);
+      const manualAction = event => {
+        if (!event.isTrusted) return;
+        const path = event.composedPath();
+        if (event.type === 'input') {
+          if (!(event instanceof InputEvent) || !editable(path[0])) return;
+        } else {
+          const submitter = path.find(submitControl);
+          if (!submitter?.form || submitter.matches(':disabled') || !visible(submitter) ||
+              !Array.from(submitter.form.elements).some(editable)) return;
+        }
+        removeEventListener('input', manualAction, true);
+        removeEventListener('click', manualAction, true);
+        report({ type: 'manual' });
+      };
+      addEventListener('input', manualAction, true);
+      addEventListener('click', manualAction, true);
+      return;
+    }
+    if (location.origin !== ${JSON.stringify(origin)}) return;
     try {
       for (let frame = window; frame !== top; frame = frame.parent)
         if (frame.parent.location.origin !== location.origin) return;
     } catch { return; }
-    const report = facts => globalThis.${bindingName}(JSON.stringify(facts));
-    const control = el => el instanceof HTMLTextAreaElement || el instanceof HTMLInputElement &&
-      ['text', 'password', 'email', 'tel', 'url', 'search', 'number'].includes(el.type);
     let previous = new WeakMap();
     let stopped = false, valid = true, manualSent = false;
     let finishing;
     let root;
     const events = ['beforeinput', 'input', 'change', 'paste', 'keydown', 'submit', 'click'];
-    const visible = el => el.checkVisibility({ opacityProperty: true, visibilityProperty: true }) &&
-      Array.from(el.getClientRects()).some(rect => rect.width > 0 && rect.height > 0);
     const loginControl = (el, includeUsername = false) => {
       if (!(el instanceof HTMLInputElement) || el.type === 'hidden') return false;
       if (el.type === 'password') return visible(el);
@@ -696,9 +722,7 @@ function observationScript(origin: string): string {
         return loginControl(el, true) && !el.readOnly && !el.matches(':disabled');
       }
       if (event.type !== 'click') return false;
-      const submitter = path.find(el =>
-        el instanceof HTMLButtonElement && el.type === 'submit' ||
-        el instanceof HTMLInputElement && ['submit', 'image'].includes(el.type));
+      const submitter = path.find(submitControl);
       return !!submitter?.form && !submitter.matches(':disabled') && visible(submitter) &&
         Array.from(submitter.form.elements).some(el => loginControl(el, true) && !el.matches(':disabled'));
     };
@@ -1534,13 +1558,18 @@ function trustedUrl(
 
 async function prepare(
   cdp: Cdp,
-  config: { sourceHost: string; sourceOrigin?: string; approvedHosts?: readonly string[] },
+  config: {
+    sourceHost: string;
+    sourceOrigin?: string;
+    approvedHosts?: readonly string[];
+    loginOrigin?: string;
+  },
 ) {
   const descriptorKey = randomBytes(32);
   let closed = false;
   let scriptId: string | undefined;
   const contexts = new Map<number, NamedContext>();
-  const frameUrls = new Map<string, string>();
+  const frameOrigins = new Map<string, string>();
   let frameRevision = 0;
   const history = new Map<string, Secret>();
   let fieldRevision = 0;
@@ -1550,6 +1579,8 @@ async function prepare(
     observationFinished = false;
   let sourceHost = '';
   let sourceOrigin = '';
+  let loginOrigin: string | undefined;
+  let mainFrameId: string;
   const loginDocuments = new Map<number, boolean>();
   let approvedHosts = new Set<string>();
   const remember = (secret: Secret) => {
@@ -1568,10 +1599,15 @@ async function prepare(
     historySize += secret.value.length;
   };
   const contextCreated = ({ context }: { context: CdpContext }) => {
-    if (context.name === worldName && context.auxData?.frameId && trustedPage(context.origin)) {
+    const frameId = context.auxData?.frameId;
+    if (
+      context.name === worldName &&
+      frameId &&
+      (trustedPage(context.origin) || (frameId === mainFrameId && context.origin === loginOrigin))
+    ) {
       frameRevision++;
       contexts.set(context.id, {
-        frameId: context.auxData.frameId,
+        frameId,
         origin: context.origin,
         uniqueId: context.uniqueId,
       });
@@ -1593,6 +1629,7 @@ async function prepare(
   const trustedPage = (raw: string): boolean => {
     try {
       const address = new URL(raw);
+      if (address.origin === loginOrigin) return false;
       return config.sourceOrigin !== undefined
         ? address.protocol === 'https:' &&
             address.origin === sourceOrigin &&
@@ -1606,17 +1643,30 @@ async function prepare(
   const frameChanged = () => {
     frameRevision++;
   };
+  const rememberOrigin = (frame: FrameTree['frame']) => {
+    const origin = httpsRequestOrigin(frame.url);
+    if (origin) frameOrigins.set(frame.id, origin);
+    else frameOrigins.delete(frame.id);
+  };
   const frameNavigated = ({ frame }: { frame: { id: string; url: string } }) => {
     frameChanged();
-    frameUrls.set(frame.id, frame.url);
+    rememberOrigin(frame);
   };
   const bindingCalled = (event: { name: string; payload: string; executionContextId: number }) => {
     if (closed || observationFinished || event.name !== bindingName) return;
     const id = event.executionContextId;
     const context = contexts.get(id);
+    if (loginOrigin && context?.origin === loginOrigin) {
+      if (
+        context.frameId === mainFrameId &&
+        frameOrigins.get(mainFrameId) === loginOrigin &&
+        event.payload === '{"type":"manual"}'
+      )
+        manualInputSeen = true;
+      return;
+    }
     if (!context || context.origin !== sourceOrigin) return;
-    const url = frameUrls.get(context.frameId);
-    if (!url || new URL(url).origin !== sourceOrigin) {
+    if (frameOrigins.get(context.frameId) !== sourceOrigin) {
       overflow = true;
       return;
     }
@@ -1661,6 +1711,7 @@ async function prepare(
       source.hostname.replace(/\.$/, '') !== sourceHost
     )
       throw new Error();
+    loginOrigin = parseLoginOrigin(config.loginOrigin, sourceOrigin);
     approvedHosts = new Set((config.approvedHosts ?? []).map(configuredHost));
     cdp.on('Runtime.executionContextCreated', contextCreated);
     cdp.on('Runtime.executionContextDestroyed', contextDestroyed);
@@ -1671,16 +1722,18 @@ async function prepare(
     await bounded(() => cdp.send('Page.enable'));
     const initial = await bounded(() => cdp.send('Page.getFrameTree'));
     if (!record(initial)) throw new Error();
+    const initialTree = tree(initial.frameTree);
+    mainFrameId = initialTree.frame.id;
     const rememberFrames = (frame: FrameTree) => {
-      frameUrls.set(frame.frame.id, frame.frame.url);
+      rememberOrigin(frame.frame);
       for (const child of frame.childFrames ?? []) rememberFrames(child);
     };
-    rememberFrames(tree(initial.frameTree));
+    rememberFrames(initialTree);
     await bounded(() => cdp.send('Runtime.enable'));
     await bounded(() =>
       cdp.send('Runtime.addBinding', { name: bindingName, executionContextName: worldName }),
     );
-    const script = observationScript(sourceOrigin);
+    const script = observationScript(sourceOrigin, loginOrigin);
     const registered = await bounded(() =>
       cdp.send('Page.addScriptToEvaluateOnNewDocument', {
         source: script,
@@ -1951,6 +2004,8 @@ async function prepare(
       return { candidates };
     }
     async function verifyLogin(finish: boolean): Promise<'finished' | 'login-pending' | undefined> {
+      if (loginOrigin && frameOrigins.get(mainFrameId) === loginOrigin)
+        return finish ? 'login-pending' : undefined;
       const manualAtConfirmation = manualInputSeen;
       const revisionAtConfirmation = frameRevision;
       try {
@@ -1958,6 +2013,13 @@ async function prepare(
           const response = await cdp.send('Page.getFrameTree');
           if (!record(response)) throw new Error();
           const initial = tree(response.frameTree);
+          if (
+            !closed &&
+            loginOrigin &&
+            initial.frame.id === mainFrameId &&
+            httpsRequestOrigin(initial.frame.url) === loginOrigin
+          )
+            return finish ? 'login-pending' : undefined;
           if (!finish && initial.frame.url === 'about:blank' && !loginDocuments.size) return;
           if (!trustedPage(initial.frame.url) || new URL(initial.frame.url).origin !== sourceOrigin)
             throw new Error();
@@ -2137,7 +2199,7 @@ async function prepare(
           removeListeners();
           loginDocuments.clear();
           contexts.clear();
-          frameUrls.clear();
+          frameOrigins.clear();
           // Let the caller commit admission before the browser cleanup starts.
           setImmediate(() => {
             if (closed) return;
@@ -2172,6 +2234,7 @@ async function prepare(
       eventAddress(raw: string, configuredEntry = false) {
         if (closed || overflow) throw new Error('internal');
         const address = new URL(raw);
+        if (address.origin === loginOrigin) return { host: '…', path: '/…' };
         if (!observationFinished && !configuredEntry) {
           if (address.origin !== sourceOrigin) return { host: '…', path: '/…' };
           address.pathname = '/…';
@@ -2523,7 +2586,7 @@ async function prepare(
         closed = true;
         removeListeners();
         contexts.clear();
-        frameUrls.clear();
+        frameOrigins.clear();
         history.clear();
         loginDocuments.clear();
         historySize = 0;
@@ -2548,7 +2611,7 @@ async function prepare(
     closed = true;
     removeListeners();
     contexts.clear();
-    frameUrls.clear();
+    frameOrigins.clear();
     history.clear();
     loginDocuments.clear();
     try {

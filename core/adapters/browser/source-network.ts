@@ -1,10 +1,14 @@
 import type { CDPSession } from 'playwright-core';
+import type { LoginPolicy } from './source-origin.ts';
+const { allowsSourceDocument, httpsRequestOrigin, parseLoginOrigin } =
+  require('./source-origin.ts') as typeof import('./source-origin.ts');
+
 type Session = Pick<CDPSession, 'send' | 'on'>;
 type Send = (...args: Parameters<Session['send']>) => Promise<unknown>;
 type Events = {
   'Page.frameAttached': { frameId: string };
   'Page.frameDetached': { frameId: string; reason: string };
-  'Page.frameNavigated': { frame: { id: string; parentId?: string } };
+  'Page.frameNavigated': { frame: { id: string; parentId?: string; url: string } };
   'Fetch.requestPaused': {
     requestId: string;
     request: { url: string };
@@ -103,7 +107,9 @@ async function protect(
   origin: string,
   active: () => boolean,
   revoke: () => void,
+  login?: LoginPolicy,
 ): Promise<void> {
+  const policy = login && parseLoginOrigin(login.authOrigin, origin) ? login : undefined;
   const rootSend: Send = session.send.bind(session);
   const rootOn: Listen = (event, listener) => session.on(event, listener);
   const { frameTree } = await timed(session.send('Page.getFrameTree'));
@@ -120,25 +126,31 @@ async function protect(
         if (event.reason !== 'swap') descendants.delete(event.frameId);
       });
       on('Page.frameNavigated', ({ frame }) => {
-        if (!frame.parentId && frame.id !== frameId && active()) revoke();
+        if (frame.parentId || !active()) return;
+        // A request continued during manual sign-in can commit after admission.
+        if (
+          frame.id !== frameId ||
+          (policy &&
+            frameId === rootId &&
+            !policy.manualLoginActive() &&
+            httpsRequestOrigin(frame.url) !== origin)
+        )
+          revoke();
       });
     }
     on('Fetch.requestPaused', (event) => {
       const { requestId, request, frameId: id, resourceType } = event;
       let allowed = false;
       try {
-        const destination = new URL(request.url);
+        const destination = httpsRequestOrigin(request.url);
         allowed =
           active() &&
           event.responseStatusCode === undefined &&
           event.responseErrorReason === undefined &&
-          destination.protocol === 'https:' &&
-          !destination.username &&
-          !destination.password &&
+          destination !== undefined &&
           (resourceType !== 'Document' ||
-            (id === rootId
-              ? destination.origin === origin
-              : id === frameId || descendants.has(id)));
+            ((id === frameId || descendants.has(id)) &&
+              allowsSourceDocument(destination, origin, id === rootId, policy)));
       } catch {
         // Uninspectable requests remain refused.
       }

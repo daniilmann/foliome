@@ -22,6 +22,8 @@ const { prepareDomCollector: prepare } =
   require('./browser/collect-dom.ts') as typeof import('./browser/collect-dom.ts');
 const { protectSourceNetwork } =
   require('./browser/source-network.ts') as typeof import('./browser/source-network.ts');
+const { allowsSourceDocument, httpsRequestOrigin, parseLoginOrigin } =
+  require('./browser/source-origin.ts') as typeof import('./browser/source-origin.ts');
 const { attachOwnerWindow: attach } =
   require('./ui/owner-window.ts') as typeof import('./ui/owner-window.ts');
 const { openSystemSocket, createSocketConfiguration } =
@@ -73,6 +75,7 @@ type Options = {
   supervisedRelease?: boolean;
   peerUid?: (socket: Socket) => Promise<number>;
   configureSocket?: (file: string) => Promise<void>;
+  loginOrigin?: string;
   source: {
     url: string;
     sessionId: string;
@@ -86,6 +89,7 @@ async function createInstalled(options: Options) {
   const url = new URL(options.source.url);
   if (url.protocol !== 'https:' || url.username || url.password || url.hash)
     throw new Error('source-url');
+  const loginOrigin = parseLoginOrigin(options.loginOrigin, url.origin);
   for (const value of Object.values(options.paths)) {
     if (!path.isAbsolute(value) || path.normalize(value) !== value || value.includes('\0'))
       throw new Error('boundary-config');
@@ -107,6 +111,7 @@ async function createInstalled(options: Options) {
   let running = false,
     closed = false,
     generation = 0;
+  let finishLogin: Collector['finishLoginObservation'] | undefined;
   let preparationBusy = false;
   let releaseHandoff = false;
   let releasingSha: string | undefined;
@@ -196,6 +201,7 @@ async function createInstalled(options: Options) {
     collector = undefined;
     sourcePage = undefined;
     cdp = undefined;
+    finishLogin = undefined;
     const release = async () => {
       const privateCleanup: Promise<void>[] = [];
       if (oldCollector) privateCleanup.push(closeWithin(() => oldCollector.close()));
@@ -316,26 +322,35 @@ async function createInstalled(options: Options) {
           check();
           const page = sourcePage;
           const record = runtime!.bindBrowserEvents();
-          page.on('close', () => {
+          let manualLogin = true;
+          const loginPolicy = loginOrigin
+            ? { authOrigin: loginOrigin, manualLoginActive: () => manualLogin }
+            : undefined;
+          const revokeSource = () => {
             if (generation !== token) return;
             running = false;
             generation++;
             stopWorker();
             void runtime?.closeSource().catch(() => {});
-          });
+          };
+          page.on('close', revokeSource);
           await sourceContext.route('**/*', async (route) => {
             try {
               const request = route.request();
               const frame = request.frame() as { page(): unknown };
-              const destination = new URL(request.url());
+              const destination = httpsRequestOrigin(request.url());
               if (
                 closed ||
                 generation !== token ||
                 frame.page() !== page ||
-                destination.protocol !== 'https:' ||
+                !destination ||
                 (request.isNavigationRequest() &&
-                  frame === page.mainFrame() &&
-                  destination.origin !== url.origin)
+                  !allowsSourceDocument(
+                    destination,
+                    url.origin,
+                    frame === page.mainFrame(),
+                    loginPolicy,
+                  ))
               )
                 throw new Error('refused');
               await (route as typeof route & { fallback(): Promise<void> }).fallback();
@@ -348,20 +363,41 @@ async function createInstalled(options: Options) {
             }
           });
           check();
+          const network: Parameters<typeof protectSourceNetwork>[0] =
+            await sourceContext.newCDPSession(page);
           await protectSourceNetwork(
-            await sourceContext.newCDPSession(page),
+            network,
             url.origin,
             () => !closed && generation === token,
-            () => {
-              void runtime?.closeSource().catch(() => {});
-            },
+            revokeSource,
+            loginPolicy,
           );
           check();
           cdp = await sourceContext.newCDPSession(page);
           check();
-          collector = await prepare(cdp, { sourceHost: url.hostname, sourceOrigin: url.origin });
+          collector = await prepare(cdp, {
+            sourceHost: url.hostname,
+            sourceOrigin: url.origin,
+            loginOrigin,
+          });
           check();
           const localCollector = collector;
+          finishLogin = async () => {
+            const result = await localCollector.finishLoginObservation();
+            if (result === 'finished' && loginPolicy) {
+              check();
+              manualLogin = false;
+              // Check the current document after narrowing. The network guard also
+              // revokes on a later commit of a navigation already in flight.
+              await closeWithin(async () => {
+                const { frameTree } = await network.send('Page.getFrameTree');
+                if (httpsRequestOrigin(frameTree.frame.url) !== url.origin)
+                  throw new Error('session-unavailable');
+              });
+              check();
+            }
+            return result;
+          };
           let navigationMethod = 'GET';
           type EventPage = { on(event: string, listener: (value: never) => void): unknown };
           const events = page as unknown as EventPage;
@@ -431,7 +467,7 @@ async function createInstalled(options: Options) {
       readObservedTarget: (...args) => collector!.readObservedTarget(...args),
       loginObservations: () => collector!.loginObservations(),
       checkpointLogin: () => collector!.checkpointLogin(),
-      finishLoginObservation: () => collector!.finishLoginObservation(),
+      finishLoginObservation: () => finishLogin!(),
       capturePng: (viewport) => captureViewportPng(cdp!, viewport),
     };
     const { createPreparationRuntime: createRuntime } =

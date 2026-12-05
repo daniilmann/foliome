@@ -17,6 +17,8 @@ const os = require('node:os') as typeof import('node:os');
 const { pathToFileURL } = require('node:url') as typeof import('node:url');
 const { parseInstalledConfig } =
   require('./domain/installed-config.ts') as typeof import('./domain/installed-config.ts');
+const { parseLoginOrigin } =
+  require('./adapters/browser/source-origin.ts') as typeof import('./adapters/browser/source-origin.ts');
 const shaPattern = /^[a-f0-9]{40}$/;
 const maxDatabase = 1024 * 1024 * 1024;
 
@@ -45,10 +47,11 @@ function cleanEnvironment(env: NodeJS.ProcessEnv): boolean {
     ['HOME', 'PATH', 'TMPDIR', '__CF_USER_TEXT_ENCODING'].includes(key),
   );
 }
-async function readConfig(
-  file: string,
-): Promise<{ source: KernelOptions['source']; executorUid: number }> {
-  const handle = await fs.open(file, constants.O_RDONLY | constants.O_NOFOLLOW);
+async function readPrivateJson(file: string): Promise<unknown> {
+  const handle = await fs.open(
+    file,
+    constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+  );
   try {
     const stat = await handle.stat();
     if (
@@ -67,9 +70,29 @@ async function readConfig(
       length += bytesRead;
     }
     if (length > 65536) throw Error();
-    return parseInstalledConfig(JSON.parse(bytes.subarray(0, length).toString('utf8')));
+    return JSON.parse(bytes.subarray(0, length).toString('utf8'));
   } finally {
     await handle.close();
+  }
+}
+async function readLoginOrigin(data: string, sourceOrigin: string): Promise<string | undefined> {
+  try {
+    const uid = process.getuid?.();
+    if (uid === undefined) return;
+    await checkDirectory(data, uid);
+    const policy = await readPrivateJson(path.join(data, 'source-login.json'));
+    if (
+      !policy ||
+      typeof policy !== 'object' ||
+      Object.keys(policy).length !== 2 ||
+      !Object.hasOwn(policy, 'sourceOrigin') ||
+      !Object.hasOwn(policy, 'authOrigin')
+    )
+      return;
+    const { sourceOrigin: configuredSource, authOrigin } = policy as Record<string, unknown>;
+    if (configuredSource === sourceOrigin) return parseLoginOrigin(authOrigin, sourceOrigin);
+  } catch {
+    return undefined;
   }
 }
 async function checkDirectory(dir: string, uid: number, privateMode = true): Promise<void> {
@@ -278,14 +301,16 @@ async function runProgramImpl(options: {
   if (options.argv.length || !options.paths || !options.ports || !validPaths(options.paths))
     return { ok: false, code: 'boundary-config' };
   try {
-    const config = await readConfig(options.paths.config);
+    const config = parseInstalledConfig(await readPrivateJson(options.paths.config));
     const p = options.paths;
     const ports = options.ports;
+    const loginOrigin = await readLoginOrigin(p.data, new URL(config.source.url).origin);
     await ports.createInstalledKernel({
       paths: p,
       ownerName: os.userInfo().username,
       executorUid: config.executorUid,
       source: config.source,
+      ...(loginOrigin && { loginOrigin }),
       observeMacOS: ports.observe,
       launchChrome: ports.launchChrome,
       runProcess: ports.runProcess,
