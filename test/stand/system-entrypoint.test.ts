@@ -96,8 +96,17 @@ test('наблюдение ОС допускает только ожидаемы
   });
   assert.deepEqual(result.adminMembers, good.adminMembers);
   assert.equal(result.canary, 'refused');
+  const homeAcl = '0: group:everyone deny delete';
   for (const [key, change] of [
     ['home', { uid: 502 }],
+    ['home', { acl: ['0: group:everyone allow delete'] }],
+    ['home', { acl: [homeAcl, '1: user:other allow search'] }],
+    ['home', { acl: ['0: group:everyone deny delete inherited'] }],
+    ['home', { mode: 0o755, acl: [homeAcl] }],
+    ['home', { uid: 502, acl: [homeAcl] }],
+    ['home', { type: 'symlink', acl: [homeAcl] }],
+    ['app', { acl: [homeAcl] }],
+    ['data', { acl: [homeAcl] }],
     ['app', { mode: 0o777 }],
     ['data', { type: 'symlink' }],
     ['channel', { uid: 0 }],
@@ -111,6 +120,18 @@ test('наблюдение ОС допускает только ожидаемы
     const changed = { ...good, [key]: { ...(good[key] as object), ...change } };
     assert.equal(observation(changed).permissions[key], false, `${key}: ${JSON.stringify(change)}`);
   }
+});
+
+test('домашний каталог допускает единственный штатный ACL macOS', () => {
+  const good = evidence();
+  const home = { ...good.home, acl: ['0: group:everyone deny delete'] };
+  assert.deepEqual(observation({ ...good, home }).permissions, {
+    home: true,
+    app: true,
+    data: true,
+    channel: true,
+    socket: true,
+  });
 });
 
 test('обычный вход передаёт проверенные наблюдения ядру и отклоняет плохую конфигурацию', async () => {
