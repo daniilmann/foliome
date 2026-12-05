@@ -257,3 +257,96 @@ test('preparation failure records reject extra fields and unknown codes', async 
     assert.ok(!bytes.includes('synthetic-private-marker'));
   });
 });
+
+test('preparation trace flushes ordered debug causes and terminal failure across endSession', async () => {
+  await withLog(async ({ log, directory }: any) => {
+    log.beginSession('synthetic-session');
+    const events = [
+      { level: 'debug', code: 'preparation-trace', operation: 'source-chrome', outcome: 'start' },
+      {
+        level: 'debug',
+        code: 'preparation-trace',
+        operation: 'source-chrome',
+        outcome: 'ok',
+        elapsedMs: 42,
+      },
+      {
+        level: 'error',
+        code: 'preparation-trace',
+        operation: 'login-snapshot',
+        outcome: 'failed',
+        reason: 'snapshot-invalid',
+      },
+    ];
+    log.write(events[0]);
+    log.write(events[1]);
+    await log.drain();
+    assert.deepEqual(await readdir(directory), []);
+    log.write(events[2]);
+    log.endSession();
+    await log.drain();
+    const { rows } = await records(directory);
+    assert.deepEqual(
+      rows,
+      events.map((event) => ({
+        at: '2026-01-02T03:04:05.000Z',
+        sessionId: 'synthetic-session',
+        ...event,
+      })),
+    );
+  });
+});
+
+test('preparation trace accepts only closed fields, enums and bounded numeric values', async () => {
+  await withLog(async ({ log, directory }: any) => {
+    log.beginSession('synthetic-session');
+    log.setLevel('debug');
+    const valid = {
+      level: 'debug',
+      code: 'preparation-trace',
+      operation: 'source-chrome',
+      outcome: 'ok',
+      elapsedMs: 0,
+    };
+    const worker = {
+      level: 'debug',
+      code: 'preparation-trace',
+      operation: 'worker-exit',
+      outcome: 'closed',
+      exitCode: 0,
+    };
+    log.write(valid);
+    log.write(worker);
+    log.write({ ...worker, exitCode: 255 });
+    for (const invalid of [
+      { ...valid, operation: 'synthetic-private-marker' },
+      { ...valid, outcome: 'synthetic-private-marker' },
+      { ...valid, reason: 'synthetic-private-marker' },
+      { ...valid, extra: 'synthetic-private-marker' },
+      { ...valid, exitCode: 0 },
+      { ...valid, level: 'info' },
+      { ...valid, elapsedMs: -1 },
+      { ...valid, elapsedMs: 0.5 },
+      { ...valid, elapsedMs: Number.MAX_SAFE_INTEGER + 1 },
+      { ...valid, elapsedMs: '1' },
+      { ...worker, exitCode: -1 },
+      { ...worker, exitCode: 256 },
+      { ...worker, exitCode: 1.5 },
+      { ...worker, exitCode: '1' },
+      { ...worker, exitCode: null },
+      { ...worker, exitCode: { value: 1 } },
+    ])
+      assert.throws(() => log.write(invalid));
+    await log.drain();
+    const { rows, bytes } = await records(directory);
+    assert.deepEqual(
+      rows,
+      [valid, worker, { ...worker, exitCode: 255 }].map((event) => ({
+        at: '2026-01-02T03:04:05.000Z',
+        sessionId: 'synthetic-session',
+        ...event,
+      })),
+    );
+    assert.ok(!bytes.includes('synthetic-private-marker'));
+  });
+});

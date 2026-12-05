@@ -189,3 +189,65 @@ test('ordinary blocked requests do not revoke the active session', async () => {
   assert.deepEqual(network.reasons, []);
   assert.deepEqual(await network.request(`${sourceOrigin}/cabinet`), [continued]);
 });
+
+for (const [type, reason] of [
+  ['shared_worker', 'target-shared-worker'],
+  ['synthetic-private-marker', 'target-other'],
+]) {
+  test(`unsupported child ${reason} traces before the existing revoke`, async () => {
+    type Trace = {
+      level: 'debug';
+      code: 'preparation-trace';
+      operation: 'source-child';
+      outcome: 'refused';
+      reason: string;
+    };
+    const protectWithTrace = protect as unknown as (
+      session: Session,
+      origin: string,
+      active: () => boolean,
+      revoke: (reason?: string) => void,
+      loginPolicy: LoginPolicy | undefined,
+      trace: (event: Trace) => void,
+    ) => Promise<void>;
+
+    const events = new EventEmitter();
+    const observed: unknown[] = [];
+    let active = true;
+    const session = {
+      on: events.on.bind(events),
+      async send(method: string) {
+        if (method === 'Page.getFrameTree')
+          return { frameTree: { frame: { id: 'main-frame', url: 'about:blank' } } };
+        return {};
+      },
+    } as unknown as Session;
+    await protectWithTrace(
+      session,
+      sourceOrigin,
+      () => active,
+      (failure) => {
+        observed.push({ revoke: failure });
+        active = false;
+      },
+      undefined,
+      (event) => observed.push(event),
+    );
+    events.emit('Target.attachedToTarget', {
+      sessionId: 'synthetic-id',
+      targetInfo: { targetId: 'synthetic-target', type },
+      waitingForDebugger: false,
+    });
+    assert.deepEqual(observed, [
+      {
+        level: 'debug',
+        code: 'preparation-trace',
+        operation: 'source-child',
+        outcome: 'refused',
+        reason,
+      },
+      { revoke: 'source-target-unsupported' },
+    ]);
+    assert.ok(!JSON.stringify(observed).includes('synthetic-private-marker'));
+  });
+}
