@@ -531,3 +531,219 @@ test(
     });
   },
 );
+
+async function traceRows(data: string) {
+  const { readdir, stat } = require('node:fs/promises');
+  const { join } = require('node:path');
+  const directory = join(data, 'logs');
+  const files: string[] = await readdir(directory).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === 'ENOENT') return [];
+    throw error;
+  });
+  assert.ok(
+    files.length > 0 && files.every((name) => name.endsWith('.jsonl')),
+    'private JSONL missing',
+  );
+  assert.equal((await stat(directory)).mode & 0o077, 0);
+  for (const name of files) assert.equal((await stat(join(directory, name))).mode & 0o077, 0);
+  const rows = (await technicalRows(data)).filter((row: any) => row.code === 'preparation-trace');
+  const text = JSON.stringify(rows);
+  for (const forbidden of [
+    'synthetic-password',
+    'cabinet.invalid',
+    'synthetic-query-marker',
+    'synthetic-body-marker',
+    'Synthetic visible text',
+    privateMarker,
+  ])
+    assert.ok(!text.includes(forbidden), 'trace contains fixture data');
+  for (const row of rows) {
+    assert.ok(
+      Object.keys(row).every((key) =>
+        [
+          'at',
+          'sessionId',
+          'level',
+          'code',
+          'operation',
+          'outcome',
+          'reason',
+          'elapsedMs',
+          'exitCode',
+        ].includes(key),
+      ),
+    );
+    assert.ok(['start', 'ok', 'pending', 'refused', 'failed', 'closed'].includes(row.outcome));
+    if (row.elapsedMs !== undefined)
+      assert.ok(Number.isSafeInteger(row.elapsedMs) && row.elapsedMs >= 0);
+    if (row.exitCode !== undefined)
+      assert.ok(
+        row.operation === 'worker-exit' &&
+          Number.isInteger(row.exitCode) &&
+          row.exitCode >= 0 &&
+          row.exitCode <= 255,
+      );
+    assert.equal(row.sessionId, 'synthetic-session');
+  }
+  return rows;
+}
+
+function traceContains(rows: any[], operation: string, outcome: string, after = -1) {
+  const index = rows.findIndex(
+    (row, i) => i > after && row.operation === operation && row.outcome === outcome,
+  );
+  assert.ok(index >= 0, `missing trace ${operation}:${outcome}`);
+  return index;
+}
+
+async function createLogParent(data: string) {
+  const { mkdir } = require('node:fs/promises');
+  await mkdir(data, { mode: 0o700 });
+}
+
+async function openTraceSource(kernel: any) {
+  const owner = kernel.ownerPage();
+  await owner.goto(`${ownerOrigin}/`);
+  await owner.getByRole('button', { name: 'Открыть подготовку', exact: true }).click();
+}
+
+async function traceReady(client: any) {
+  await waitUntil(
+    async () => !(await client.call('current_task')).result?.isError,
+    'channel did not become ready',
+  );
+}
+
+test(
+  'записывает безопасную трассу подготовки и первого чтения установленной композиции',
+  { timeout: 90_000 },
+  async () => {
+    await executorStand({}, async ({ kernel, paths, calls, connect }: any) => {
+      await createLogParent(paths.data);
+      const owner = kernel.ownerPage();
+      await owner.goto(`${ownerOrigin}/`);
+      await owner.getByRole('link', { name: 'Технический журнал', exact: true }).click();
+      await owner.getByLabel('Уровень журнала').selectOption('debug');
+      await owner.getByRole('button', { name: 'Установить уровень' }).click();
+      await openTraceSource(kernel);
+      await finishSyntheticLogin(kernel.sourcePage());
+      await submitOwnerConfirmation(owner);
+      const client = await connect();
+      await traceReady(client);
+      assert.equal(calls.length, 1);
+      const task = await client.call('current_task');
+      assert.equal(JSON.parse(task.result.content[0].text).sourceId, 'synthetic-source');
+      const response = await client.call('snapshot');
+      assert.notEqual(response.result?.isError, true);
+      const snapshot = response.result.content
+        .filter((part: any) => part.type === 'text')
+        .map((part: any) => {
+          try {
+            return JSON.parse(part.text);
+          } catch {
+            return null;
+          }
+        })
+        .find((value: any) => Number.isSafeInteger(value?.snapshot));
+      const target = snapshot.elements.find((element: any) =>
+        element.text.includes('Synthetic visible text'),
+      );
+      assert.ok(target?.n > 0);
+      const read = await client.call('readText', {
+        snapshotNumber: snapshot.snapshot,
+        nodeNumber: target.n,
+      });
+      assert.notEqual(read.result?.isError, true);
+      assert.ok(read.result.content.some((part: any) => part.text === 'Synthetic visible text'));
+      await kernel.close();
+      const rows = await traceRows(paths.data);
+      const chrome = traceContains(rows, 'source-chrome', 'ok');
+      const confirmation = traceContains(rows, 'login-confirmation', 'ok', chrome);
+      for (const operation of ['source-network', 'source-collector', 'source-navigation']) {
+        const source = traceContains(rows, operation, 'ok', chrome);
+        assert.ok(source < confirmation, `${operation} must precede confirmation`);
+      }
+      let index = traceContains(rows, 'boundary-observation', 'ok', confirmation);
+      index = traceContains(rows, 'worker-launch', 'ok', index);
+      index = traceContains(rows, 'channel-open', 'ok', index);
+      index = traceContains(rows, 'current_task', 'ok', index);
+      index = traceContains(rows, 'snapshot', 'ok', index);
+      traceContains(rows, 'readText', 'ok', index);
+    });
+  },
+);
+
+test(
+  'на обычном уровне сохраняет причины до неуспешного завершения работника',
+  { timeout: 90_000 },
+  async () => {
+    await executorStand({}, async ({ kernel, paths, calls, connect, finishProcess }: any) => {
+      await createLogParent(paths.data);
+      await openTraceSource(kernel);
+      await confirmOwner(kernel, calls);
+      const client = await connect();
+      await traceReady(client);
+      finishProcess(7);
+      await waitUntil(
+        async () => (await client.call('current_task')).result?.isError === true,
+        'worker exit did not revoke channel',
+      );
+      await kernel.close();
+      const rows = await traceRows(paths.data);
+      traceContains(rows, 'source-chrome', 'ok');
+      traceContains(rows, 'source-navigation', 'ok');
+      traceContains(rows, 'boundary-observation', 'ok');
+      const exit = rows[traceContains(rows, 'worker-exit', 'failed')];
+      assert.equal(exit.exitCode, 7);
+    });
+  },
+);
+
+test('закрытие окна источника сохраняет предшествующую трассу', { timeout: 90_000 }, async () => {
+  await executorStand({}, async ({ kernel, paths }: any) => {
+    await createLogParent(paths.data);
+    await openTraceSource(kernel);
+    await kernel.sourcePage().close();
+    await kernel
+      .ownerPage()
+      .getByText(/^source-(window|session)-closed$/)
+      .waitFor({ timeout: 10_000 });
+    await kernel.close();
+    const rows = await traceRows(paths.data);
+    const chrome = traceContains(rows, 'source-chrome', 'ok');
+    traceContains(rows, 'source-navigation', 'ok', chrome);
+  });
+});
+
+test(
+  'различает ожидающий вход и ошибку подлинного подтверждения в трассе',
+  { timeout: 90_000 },
+  async () => {
+    await executorStand({}, async ({ kernel, paths, calls, failLoginSnapshot }: any) => {
+      await createLogParent(paths.data);
+      const owner = kernel.ownerPage();
+      await owner.goto(`${ownerOrigin}/`);
+      await owner.getByRole('link', { name: 'Технический журнал', exact: true }).click();
+      await owner.getByLabel('Уровень журнала').selectOption('debug');
+      await owner.getByRole('button', { name: 'Установить уровень' }).click();
+      await openTraceSource(kernel);
+      await submitOwnerConfirmation(owner);
+      assert.equal(calls.length, 0);
+      await finishSyntheticLogin(kernel.sourcePage());
+      failLoginSnapshot();
+      await Promise.all([
+        owner.waitForEvent('requestfailed', {
+          predicate: (request: any) =>
+            request.url() === `${ownerOrigin}/preparation/login-complete`,
+          timeout: 10_000,
+        }),
+        owner.getByRole('button', { name: 'Вход завершён, продолжить', exact: true }).click(),
+      ]);
+      assert.equal(calls.length, 0);
+      await kernel.close();
+      const rows = await traceRows(paths.data);
+      const pending = traceContains(rows, 'login-confirmation', 'pending');
+      traceContains(rows, 'login-confirmation', 'failed', pending);
+    });
+  },
+);

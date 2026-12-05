@@ -54,6 +54,7 @@ async function stand(overrides: any, run: (fixture: any) => Promise<void>) {
   const clients: any[] = [];
   const processes: { finish: (code: number | null) => void }[] = [];
   let stops = 0;
+  let failLoginSnapshot = false;
   const finishProcess = (code: number | null, index = processes.length - 1) =>
     processes[index].finish(code);
   function newProcess() {
@@ -140,6 +141,17 @@ async function stand(overrides: any, run: (fixture: any) => Promise<void>) {
         const newContext = browser.newContext.bind(browser);
         browser.newContext = async (...args: any[]) => {
           const context = await newContext(...args);
+          const newCDPSession = context.newCDPSession.bind(context);
+          context.newCDPSession = async (...sessionArgs: any[]) => {
+            const cdp = await newCDPSession(...sessionArgs);
+            const send = cdp.send.bind(cdp);
+            cdp.send = (method: string, params?: any) => {
+              if (failLoginSnapshot && method === 'DOMSnapshot.captureSnapshot')
+                throw new Error(secretMarker);
+              return send(method, params);
+            };
+            return cdp;
+          };
           // Registered first: product owner-window routing retains priority.
           await context.route('**/*', async (route: import('playwright-core').Route) => {
             const request = route.request();
@@ -267,7 +279,9 @@ async function stand(overrides: any, run: (fixture: any) => Promise<void>) {
       });
       assert.equal(initialized.result?.protocolVersion, '2025-11-25');
       socket.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' })}\n`);
-      return { call: (name: string) => call('tools/call', { name, arguments: {} }) };
+      return {
+        call: (name: string, args: object = {}) => call('tools/call', { name, arguments: args }),
+      };
     }
     const db = new DatabaseSync(paths.database, { readOnly: true });
     try {
@@ -286,6 +300,9 @@ async function stand(overrides: any, run: (fixture: any) => Promise<void>) {
       syntheticRequests,
       connect,
       finishProcess,
+      failLoginSnapshot: () => {
+        failLoginSnapshot = true;
+      },
       stopCount: () => stops,
     });
   } finally {
