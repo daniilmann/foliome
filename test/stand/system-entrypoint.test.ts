@@ -252,6 +252,19 @@ test('обычный старт выбирает loginOrigin из локальн
       await fs.chmod(policyFile, 0o644);
       await run(undefined);
     });
+    await t.test(
+      'открывает приложение без допуска при ACL файла 0600',
+      { skip: process.platform !== 'darwin' },
+      async () => {
+        await fs.writeFile(policyFile, JSON.stringify(policy));
+        await fs.chmod(policyFile, 0o600);
+        await execFileAsync('/bin/chmod', ['+a', 'everyone allow read', policyFile]);
+        assert.equal((await fs.stat(policyFile)).mode & 0o7777, 0o600);
+        const { stdout } = await execFileAsync('/bin/ls', ['-le', policyFile]);
+        assert.match(stdout, /\d+: group:everyone allow read/);
+        await run(undefined);
+      },
+    );
   } finally {
     await fs.rm(f.dir, { recursive: true, force: true });
   }
