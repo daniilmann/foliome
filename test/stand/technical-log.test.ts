@@ -350,3 +350,20 @@ test('preparation trace accepts only closed fields, enums and bounded numeric va
     assert.ok(!bytes.includes('synthetic-private-marker'));
   });
 });
+
+for (const [operation, outcome, reason] of [
+  ['source-chrome', 'ok', 'snapshot-invalid'],
+  ['source-response', 'ok', 'nonzero-exit'],
+  ['source-response', 'ok', 'snapshot-invalid'],
+  ['source-chrome', 'start', 'nonzero-exit'],
+]) {
+  test(`preparation trace rejects incompatible ${operation} ${outcome} ${reason}`, async () => {
+    await withLog(async ({ log }: any) => {
+      log.beginSession('synthetic-session');
+      log.setLevel('debug');
+      assert.throws(() =>
+        log.write({ level: 'debug', code: 'preparation-trace', operation, outcome, reason }),
+      );
+    });
+  });
+}

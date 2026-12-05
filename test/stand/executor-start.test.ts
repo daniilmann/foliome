@@ -669,6 +669,27 @@ test(
       index = traceContains(rows, 'current_task', 'ok', index);
       index = traceContains(rows, 'snapshot', 'ok', index);
       traceContains(rows, 'readText', 'ok', index);
+      const timedOperations = [
+        'source-chrome',
+        'source-network',
+        'source-collector',
+        'source-navigation',
+        'login-confirmation',
+        'login-document',
+        'boundary-observation',
+        'worker-launch',
+        'readText',
+      ];
+      const invalidTimings = timedOperations.filter((operation) => {
+        const completion = traceContains(rows, operation, 'ok');
+        const start = rows.findIndex(
+          (row: any, i: number) =>
+            i < completion && row.operation === operation && row.outcome === 'start',
+        );
+        const elapsed = rows[completion].elapsedMs;
+        return start < 0 || !Number.isSafeInteger(elapsed) || elapsed < 0;
+      });
+      assert.deepEqual(invalidTimings, [], 'completed stages must report nonnegative elapsedMs');
     });
   },
 );
