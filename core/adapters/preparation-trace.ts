@@ -144,7 +144,7 @@ function compatible(operation: keyof typeof compatibility, outcome: unknown, rea
 }
 
 function coherentExit(outcome: unknown, reason: unknown, exitCode: unknown): boolean {
-  if (outcome === 'closed') return exitCode !== undefined;
+  if (outcome === 'closed') return exitCode === 0;
   if (reason === 'exit-unknown') return exitCode === undefined;
   if (reason === 'nonzero-exit') return typeof exitCode === 'number' && exitCode > 0;
   return exitCode === 0;
