@@ -317,6 +317,7 @@ test('preparation trace accepts only closed fields, enums and bounded numeric va
     };
     log.write(valid);
     log.write(worker);
+    assert.throws(() => log.write({ ...worker, exitCode: 7 }));
     log.write({ ...worker, exitCode: 255 });
     for (const invalid of [
       { ...valid, operation: 'synthetic-private-marker' },
