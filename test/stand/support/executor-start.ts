@@ -2,7 +2,7 @@ const assert = require('node:assert/strict');
 const net = require('node:net');
 const { DatabaseSync } = require('node:sqlite');
 const { once } = require('node:events');
-const { mkdtemp, rm } = require('node:fs/promises');
+const { mkdir, mkdtemp, rm } = require('node:fs/promises');
 const { tmpdir } = require('node:os');
 const { join } = require('node:path');
 
@@ -119,6 +119,7 @@ async function stand(overrides: any, run: (fixture: any) => Promise<void>) {
   const executorUid = process.platform === 'darwin' && process.getuid ? process.getuid() : 777;
   let kernel: any;
   try {
+    await mkdir(paths.data, { mode: 0o700 });
     kernel = await createInstalledKernel({
       paths,
       ownerName: 'synthetic-owner',
