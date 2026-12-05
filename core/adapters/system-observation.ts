@@ -41,7 +41,9 @@ function classify(input: Evidence) {
     entry.acl.every((line, index) => line === acl[index]);
   return {
     permissions: {
-      home: check(input.home, 'directory', input.ownerUid, 0o700, []),
+      home:
+        check(input.home, 'directory', input.ownerUid, 0o700, []) ||
+        check(input.home, 'directory', input.ownerUid, 0o700, ['0: group:everyone deny delete']),
       app: check(input.app, 'directory', input.ownerUid, 0o700, []),
       data: check(input.data, 'directory', input.ownerUid, 0o700, []),
       channel: check(input.channel, 'directory', input.ownerUid, 0o700, [
