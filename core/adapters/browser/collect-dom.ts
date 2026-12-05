@@ -1579,13 +1579,12 @@ async function prepare(
   let historySize = 0,
     overflow = false,
     manualInputSeen = false,
-    interactionSeen = false,
     observationFinished = false;
   let sourceHost = '';
   let sourceOrigin = '';
   let loginOrigin: string | undefined;
   let mainFrameId: string;
-  const loginDocuments = new Map<number, boolean>();
+  const loginDocuments = new Map<number, { checked: boolean; affected: boolean }>();
   let approvedHosts = new Set<string>();
   const remember = (secret: Secret) => {
     if (observationFinished || !secret.value) return;
@@ -1618,7 +1617,7 @@ async function prepare(
     }
   };
   const forgetDocument = (id: number) => {
-    if (!observationFinished && loginDocuments.get(id) === false) overflow = true;
+    if (!observationFinished && loginDocuments.get(id)?.checked === false) overflow = true;
     loginDocuments.delete(id);
   };
   const contextDestroyed = ({ executionContextId }: { executionContextId: number }) => {
@@ -1672,14 +1671,20 @@ async function prepare(
       if (!record(data)) throw new Error();
       if (data.type === 'started' || data.type === 'resumed') {
         contexts.set(id, { ...context });
-        loginDocuments.set(id, false);
-      } else if (data.type === 'checkpoint') loginDocuments.set(id, true);
+        loginDocuments.set(id, {
+          checked: false,
+          affected: loginDocuments.get(id)?.affected ?? false,
+        });
+      } else if (data.type === 'checkpoint')
+        loginDocuments.set(id, {
+          checked: true,
+          affected: loginDocuments.get(id)?.affected ?? false,
+        });
       else if (data.type === 'initial-checkpoint') {
-        if (!interactionSeen && history.size === 0 && !overflow && loginDocuments.has(id))
-          loginDocuments.set(id, true);
+        const document = loginDocuments.get(id);
+        if (document && !document.affected && !overflow) document.checked = true;
       } else if (data.type === 'edit' || data.type === 'manual') {
-        interactionSeen = true;
-        loginDocuments.set(id, false);
+        loginDocuments.set(id, { checked: false, affected: true });
         if (data.type === 'manual') manualInputSeen = true;
       } else if (
         data.type === 'field' &&
@@ -1687,7 +1692,7 @@ async function prepare(
         (data.kind === 'login' || data.kind === 'password' || data.kind === 'code')
       ) {
         fieldRevision++;
-        loginDocuments.set(id, false);
+        loginDocuments.set(id, { checked: false, affected: true });
         remember({ value: data.value, kind: data.kind });
       } else overflow = true;
     } catch {
@@ -2153,7 +2158,7 @@ async function prepare(
                 ([id, { context }]) =>
                   contexts.get(id) !== context ||
                   !loginDocuments.has(id) ||
-                  (finalized && loginDocuments.get(id) !== true),
+                  (finalized && loginDocuments.get(id)?.checked !== true),
               )
             )
               throw new Error();
