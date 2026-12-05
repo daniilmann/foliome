@@ -95,6 +95,72 @@ async function shown(kernel: any, code: string) {
   assert.ok(!(await body.innerText()).includes(privateMarker));
 }
 
+async function technicalRows(data: string) {
+  const { readdir, readFile } = require('node:fs/promises');
+  const { join } = require('node:path');
+  const directory = join(data, 'logs');
+  const names: string[] = await readdir(directory).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === 'ENOENT') return [];
+    throw error;
+  });
+  return (await Promise.all(names.map((name: string) => readFile(join(directory, name), 'utf8'))))
+    .join('')
+    .trim()
+    .split('\n')
+    .filter(Boolean)
+    .map((line: string) => JSON.parse(line));
+}
+
+test(
+  'закрытие источника до подтверждения запрещает допуск и сохраняет причину',
+  { timeout: 60_000 },
+  async () => {
+    await executorStand({}, async ({ kernel, paths, calls, connect, stopCount }: any) => {
+      const { client } = await openBeforeConfirmation(kernel, calls, connect);
+      await kernel.sourcePage().close();
+      const visible = await kernel
+        .ownerPage()
+        .getByText('source-window-closed', { exact: true })
+        .waitFor({ state: 'visible', timeout: 5_000 })
+        .then(
+          () => true,
+          () => false,
+        );
+      unavailable(await client.call('current_task'));
+      assert.equal(calls.length, 0);
+      assert.equal(stopCount(), 0);
+      await kernel.close();
+      const rows = await technicalRows(paths.data);
+      assert.deepEqual(
+        {
+          visible,
+          errors: rows.filter(
+            (row: any) => row.code === 'source-window-closed' && row.level === 'error',
+          ).length,
+        },
+        { visible: true, errors: 1 },
+      );
+    });
+  },
+);
+
+test(
+  'штатное завершение подготовки не записывает закрытие источника как ошибку',
+  { timeout: 60_000 },
+  async () => {
+    await executorStand({}, async ({ kernel, paths, calls, connect }: any) => {
+      await openBeforeConfirmation(kernel, calls, connect);
+      await kernel.close();
+      const rows = await technicalRows(paths.data);
+      assert.equal(
+        rows.some((row: any) => row.code === 'source-window-closed'),
+        false,
+      );
+      assert.equal(calls.length, 0);
+    });
+  },
+);
+
 test(
   'установленное ядро допускает переходы входа только главного документа до завершения подготовки',
   { timeout: 60_000 },

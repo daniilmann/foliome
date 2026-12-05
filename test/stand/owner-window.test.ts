@@ -2,6 +2,57 @@ const assert = require('node:assert/strict');
 const test = require('node:test');
 
 test(
+  'отмена во время подтверждения возвращает свежее окно с причиной',
+  { timeout: 30_000 },
+  async () => {
+    const { attachOwnerWindow } = await import('../../core/adapters/ui/owner-window.ts');
+    const { chromium } = require(process.env.FOLIOME_STAND_PLAYWRIGHT_CORE ?? 'playwright-core');
+    const browser = await chromium.launch({
+      channel: 'chrome',
+      headless: true,
+      chromiumSandbox: true,
+    });
+    try {
+      const context = await browser.newContext({ serviceWorkers: 'block' });
+      const page = await context.newPage();
+      const source = await context.newPage();
+      let calls = 0;
+      const controller = await attachOwnerWindow({
+        context,
+        page,
+        rows: () => [],
+        onOpen: async () => {},
+        async onLoginComplete(sessionId: string) {
+          assert.equal(sessionId, 'synthetic-session');
+          calls++;
+          await source.close();
+          controller.setStatus('login-observation-failed');
+          controller.cancel();
+          return false;
+        },
+      });
+      controller.begin({ sessionId: 'synthetic-session', nonce: 'synthetic-nonce' });
+      await page.goto('https://foliome-owner.invalid/');
+      const form = page.locator('form[action="/preparation/login-complete"]');
+      assert.equal(await form.locator('[name="nonce"]').inputValue(), 'synthetic-nonce');
+      await form
+        .getByRole('button', { name: 'Вход завершён, продолжить' })
+        .click()
+        .catch(() => {});
+      assert.equal(calls, 1);
+      assert.equal(source.isClosed(), true);
+      await page.getByText('login-observation-failed', { exact: true }).waitFor({ timeout: 5_000 });
+      assert.equal(page.url(), 'https://foliome-owner.invalid/');
+      assert.equal(await page.locator('form[action="/preparation/login-complete"]').count(), 0);
+      assert.equal(await page.locator('[name="nonce"]').count(), 0);
+      assert.equal(await page.getByRole('button', { name: 'Открыть подготовку' }).count(), 1);
+    } finally {
+      await browser.close();
+    }
+  },
+);
+
+test(
   'показывает протокол в окне ядра с CSP и отклоняет запросы вне разрешённого контекста',
   { timeout: 60_000 },
   async () => {

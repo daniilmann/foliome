@@ -13,6 +13,7 @@ async function withDocuments(
     collector: Awaited<ReturnType<typeof prepareDomCollector>>;
     events: { type: string; id: number; dropped: boolean; payload: unknown }[];
     dropLateCheckpoint(id: number): void;
+    rejectNextSnapshot(): void;
     flush(): Promise<void>;
   }) => Promise<void>,
 ) {
@@ -45,10 +46,16 @@ async function withDocuments(
     const off = cdp.off.bind(cdp) as typeof on;
     const events: { type: string; id: number; dropped: boolean; payload: unknown }[] = [];
     let oldDocument: number | undefined;
+    let rejectSnapshot = false;
     let bindingListener: ((event: Binding) => void) | undefined;
     const proxy = {
-      send: (method: string, params?: Record<string, unknown>) =>
-        cdp.send(method as Parameters<typeof cdp.send>[0], params),
+      send: (method: string, params?: Record<string, unknown>) => {
+        if (method === 'DOMSnapshot.captureSnapshot' && rejectSnapshot) {
+          rejectSnapshot = false;
+          return Promise.reject(new Error('synthetic CDP failure'));
+        }
+        return cdp.send(method as Parameters<typeof cdp.send>[0], params);
+      },
       on(event: string, listener: (...args: any[]) => void) {
         if (event !== 'Runtime.bindingCalled') return on(event, listener);
         bindingListener = (message) => {
@@ -72,7 +79,16 @@ async function withDocuments(
         await cdp.send('Runtime.evaluate', { expression: '1' });
       };
       await flush();
-      await run({ page, collector, events, flush, dropLateCheckpoint: (id) => (oldDocument = id) });
+      await run({
+        page,
+        collector,
+        events,
+        flush,
+        dropLateCheckpoint: (id) => (oldDocument = id),
+        rejectNextSnapshot: () => {
+          rejectSnapshot = true;
+        },
+      });
     } finally {
       await collector.close();
     }
@@ -80,6 +96,19 @@ async function withDocuments(
     await browser.close();
   }
 }
+
+test('ошибка CDP при завершении наблюдения не допускает вход', { timeout: 30_000 }, async () => {
+  await withDocuments(async ({ page, collector, flush, rejectNextSnapshot }) => {
+    await page.getByLabel('Synthetic input').pressSequentially('SyntheticValue');
+    await flush();
+    assert.equal(collector.loginObservations().manualInputSeen, true);
+    await page.goto(`${origin}/third`);
+    await flush();
+    rejectNextSnapshot();
+    await assert.rejects(collector.finishLoginObservation(), { message: 'internal' });
+    await assert.rejects(collector.finishLoginObservation(), { message: 'internal' });
+  });
+});
 
 for (const lifecycle of ['started', 'resumed'] as const) {
   test(
