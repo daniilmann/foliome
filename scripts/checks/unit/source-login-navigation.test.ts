@@ -19,7 +19,7 @@ const protect: (
   session: Session,
   origin: string,
   active: () => boolean,
-  revoke: () => void,
+  revoke: (reason?: string) => void,
   loginPolicy?: LoginPolicy,
 ) => Promise<void> = protectSourceNetwork;
 
@@ -27,10 +27,12 @@ async function guard(...policy: [loginPolicy?: LoginPolicy]) {
   const events = new EventEmitter();
   const decisions: { method: string; requestId: string | undefined }[] = [];
   let active = true;
+  const reasons: (string | undefined)[] = [];
   let serial = 0;
   const session = {
     on: events.on.bind(events),
     async send(method: string, params?: { requestId?: string }) {
+      if (method === 'Target.sendMessageToTarget') throw new Error('synthetic-message-marker');
       if (method === 'Page.getFrameTree') {
         return { frameTree: { frame: { id: 'main-frame', url: 'about:blank' } } };
       }
@@ -45,13 +47,18 @@ async function guard(...policy: [loginPolicy?: LoginPolicy]) {
     session,
     sourceOrigin,
     () => active,
-    () => {
+    (reason?: string) => {
+      reasons.push(reason);
       active = false;
     },
     ...policy,
   );
 
   return {
+    reasons,
+    emit(event: string, value: unknown) {
+      events.emit(event, value);
+    },
     close() {
       events.emit('close', session);
     },
@@ -118,4 +125,67 @@ test('отказывает неточному origin, неизвестному �
   close();
   assert.deepEqual(await request(`${sourceOrigin}/cabinet`), [blocked]);
   assert.deepEqual(await request(`${authOrigin}/sign-in`), [blocked]);
+});
+
+test('closed session reports its fixed phase and keeps requests blocked', async () => {
+  const network = await guard();
+  network.close();
+  network.close();
+  assert.deepEqual(network.reasons, ['source-session-closed']);
+  assert.deepEqual(await network.request(`${sourceOrigin}/cabinet`), [blocked]);
+});
+
+test('replaced main document reports its fixed phase and keeps requests blocked', async () => {
+  const network = await guard();
+  network.emit('Page.frameNavigated', {
+    frame: { id: 'replacement', url: 'https://synthetic-marker.example' },
+  });
+  assert.deepEqual(network.reasons, ['source-frame-changed']);
+  assert.deepEqual(await network.request(`${sourceOrigin}/cabinet`), [blocked]);
+});
+
+test('unsupported target reports its fixed phase and keeps requests blocked', async () => {
+  const network = await guard();
+  network.emit('Target.attachedToTarget', {
+    sessionId: 'synthetic-id-marker',
+    targetInfo: { targetId: 'synthetic-target-marker', type: 'synthetic-type-marker' },
+    waitingForDebugger: false,
+  });
+  assert.deepEqual(network.reasons, ['source-target-unsupported']);
+  assert.deepEqual(await network.request(`${sourceOrigin}/cabinet`), [blocked]);
+});
+
+test('child guard setup failure reports its fixed phase and keeps requests blocked', async () => {
+  const network = await guard();
+  network.emit('Target.attachedToTarget', {
+    sessionId: 'synthetic-child',
+    targetInfo: { targetId: 'synthetic-frame', type: 'iframe' },
+    waitingForDebugger: true,
+  });
+  await nextTurn();
+  assert.deepEqual(network.reasons, ['source-target-setup']);
+  assert.deepEqual(await network.request(`${sourceOrigin}/cabinet`), [blocked]);
+});
+
+test('invalid child message reports its fixed phase and keeps requests blocked', async () => {
+  const network = await guard();
+  network.emit('Target.attachedToTarget', {
+    sessionId: 'synthetic-child',
+    targetInfo: { targetId: 'synthetic-frame', type: 'iframe' },
+    waitingForDebugger: true,
+  });
+  network.emit('Target.receivedMessageFromTarget', {
+    sessionId: 'synthetic-child',
+    message: 'synthetic-invalid-message',
+  });
+  await nextTurn();
+  assert.deepEqual(network.reasons, ['source-target-message']);
+  assert.deepEqual(await network.request(`${sourceOrigin}/cabinet`), [blocked]);
+});
+
+test('ordinary blocked requests do not revoke the active session', async () => {
+  const network = await guard();
+  assert.deepEqual(await network.request('https://synthetic-other.example/path'), [blocked]);
+  assert.deepEqual(network.reasons, []);
+  assert.deepEqual(await network.request(`${sourceOrigin}/cabinet`), [continued]);
 });

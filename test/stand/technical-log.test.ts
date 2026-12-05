@@ -206,3 +206,54 @@ test('technical log rotates on local date, file size, total size and retention a
     await rm(root, { recursive: true, force: true });
   }
 });
+
+const preparationFailureCodes = [
+  'source-frame-changed',
+  'source-target-unsupported',
+  'source-target-message',
+  'source-target-setup',
+  'source-session-closed',
+  'source-window-closed',
+  'login-document-check',
+  'login-structure-check',
+  'login-snapshot-check',
+  'login-policy-check',
+  'login-observation-failed',
+];
+
+for (const code of preparationFailureCodes) {
+  test(`fixed preparation failure ${code} survives endSession at the default level`, async () => {
+    await withLog(async ({ log, directory }: any) => {
+      log.beginSession('synthetic-session');
+      log.write({ level: 'error', code });
+      log.endSession();
+      await log.drain();
+      const { rows, bytes } = await records(directory);
+      assert.equal(rows.length, 1);
+      assert.deepEqual(Object.keys(rows[0]).sort(), ['at', 'code', 'level', 'sessionId']);
+      assert.equal(rows[0].code, code);
+      assert.equal(rows[0].level, 'error');
+      assert.equal(rows[0].sessionId, 'synthetic-session');
+      assert.ok(!bytes.includes('synthetic-private-marker'));
+    });
+  });
+}
+
+test('preparation failure records reject extra fields and unknown codes', async () => {
+  await withLog(async ({ log, directory }: any) => {
+    log.beginSession('synthetic-session');
+    log.write({ level: 'error', code: 'source-frame-changed' });
+    assert.throws(() =>
+      log.write({ level: 'error', code: 'source-frame-changed', url: 'synthetic-private-marker' }),
+    );
+    assert.throws(() => log.write({ level: 'error', code: 'synthetic-private-marker' }));
+    log.endSession();
+    await log.drain();
+    const { rows, bytes } = await records(directory);
+    assert.deepEqual(
+      rows.map((row: any) => row.code),
+      ['source-frame-changed'],
+    );
+    assert.ok(!bytes.includes('synthetic-private-marker'));
+  });
+});
