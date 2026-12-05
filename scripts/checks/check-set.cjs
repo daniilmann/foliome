@@ -22,6 +22,7 @@ const publicEntries = new Set([
   'core/adapters/browser/chrome-start.ts',
   'core/adapters/browser/collect-dom.ts',
   'core/adapters/browser/png.ts',
+  'core/adapters/browser/source-network.ts',
   'core/adapters/channel/admission.ts',
   'core/adapters/channel/preparation-mcp.ts',
   'core/adapters/executor/start.ts',
