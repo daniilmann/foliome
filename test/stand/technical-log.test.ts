@@ -315,10 +315,16 @@ test('preparation trace accepts only closed fields, enums and bounded numeric va
       outcome: 'closed',
       exitCode: 0,
     };
+    const workerFailed = {
+      ...worker,
+      outcome: 'failed',
+      reason: 'nonzero-exit',
+      exitCode: 255,
+    };
     log.write(valid);
     log.write(worker);
     assert.throws(() => log.write({ ...worker, exitCode: 7 }));
-    log.write({ ...worker, exitCode: 255 });
+    log.write(workerFailed);
     for (const invalid of [
       { ...valid, operation: 'synthetic-private-marker' },
       { ...valid, outcome: 'synthetic-private-marker' },
@@ -330,19 +336,19 @@ test('preparation trace accepts only closed fields, enums and bounded numeric va
       { ...valid, elapsedMs: 0.5 },
       { ...valid, elapsedMs: Number.MAX_SAFE_INTEGER + 1 },
       { ...valid, elapsedMs: '1' },
-      { ...worker, exitCode: -1 },
-      { ...worker, exitCode: 256 },
-      { ...worker, exitCode: 1.5 },
-      { ...worker, exitCode: '1' },
-      { ...worker, exitCode: null },
-      { ...worker, exitCode: { value: 1 } },
+      { ...workerFailed, exitCode: -1 },
+      { ...workerFailed, exitCode: 256 },
+      { ...workerFailed, exitCode: 1.5 },
+      { ...workerFailed, exitCode: '1' },
+      { ...workerFailed, exitCode: null },
+      { ...workerFailed, exitCode: { value: 1 } },
     ])
       assert.throws(() => log.write(invalid));
     await log.drain();
     const { rows, bytes } = await records(directory);
     assert.deepEqual(
       rows,
-      [valid, worker, { ...worker, exitCode: 255 }].map((event) => ({
+      [valid, worker, workerFailed].map((event) => ({
         at: '2026-01-02T03:04:05.000Z',
         sessionId: 'synthetic-session',
         ...event,
