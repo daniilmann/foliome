@@ -101,6 +101,7 @@ test('наблюдение ОС допускает только ожидаемы
     ['home', { uid: 502 }],
     ['home', { acl: ['0: group:everyone allow delete'] }],
     ['home', { acl: [homeAcl, '1: user:other allow search'] }],
+    ['home', { acl: ['0: user:other allow search', homeAcl.replace('0:', '1:')] }],
     ['home', { acl: ['0: group:everyone deny delete inherited'] }],
     ['home', { mode: 0o755, acl: [homeAcl] }],
     ['home', { uid: 502, acl: [homeAcl] }],
