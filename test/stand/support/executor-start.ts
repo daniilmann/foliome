@@ -50,6 +50,7 @@ async function stand(overrides: any, run: (fixture: any) => Promise<void>) {
   const dir = await mkdtemp(join(tmpdir(), 'executor-stand-'));
   const calls: any[] = [];
   const chromeLaunches: any[] = [];
+  const syntheticRequests: string[] = [];
   const clients: any[] = [];
   const processes: { finish: (code: number | null) => void }[] = [];
   let stops = 0;
@@ -112,6 +113,33 @@ async function stand(overrides: any, run: (fixture: any) => Promise<void>) {
           await context.route('**/*', async (route: import('playwright-core').Route) => {
             const request = route.request();
             const url = new URL(request.url());
+            if (overrides.loginRedirect) {
+              syntheticRequests.push(`${request.method()} ${request.url()}`);
+              if (request.method() === 'GET' && request.url() === 'https://cabinet.invalid/entry') {
+                await route.fulfill({
+                  contentType: 'text/html',
+                  body: '<a href="https://sign-in.invalid/form">Open sign in</a>',
+                });
+              } else if (
+                request.method() === 'GET' &&
+                request.url() === 'https://sign-in.invalid/form'
+              ) {
+                await route.fulfill({
+                  contentType: 'text/html',
+                  body: '<form action="https://cabinet.invalid/overview"><label>Synthetic password <input type="password" required></label><button>Sign in</button></form>',
+                });
+              } else if (
+                request.method() === 'GET' &&
+                url.origin === 'https://cabinet.invalid' &&
+                url.pathname === '/overview'
+              ) {
+                await route.fulfill({
+                  contentType: 'text/html',
+                  body: '<p>Synthetic cabinet</p><iframe title="sign-in frame" src="https://sign-in.invalid/form"></iframe><a href="https://sign-in.invalid/form">Sign in again</a>',
+                });
+              } else await route.abort();
+              return;
+            }
             if (
               url.origin === 'https://cabinet.invalid' &&
               request.method() === 'GET' &&
@@ -140,12 +168,13 @@ async function stand(overrides: any, run: (fixture: any) => Promise<void>) {
         ? {}
         : { peerUid: async () => executorUid }),
       source: {
-        url: sourceUrl,
+        url: overrides.loginRedirect ? 'https://cabinet.invalid/entry' : sourceUrl,
         sessionId: 'synthetic-session',
         sourceId: 'synthetic-source',
         accessId: 'synthetic-access',
         instruction: 'Inspect the synthetic overview',
       },
+      ...(overrides.loginRedirect && { loginOrigin: 'https://sign-in.invalid' }),
     });
     async function connect() {
       const socket = net.createConnection(paths.socket);
@@ -223,6 +252,7 @@ async function stand(overrides: any, run: (fixture: any) => Promise<void>) {
       paths,
       calls,
       chromeLaunches,
+      syntheticRequests,
       connect,
       finishProcess,
       stopCount: () => stops,

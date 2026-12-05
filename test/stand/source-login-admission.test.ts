@@ -35,6 +35,7 @@ const loginText = 'Sign-in waiting room';
 const cabinetText = 'Cabinet overview is ready';
 
 async function interceptSyntheticSignIn(cdp: CDPSession) {
+  let submittedValue = '';
   const responses = new Map([
     [`GET ${entry}`, { responseCode: 302, responseHeaders: [{ name: 'Location', value: login }] }],
     [
@@ -52,20 +53,27 @@ async function interceptSyntheticSignIn(cdp: CDPSession) {
       `POST ${submit}`,
       { responseCode: 303, responseHeaders: [{ name: 'Location', value: cabinet }] },
     ],
-    [`GET ${cabinet}`, { responseCode: 200, body: `<!doctype html><p>${cabinetText}</p>` }],
+    [`GET ${cabinet}`, { responseCode: 200, body: '' }],
   ]);
   // Intercept each redirect hop in Chrome before any network request is sent.
   cdp.on('Fetch.requestPaused', async ({ requestId, request }) => {
+    if (request.method === 'POST' && request.url === submit) {
+      submittedValue = new URLSearchParams(request.postData).get('password') ?? '';
+    }
     const response = responses.get(`${request.method} ${request.url}`);
     if (!response) {
       await cdp.send('Fetch.failRequest', { requestId, errorReason: 'BlockedByClient' });
       return;
     }
+    const body =
+      request.url === cabinet
+        ? `<!doctype html><p>${cabinetText}</p><p>${submittedValue.replace(/[&<>"']/g, (char) => `&#${char.charCodeAt(0)};`)}</p>`
+        : response.body;
     await cdp.send('Fetch.fulfillRequest', {
       requestId,
       responseCode: response.responseCode,
       responseHeaders: response.responseHeaders ?? [{ name: 'Content-Type', value: 'text/html' }],
-      ...(response.body && { body: Buffer.from(response.body).toString('base64') }),
+      ...(body && { body: Buffer.from(body).toString('base64') }),
     });
   });
   await cdp.send('Fetch.enable');
@@ -155,10 +163,8 @@ test(
           page.waitForURL(cabinet),
           page.getByRole('button', { name: 'Sign in' }).click(),
         ]);
-        assert.deepEqual(collector.loginObservations(), {
-          manualInputSeen: true,
-          hasKnownSecret: false,
-        });
+        assert.equal(collector.loginObservations().manualInputSeen, true);
+        assert.equal(await page.locator('body').innerText(), `${cabinetText}\n\n${password}`);
         assert.deepEqual(await snapshot(), unavailable);
         assert.deepEqual(db.prepare('SELECT snapshot_json FROM text_snapshots').all(), []);
         assert.equal(await runtime.confirmLogin(sessionId), 'confirmed');
@@ -179,7 +185,20 @@ test(
           persisted.map((row) => JSON.parse(String(row.snapshot_json))),
           [published],
         );
+        const protocol = [
+          'action_verdicts',
+          'action_outcomes',
+          'action_browser_events',
+          'action_snapshot_deviations',
+          'channel_denials',
+          'action_log_events',
+        ].flatMap((table) => db.prepare(`SELECT * FROM ${table}`).all());
         for (const marker of [new URL(loginOrigin).host, loginText, password]) {
+          assert.ok(!JSON.stringify(protocol).includes(marker), `protocol contains ${marker}`);
+          assert.ok(
+            !JSON.stringify(persisted).includes(marker),
+            `stored snapshot contains ${marker}`,
+          );
           assert.ok(!text.includes(marker), `snapshot contains ${marker}`);
         }
       } finally {

@@ -96,6 +96,73 @@ async function shown(kernel: any, code: string) {
 }
 
 test(
+  'установленное ядро допускает переходы входа только главного документа до завершения подготовки',
+  { timeout: 60_000 },
+  async () => {
+    await executorStand(
+      { loginRedirect: true },
+      async ({ kernel, paths, calls, connect, syntheticRequests }: any) => {
+        const { client } = await openBeforeConfirmation(kernel, calls, connect);
+        const source = kernel.sourcePage();
+        const childRequests: string[] = [];
+        source.on('request', (request: import('playwright-core').Request) => {
+          if (request.frame() !== source.mainFrame()) childRequests.push(request.url());
+        });
+        await Promise.all([
+          source.waitForURL('https://sign-in.invalid/form'),
+          source.getByRole('link', { name: 'Open sign in' }).click(),
+        ]);
+        assert.equal(source.url(), 'https://sign-in.invalid/form');
+        await source.getByLabel('Synthetic password').fill('synthetic-password');
+        await Promise.all([
+          source.waitForURL(
+            (url: URL) => url.origin === 'https://cabinet.invalid' && url.pathname === '/overview',
+            { timeout: 5_000 },
+          ),
+          source.getByRole('button', { name: 'Sign in', exact: true }).click(),
+        ]);
+        await source.locator('iframe').waitFor();
+        assert.ok(childRequests.includes('https://sign-in.invalid/form'));
+        assert.equal(
+          syntheticRequests.filter((value: string) => value === 'GET https://sign-in.invalid/form')
+            .length,
+          1,
+        );
+        assert.ok(syntheticRequests.includes('GET https://cabinet.invalid/entry'));
+        assert.ok(
+          syntheticRequests.some((value: string) =>
+            value.startsWith('GET https://cabinet.invalid/overview'),
+          ),
+        );
+        await submitOwnerConfirmation(kernel.ownerPage());
+        await waitUntil(() => calls.length === 1, 'executor must start after confirmation');
+        const { DatabaseSync } = require('node:sqlite');
+        const db = new DatabaseSync(paths.database, { readOnly: true });
+        try {
+          const events = db
+            .prepare('SELECT kind, method, host, path FROM action_browser_events ORDER BY id')
+            .all();
+          assert.ok(events.some((event: any) => event.host === '…' && event.path === '/…'));
+          assert.ok(!JSON.stringify(events).includes('sign-in.invalid'));
+        } finally {
+          db.close();
+        }
+        await source
+          .getByRole('link', { name: 'Sign in again' })
+          .click()
+          .catch(() => {});
+        assert.equal(
+          syntheticRequests.filter((value: string) => value === 'GET https://sign-in.invalid/form')
+            .length,
+          1,
+        );
+        unavailable(await client.call('snapshot'));
+      },
+    );
+  },
+);
+
+test(
   'занятый порт проверки PF закрывает запуск и показывает причину',
   { timeout: 60_000 },
   async () => {
