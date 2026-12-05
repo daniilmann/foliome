@@ -1,3 +1,3 @@
-# Foliome 1.0.21
+# Foliome 1.0.22
 
-Foliome recognizes the stock macOS restriction on deleting the owner’s home directory when starting the executor. Complete sign-in and confirm once in the owner window. The home directory must have the expected owner and private mode. Install this release through the in-app updater.
+If the source closes during preparation or the login check fails, the owner window shows the affected phase. The technical log records a fixed code even at its default level. Return to the main window to see the status. Install this release through the in-app updater.
