@@ -1,3 +1,4 @@
+import type { PreparationFailure } from '../preparation-failure.ts';
 import type { ReleaseCard } from '../update/install.ts';
 import type { LogProtocolRow } from '../store/action-protocol.ts';
 import type { TechnicalLogLevel } from '../technical-log.ts';
@@ -179,6 +180,25 @@ async function attach({
     return `<section><h2>${card.kind === 'previous' ? 'Предыдущая версия' : 'Обновление'}</h2><p>Версия v${text(card.from)} → v${text(card.to)}</p>${warnings}<p>Нужен пароль администратора: ${card.password ? 'да' : 'нет'}.</p><p>Переутверждать версии источников не нужно.</p>${engaged || opening ? '<p>Доступно после завершения подготовки.</p>' : ''}<p>Node.js ${card.node.map(text).join(' → ')} · Codex ${card.codex.map(text).join(' → ')} · playwright-core ${card.playwright.map(text).join(' → ')}</p>${card.notes ? `<p>Примечание разработчика</p><pre>${text(card.notes)}</pre>` : ''}${form}</section>`;
   }
 
+  const failureText: Record<PreparationFailure, string> = {
+    'source-frame-changed': 'Документ источника изменился. Подготовка остановлена.',
+    'source-target-unsupported':
+      'Обнаружен неподдерживаемый элемент браузера. Подготовка остановлена.',
+    'source-target-message': 'Не удалось проверить сообщение браузера. Подготовка остановлена.',
+    'source-target-setup': 'Не удалось настроить проверку браузера. Подготовка остановлена.',
+    'source-session-closed': 'Соединение с браузером источника закрыто. Подготовка остановлена.',
+    'source-window-closed': 'Окно источника закрыто. Подготовка остановлена.',
+    'login-document-check':
+      'Не удалось проверить документ при подтверждении входа. Подготовка остановлена.',
+    'login-structure-check':
+      'Не удалось проверить структуру документа при подтверждении входа. Подготовка остановлена.',
+    'login-snapshot-check':
+      'Не удалось проверить снимок при подтверждении входа. Подготовка остановлена.',
+    'login-policy-check':
+      'Не удалось завершить проверку доступа при подтверждении входа. Подготовка остановлена.',
+    'login-observation-failed': 'Не удалось завершить наблюдение входа. Подготовка остановлена.',
+  };
+
   function render(): string {
     const table = renderProtocol(rows(), logEvents?.());
     const form =
@@ -187,8 +207,11 @@ async function attach({
           ? `<form method="post" action="${openEndpoint}"><button type="submit">Открыть подготовку</button></form>`
           : ''
         : `${loginPending ? '<p>Завершите вход в окне источника и продолжите.</p>' : ''}<form method="post" action="${endpoint}"><input type="hidden" name="sessionId" value="${escapeAttribute(pending.sessionId)}"><input type="hidden" name="nonce" value="${escapeAttribute(pending.nonce)}"><button type="submit">Вход завершён, продолжить</button></form>`;
+    const explanation = Object.hasOwn(failureText, status)
+      ? failureText[status as PreparationFailure]
+      : '';
     const diagnostics = onLogLevel ? `<a href="${logLevelEndpoint}">Технический журнал</a>` : '';
-    return `<!doctype html><html lang="ru"><head><meta charset="utf-8"><title>Протокол</title></head><body>${table}${form}<p>${escapeAttribute(status)}</p><p>${escapeAttribute(releaseStatus)}</p>${[...releases.values()].map(renderRelease).join('')}${diagnostics}</body></html>`;
+    return `<!doctype html><html lang="ru"><head><meta charset="utf-8"><title>Протокол</title></head><body>${table}${form}<p>${escapeAttribute(explanation)}</p><p>${escapeAttribute(status)}</p><p>${escapeAttribute(releaseStatus)}</p>${[...releases.values()].map(renderRelease).join('')}${diagnostics}</body></html>`;
   }
 
   function renderDiagnostics(): string {
@@ -270,6 +293,7 @@ async function attach({
     }
   });
   await context.route('**/*', async (route) => {
+    let requestPosting = false;
     try {
       const request = route.request();
       const url = request.url();
@@ -304,7 +328,7 @@ async function attach({
         const body = buffer.toString('utf8');
         const selected = technicalLogLevels.find((level) => body === `level=${level}`);
         if (!selected) throw new Error('refused');
-        posting = true;
+        posting = requestPosting = true;
         onLogLevel(selected);
         logLevel = selected;
         showingDiagnostics = false;
@@ -331,7 +355,7 @@ async function attach({
         )
           throw new Error('refused');
         opening = true;
-        posting = true;
+        posting = requestPosting = true;
         status = '';
         try {
           await onOpen();
@@ -376,7 +400,7 @@ async function attach({
           releases.delete(kind);
           matched = true;
           applying = true;
-          posting = true;
+          posting = requestPosting = true;
           try {
             if (await onRelease(body.sessionId)) {
               await route.abort().catch(() => {});
@@ -404,7 +428,7 @@ async function attach({
           body.nonce !== pending.nonce
         )
           throw new Error('refused');
-        posting = true;
+        posting = requestPosting = true;
         const attempt = preparation;
         pending = null;
         const result = confirmation.handle({ method: 'POST', path: endpoint, frame, origin, body });
@@ -420,13 +444,17 @@ async function attach({
         return;
       }
     } catch {
-      posting = false;
       // Any failure refuses the request without passing it to another handler.
     }
     try {
       await route.abort();
     } catch {
       /* The request may already be gone. */
+    } finally {
+      if (requestPosting) {
+        posting = false;
+        if (dirty) refresh();
+      }
     }
   });
   subscription.unsubscribe = rows.subscribe?.(refresh);

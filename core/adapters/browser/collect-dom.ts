@@ -1,3 +1,4 @@
+import type { PreparationFailure } from '../preparation-failure.ts';
 import type { ActionFacts } from '../../domain/action-verdict.ts';
 import type { ExpectedDocument } from './login-snapshot.ts';
 
@@ -2014,9 +2015,11 @@ async function prepare(
     async function verifyLogin(
       finish: boolean,
       finalize?: FinalizeLogin,
+      report?: (code: PreparationFailure) => void,
     ): Promise<'finished' | 'login-pending' | undefined> {
       if (loginOrigin && frameOrigins.get(mainFrameId) === loginOrigin)
         return finish ? 'login-pending' : undefined;
+      let phase: PreparationFailure = 'login-document-check';
       const manualAtConfirmation = manualInputSeen;
       const revisionAtConfirmation = frameRevision;
       try {
@@ -2174,6 +2177,7 @@ async function prepare(
             assertDocumentsCurrent(finalized);
           }
 
+          phase = 'login-structure-check';
           await checkShadows();
           await checkDocuments();
           if (!finish) return;
@@ -2203,6 +2207,7 @@ async function prepare(
           )
             throw new Error();
           assertDocumentsCurrent(true);
+          phase = 'login-snapshot-check';
           const snapshot = await cdp.send('DOMSnapshot.captureSnapshot', {
             computedStyles: loginSnapshotStyles,
           });
@@ -2211,6 +2216,7 @@ async function prepare(
           assertLoginSnapshot(snapshot, expected, initial.frame.id, sourceOrigin, remember);
           if (overflow) throw new Error();
           if (includeLoader) {
+            phase = 'login-policy-check';
             const { id: frameId, url, loaderId } = initial.frame;
             const document = expected.get(frameId);
             if (frameId !== mainFrameId || !loaderId || !document) throw new Error();
@@ -2250,6 +2256,7 @@ async function prepare(
           return 'finished';
         });
       } catch {
+        if (finish) report?.(phase);
         overflow = true;
         throw new Error('internal');
       }
@@ -2275,9 +2282,10 @@ async function prepare(
       },
       async finishLoginObservation(
         finalize?: FinalizeLogin,
+        report?: (code: PreparationFailure) => void,
       ): Promise<'finished' | 'login-pending'> {
         if (closed || overflow || observationFinished) throw new Error('internal');
-        const observed = await verifyLogin(true, finalize);
+        const observed = await verifyLogin(true, finalize, report);
         if (closed || overflow) throw new Error('internal');
         if (observed === undefined) throw new Error('internal');
         return observed;

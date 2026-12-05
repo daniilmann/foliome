@@ -1,3 +1,4 @@
+import type { PreparationFailure } from './preparation-failure.ts';
 import type { Socket } from 'node:net';
 import type { createPreparationRuntime } from '../main.ts';
 import type { prepareDomCollector } from './browser/collect-dom.ts';
@@ -262,6 +263,7 @@ async function createInstalled(options: Options) {
         () => true,
         () => false,
       );
+      await log.drain();
       for (const socket of sockets) socket.destroy();
       await channelClose?.();
       try {
@@ -326,14 +328,22 @@ async function createInstalled(options: Options) {
           const loginPolicy = loginOrigin
             ? { authOrigin: loginOrigin, manualLoginActive: () => manualLogin }
             : undefined;
-          const revokeSource = () => {
-            if (generation !== token) return;
+          let failureRecorded = false;
+          const recordFailure = (code: PreparationFailure) => {
+            if (closed || generation !== token || failureRecorded) return;
+            failureRecorded = true;
+            log.write({ level: 'error', code });
+            window?.setStatus(code);
+          };
+          const revokeSource = (code: PreparationFailure) => {
+            if (closed || generation !== token) return;
+            recordFailure(code);
             running = false;
             generation++;
             stopWorker();
             void runtime?.closeSource().catch(() => {});
           };
-          page.on('close', revokeSource);
+          page.on('close', () => revokeSource('source-window-closed'));
           await sourceContext.route('**/*', async (route) => {
             try {
               const request = route.request();
@@ -383,25 +393,31 @@ async function createInstalled(options: Options) {
           check();
           const localCollector = collector;
           finishLogin = () =>
-            localCollector.finishLoginObservation(
-              loginPolicy &&
-                (async (document) => {
-                  check();
-                  manualLogin = false;
-                  const { frameTree } = await network.send('Page.getFrameTree');
-                  const frame = frameTree?.frame;
-                  if (
-                    frame?.id !== document.frameId ||
-                    frame.loaderId !== document.loaderId ||
-                    frame.url !== document.url
-                  )
-                    throw new Error('session-unavailable');
-                  const { root } = await network.send('DOM.getDocument', { depth: 0 });
-                  if (root?.nodeType !== 9 || root.backendNodeId !== document.backendNodeId)
-                    throw new Error('session-unavailable');
-                  check();
-                }),
-            );
+            localCollector
+              .finishLoginObservation(
+                loginPolicy &&
+                  (async (document) => {
+                    check();
+                    manualLogin = false;
+                    const { frameTree } = await network.send('Page.getFrameTree');
+                    const frame = frameTree?.frame;
+                    if (
+                      frame?.id !== document.frameId ||
+                      frame.loaderId !== document.loaderId ||
+                      frame.url !== document.url
+                    )
+                      throw new Error('session-unavailable');
+                    const { root } = await network.send('DOM.getDocument', { depth: 0 });
+                    if (root?.nodeType !== 9 || root.backendNodeId !== document.backendNodeId)
+                      throw new Error('session-unavailable');
+                    check();
+                  }),
+                recordFailure,
+              )
+              .catch(() => {
+                recordFailure('login-observation-failed');
+                throw new Error('internal');
+              });
           let navigationMethod = 'GET';
           type EventPage = { on(event: string, listener: (value: never) => void): unknown };
           const events = page as unknown as EventPage;
@@ -461,7 +477,7 @@ async function createInstalled(options: Options) {
           await page.goto(url.href);
           check();
         } catch (error) {
-          await closeSource();
+          if (generation === token) await closeSource();
           throw error;
         }
       },

@@ -1,14 +1,21 @@
+import type { PreparationFailure } from './preparation-failure.ts';
 import type { Stats } from 'node:fs';
 
 const { constants } = require('node:fs') as typeof import('node:fs');
 const fs = require('node:fs/promises') as typeof import('node:fs/promises');
 const path = require('node:path') as typeof import('node:path');
 
+const { failureCodes } =
+  require('./preparation-failure.ts') as typeof import('./preparation-failure.ts');
+
 const levels = Object.freeze(['error', 'warn', 'info', 'debug'] as const);
 export type TechnicalLogLevel = (typeof levels)[number];
 type BrowserKind = 'main-frame-navigation' | 'non-get-request';
 type Event =
-  | Readonly<{ level: 'error'; code: 'protocol-unavailable' | 'action-denial-limit' }>
+  | Readonly<{
+      level: 'error';
+      code: 'protocol-unavailable' | 'action-denial-limit' | PreparationFailure;
+    }>
   | Readonly<{ level: 'warn'; code: 'channel-denied' }>
   | Readonly<{ level: 'info'; code: 'started' }>
   | Readonly<{
@@ -75,8 +82,16 @@ function checked(value: Event): Event {
     )
       return invalid();
   }
-  if (level === 'error' && (code === 'protocol-unavailable' || code === 'action-denial-limit'))
-    return { level, code };
+  if (
+    level === 'error' &&
+    (code === 'protocol-unavailable' ||
+      code === 'action-denial-limit' ||
+      failureCodes.some((item) => item === code))
+  )
+    return {
+      level,
+      code: code as PreparationFailure | 'protocol-unavailable' | 'action-denial-limit',
+    };
   if (level === 'warn' && code === 'channel-denied') return { level, code };
   if (level === 'info' && code === 'started') return { level, code };
   if (browser) {

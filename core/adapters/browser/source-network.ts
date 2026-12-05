@@ -1,3 +1,4 @@
+import type { PreparationFailure } from '../preparation-failure.ts';
 import type { CDPSession } from 'playwright-core';
 import type { LoginPolicy } from './source-origin.ts';
 const { allowsSourceDocument, httpsRequestOrigin, parseLoginOrigin } =
@@ -106,7 +107,7 @@ async function protect(
   session: Session,
   origin: string,
   active: () => boolean,
-  revoke: () => void,
+  revoke: (reason: PreparationFailure) => void,
   login?: LoginPolicy,
 ): Promise<void> {
   const policy = login && parseLoginOrigin(login.authOrigin, origin) ? login : undefined;
@@ -135,7 +136,7 @@ async function protect(
             !policy.manualLoginActive() &&
             httpsRequestOrigin(frame.url) !== origin)
         )
-          revoke();
+          revoke('source-frame-changed');
       });
     }
     on('Fetch.requestPaused', (event) => {
@@ -167,7 +168,7 @@ async function protect(
       try {
         children.get(sessionId)?.receive(message);
       } catch {
-        if (active()) revoke();
+        if (active()) revoke('source-target-message');
       }
     });
     on('Target.detachedFromTarget', ({ sessionId }) => {
@@ -178,7 +179,7 @@ async function protect(
       if (!active()) return;
       const isFrame = targetInfo.type === 'iframe';
       if (!isFrame && targetInfo.type !== 'worker') {
-        revoke();
+        revoke('source-target-unsupported');
         return;
       }
       const child = childSession(send, sessionId);
@@ -187,7 +188,7 @@ async function protect(
         await guard(child.send, child.on, isFrame ? targetInfo.targetId : undefined);
         if (active() && waitingForDebugger) await child.send('Runtime.runIfWaitingForDebugger');
       })().catch(() => {
-        if (active() && children.get(sessionId) === child) revoke();
+        if (active() && children.get(sessionId) === child) revoke('source-target-setup');
       });
     });
     if (frameId) {
@@ -208,7 +209,7 @@ async function protect(
     );
   }
   session.on('close', () => {
-    if (active()) revoke();
+    if (active()) revoke('source-session-closed');
   });
   await guard(rootSend, rootOn, rootId);
 }
