@@ -174,26 +174,44 @@ test('завершённый ввод не загрязняет следующи
   });
 });
 
-test(
-  'грязное наблюдение без завершающей отметки не допускает вход',
-  { timeout: 30_000 },
-  async () => {
-    await withDocuments(async ({ page, collector, events, flush, dropLateCheckpoint }) => {
-      const started = events.find((event) => event.type === 'started');
-      assert.ok(started);
-      await page.getByLabel('Synthetic input').fill('synthetic');
-      await flush();
-      assert.equal(collector.loginObservations().hasKnownSecret, true);
-      dropLateCheckpoint(started.id);
-      await page.evaluate(() => dispatchEvent(new PageTransitionEvent('pagehide')));
-      await page.goto(`${origin}/second`);
-      assert.ok(events.some((event) => event.id === started.id && event.dropped));
-      assert.throws(() => collector.eventAddress(`${origin}/second`), /internal/);
-      await assert.rejects(collector.checkpointLogin(), /internal/);
-      await assert.rejects(collector.finishLoginObservation(), /internal/);
-    });
-  },
-);
+for (const lifecycle of ['started', 'resumed'] as const) {
+  test(
+    `грязное наблюдение ${lifecycle} без завершающей отметки не допускает вход`,
+    { timeout: 30_000 },
+    async () => {
+      await withDocuments(async ({ page, collector, events, flush, dropLateCheckpoint }) => {
+        const started = events.find((event) => event.type === 'started');
+        assert.ok(started);
+        await page.getByLabel('Synthetic input').fill('synthetic');
+        await flush();
+        assert.equal(collector.loginObservations().hasKnownSecret, true);
+        if (lifecycle === 'resumed') {
+          await page.evaluate(() =>
+            dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true })),
+          );
+          await flush();
+          const prior = events.filter((event) => event.id === started.id);
+          const fieldIndex = prior.findIndex((event) => event.type === 'field');
+          const resumedIndex = prior.findLastIndex((event) => event.type === 'resumed');
+          assert.ok(fieldIndex >= 0);
+          assert.ok(resumedIndex > fieldIndex);
+          assert.equal(prior[resumedIndex + 1]?.type, 'initial-checkpoint');
+          assert.equal(
+            prior.slice(resumedIndex + 2).some((event) => event.type === 'checkpoint'),
+            false,
+          );
+        }
+        dropLateCheckpoint(started.id);
+        await page.evaluate(() => dispatchEvent(new PageTransitionEvent('pagehide')));
+        await page.goto(`${origin}/second`);
+        assert.ok(events.some((event) => event.id === started.id && event.dropped));
+        assert.throws(() => collector.eventAddress(`${origin}/second`), /internal/);
+        await assert.rejects(collector.checkpointLogin(), /internal/);
+        await assert.rejects(collector.finishLoginObservation(), /internal/);
+      });
+    },
+  );
+}
 
 for (const checkpoint of [false, true]) {
   test(
