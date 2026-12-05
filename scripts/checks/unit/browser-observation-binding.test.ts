@@ -521,6 +521,119 @@ class LoginField {
   }
 }
 
+for (const transition of ['started', 'resumed', 'field', 'unknown'] as const) {
+  test(`наблюдение ${transition} при потере контекста`, async () => {
+    const { prepareDomCollector } = await import('../../../core/adapters/browser/collect-dom.ts');
+    const cdp = port();
+    const worlds = new Map<number, ReturnType<typeof createContext>>();
+    const listeners = new Map<number, Map<string, () => void>>();
+    const reports = new Map<number, string[]>();
+    let source = '';
+    let worldName = '';
+    let scan = () => {};
+    let broken = false;
+    const fields: LoginField[] = [];
+    const start = (id: number) => {
+      const handlers = new Map<string, () => void>();
+      listeners.set(id, handlers);
+      reports.set(id, []);
+      const world = createContext({
+        location: new URL(url),
+        document: {
+          documentElement: {},
+          createTreeWalker: () => {
+            if (broken) throw new Error('synthetic scan failure');
+            const remaining = [...fields];
+            return { nextNode: () => remaining.shift() };
+          },
+        },
+        HTMLInputElement: LoginField,
+        HTMLTextAreaElement: class {},
+        NodeFilter: { SHOW_ELEMENT: 1 },
+        MutationObserver: class {
+          constructor(callback: () => void) {
+            scan = callback;
+          }
+          observe() {}
+          disconnect() {}
+        },
+        setInterval() {},
+        clearInterval() {},
+        addEventListener(type: string, handler: () => void) {
+          handlers.set(type, handler);
+        },
+        removeEventListener() {},
+        __foliomeLoginObservation(payload: string) {
+          reports.get(id)!.push(JSON.parse(payload).type);
+          cdp.events.emit('Runtime.bindingCalled', {
+            name: '__foliomeLoginObservation',
+            executionContextId: id,
+            payload,
+          });
+        },
+      });
+      Object.assign(world, { window: world, top: world, length: 0 });
+      worlds.set(id, world);
+      cdp.events.emit('Runtime.executionContextCreated', {
+        context: { id, name: worldName, origin: new URL(url).origin, auxData: { frameId: 'root' } },
+      });
+      runInContext(source, world);
+    };
+    const collector = await prepareDomCollector(
+      {
+        ...cdp,
+        async send(method, params) {
+          if (method === 'Page.addScriptToEvaluateOnNewDocument') {
+            source = String(params?.source);
+            worldName = String(params?.worldName);
+            start(101);
+            return { identifier: 'script' };
+          }
+          if (method === 'DOM.getDocument') return { root: { nodeType: 9 } };
+          if (method === 'Runtime.evaluate') {
+            const world = worlds.get(Number(params?.contextId));
+            assert.ok(world);
+            return { result: { value: runInContext(String(params?.expression), world) } };
+          }
+          return cdp.send(method, params);
+        },
+      },
+      { sourceHost: 'source.example' },
+    );
+    try {
+      if (transition === 'resumed') {
+        const show = listeners.get(101)!.get('pageshow');
+        assert.ok(show);
+        show();
+      }
+      if (transition === 'field' || transition === 'unknown') {
+        assert.equal(
+          runInContext('globalThis.__foliomeLogin.checkpoint()', worlds.get(101)!),
+          true,
+        );
+        assert.equal(collector.loginObservations().manualInputSeen, false);
+        if (transition === 'field') fields.push(new LoginField('text', 'synthetic'));
+        else broken = true;
+        scan();
+        assert.deepEqual(reports.get(101)!.slice(-2), ['checkpoint', transition]);
+      } else assert.deepEqual(reports.get(101)!.slice(-2), [transition, 'checkpoint']);
+      assert.equal(collector.loginObservations().manualInputSeen, false);
+      cdp.events.emit('Runtime.executionContextDestroyed', { executionContextId: 101 });
+      if (transition === 'field' || transition === 'unknown') {
+        await assert.rejects(collector.checkpointLogin(), { message: 'internal' });
+        await assert.rejects(collector.finishLoginObservation(), { message: 'internal' });
+        return;
+      }
+      start(202);
+      await collector.checkpointLogin();
+      assert.equal(await collector.finishLoginObservation(), 'login-pending');
+      assert.equal(collector.loginObservations().manualInputSeen, false);
+    } finally {
+      await collector.close();
+    }
+  });
+}
+
 for (const state of [
   'clear',
   'no-action',
