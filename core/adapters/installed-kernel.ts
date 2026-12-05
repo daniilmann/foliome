@@ -332,12 +332,22 @@ async function createInstalled(options: Options) {
           const recordFailure = (code: PreparationFailure) => {
             if (closed || generation !== token || failureRecorded) return;
             failureRecorded = true;
-            log.write({ level: 'error', code });
-            window?.setStatus(code);
+            try {
+              log.write({ level: 'error', code });
+            } catch {
+              // Diagnostics must not prevent revocation.
+            }
+            if (closed || generation !== token) return;
+            try {
+              window?.setStatus(code);
+            } catch {
+              // Diagnostics must not prevent revocation.
+            }
           };
           const revokeSource = (code: PreparationFailure) => {
             if (closed || generation !== token) return;
             recordFailure(code);
+            if (closed || generation !== token) return;
             running = false;
             generation++;
             stopWorker();

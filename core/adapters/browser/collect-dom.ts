@@ -2256,8 +2256,12 @@ async function prepare(
           return 'finished';
         });
       } catch {
-        if (finish) report?.(phase);
         overflow = true;
+        try {
+          if (finish) report?.(phase);
+        } catch {
+          // Diagnostics must not change the refusal.
+        }
         throw new Error('internal');
       }
     }
