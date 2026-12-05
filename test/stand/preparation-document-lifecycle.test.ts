@@ -107,10 +107,10 @@ for (const lifecycle of ['started', 'resumed'] as const) {
         );
         const firstEvents = events.filter((event) => event.id === started.id && !event.dropped);
         const startedIndex = firstEvents.findIndex((event) => event.type === 'started');
-        assert.equal(firstEvents[startedIndex + 1]?.type, 'checkpoint');
+        assert.equal(firstEvents[startedIndex + 1]?.type, 'initial-checkpoint');
         if (lifecycle === 'resumed') {
           const resumedIndex = firstEvents.findLastIndex((event) => event.type === 'resumed');
-          assert.equal(firstEvents[resumedIndex + 1]?.type, 'checkpoint');
+          assert.equal(firstEvents[resumedIndex + 1]?.type, 'initial-checkpoint');
         }
         await collector.checkpointLogin();
         assert.equal(await collector.finishLoginObservation(), 'login-pending');

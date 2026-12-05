@@ -521,7 +521,7 @@ class LoginField {
   }
 }
 
-for (const transition of ['started', 'resumed', 'field', 'unknown'] as const) {
+for (const transition of ['started', 'resumed', 'field', 'unknown', 'manual'] as const) {
   test(`наблюдение ${transition} при потере контекста`, async () => {
     const { prepareDomCollector } = await import('../../../core/adapters/browser/collect-dom.ts');
     const cdp = port();
@@ -601,7 +601,14 @@ for (const transition of ['started', 'resumed', 'field', 'unknown'] as const) {
       { sourceHost: 'source.example' },
     );
     try {
-      if (transition === 'resumed') {
+      if (transition === 'manual') {
+        cdp.events.emit('Runtime.bindingCalled', {
+          name: '__foliomeLoginObservation',
+          executionContextId: 101,
+          payload: JSON.stringify({ type: 'manual' }),
+        });
+      }
+      if (transition === 'resumed' || transition === 'manual') {
         const show = listeners.get(101)!.get('pageshow');
         assert.ok(show);
         show();
@@ -616,15 +623,18 @@ for (const transition of ['started', 'resumed', 'field', 'unknown'] as const) {
         else broken = true;
         scan();
         assert.deepEqual(reports.get(101)!.slice(-2), ['checkpoint', transition]);
-      } else assert.deepEqual(reports.get(101)!.slice(-2), [transition, 'checkpoint']);
-      assert.equal(collector.loginObservations().manualInputSeen, false);
+      } else if (transition !== 'manual')
+        assert.deepEqual(reports.get(101)!.slice(-2), [transition, 'initial-checkpoint']);
+      assert.equal(collector.loginObservations().manualInputSeen, transition === 'manual');
       cdp.events.emit('Runtime.executionContextDestroyed', { executionContextId: 101 });
-      if (transition === 'field' || transition === 'unknown') {
+      start(202);
+      if (transition === 'field' || transition === 'unknown' || transition === 'manual') {
         await assert.rejects(collector.checkpointLogin(), { message: 'internal' });
         await assert.rejects(collector.finishLoginObservation(), { message: 'internal' });
+        if (transition === 'manual')
+          assert.deepEqual(reports.get(101)!.slice(-2), ['resumed', 'initial-checkpoint']);
         return;
       }
-      start(202);
       await collector.checkpointLogin();
       assert.equal(await collector.finishLoginObservation(), 'login-pending');
       assert.equal(collector.loginObservations().manualInputSeen, false);
