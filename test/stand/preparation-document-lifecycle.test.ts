@@ -31,6 +31,12 @@ async function withDocuments(
           body: '<!doctype html><title>Synthetic document</title><input type="password" aria-label="Synthetic input">',
         });
       }
+      if (address === `${origin}/third`) {
+        return route.fulfill({
+          contentType: 'text/html',
+          body: '<!doctype html><title>Cabinet</title>',
+        });
+      }
       return route.abort();
     });
     const page = await context.newPage();
@@ -120,6 +126,53 @@ for (const lifecycle of ['started', 'resumed'] as const) {
     },
   );
 }
+
+test('завершённый ввод не загрязняет следующий чистый документ', { timeout: 30_000 }, async () => {
+  await withDocuments(async ({ page, collector, events, flush, dropLateCheckpoint }) => {
+    const first = events.find((event) => event.type === 'started');
+    assert.ok(first);
+    await page.getByLabel('Synthetic input').pressSequentially('SyntheticValue');
+    await flush();
+    assert.deepEqual(collector.loginObservations(), {
+      manualInputSeen: true,
+      hasKnownSecret: true,
+    });
+    await collector.checkpointLogin();
+    await page.goto(`${origin}/second`);
+    await flush();
+    const second = events.find((event) => event.type === 'started' && event.id !== first.id);
+    assert.ok(second);
+    assert.ok(
+      events.some(
+        (event) => event.id === first.id && event.type === 'checkpoint' && !event.dropped,
+      ),
+    );
+    assert.ok(
+      events.some((event) => event.id === second.id && event.type === 'initial-checkpoint'),
+    );
+    dropLateCheckpoint(second.id);
+    await page.evaluate(() => dispatchEvent(new PageTransitionEvent('pagehide')));
+    await page.goto(`${origin}/third`);
+    await flush();
+    assert.ok(events.some((event) => event.id === second.id && event.dropped));
+    assert.ok(
+      events.some(
+        (event) => event.type === 'started' && event.id !== first.id && event.id !== second.id,
+      ),
+    );
+    assert.doesNotThrow(
+      () => collector.eventAddress(`${origin}/third`),
+      'clean cabinet navigation remains admissible',
+    );
+    assert.deepEqual(collector.loginObservations(), {
+      manualInputSeen: true,
+      hasKnownSecret: true,
+    });
+    await collector.checkpointLogin();
+    assert.equal(await collector.finishLoginObservation(), 'finished');
+    assert.equal(collector.eventAddress(`${origin}/SyntheticValue`).path, '/[секрет]');
+  });
+});
 
 test(
   'грязное наблюдение без завершающей отметки не допускает вход',
