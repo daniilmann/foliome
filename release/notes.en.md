@@ -1,3 +1,3 @@
-# Foliome 1.0.19
+# Foliome 1.0.20
 
-Preparation now stays open when the browser replaces a document after a complete initial scan. Foliome records that scan when a document starts or resumes. Finish signing in normally, then confirm once in the owner window. The existing checks for an incomplete observation and a stale document still apply.
+Preparation stays open through ordinary cabinet page changes after sign-in. Finish signing in and confirm once in the owner window. Foliome checks each document separately and keeps known login values masked across navigation. If a document containing login input disappears before its final scan, preparation still stops. This release updates the local application. System settings and the trusted installer base are unchanged.
