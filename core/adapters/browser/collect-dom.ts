@@ -795,7 +795,7 @@ function observationScript(origin: string, loginOrigin?: string): string {
     function show() {
       if (finishing) finishing.changed = true;
       report({ type: 'resumed' });
-      scan();
+      checkpoint();
     }
     const observedScopes = new WeakSet();
     const observer = new MutationObserver(scan);
@@ -848,7 +848,7 @@ function observationScript(origin: string, loginOrigin?: string): string {
       },
     };
     report({ type: 'started' });
-    scan();
+    checkpoint();
   })()`;
 }
 const deadline = 5000;
