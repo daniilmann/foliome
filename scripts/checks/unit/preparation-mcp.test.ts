@@ -100,6 +100,10 @@ function isError(value: unknown) {
   return response.error || (response.result && object(response.result).isError);
 }
 
+function errorCode(value: unknown) {
+  return object(object(value).error).code;
+}
+
 test('согласует MCP и объявляет только ограниченные инструменты', async () => {
   const create = await loadMcp();
   const f = fixture();
@@ -134,6 +138,125 @@ test('согласует MCP и объявляет только ограниче
   assert.equal(options.additionalProperties, false);
   assert.deepEqual(Object.keys(object(options.properties)), ['deep']);
   assert.equal(object(object(options.properties).deep).type, 'boolean');
+  assert.deepEqual(f.calls, []);
+});
+
+test('tools/list с числовым progressToken возвращает тот же список инструментов', async () => {
+  const create = await loadMcp();
+  const f = fixture();
+  const handler = create(f.ports);
+  await handshake(handler);
+  const baseline = result(await handler(request(2, 'tools/list')));
+  const list = array(baseline.tools).map(object);
+  assert.deepEqual(list.map((tool) => tool.name).sort(), ['current_task', 'readText', 'snapshot']);
+  const reply = await handler(request(3, 'tools/list', { _meta: { progressToken: 1 } }));
+  assert.deepEqual(reply, { jsonrpc: '2.0', id: 3, result: baseline });
+  assert.deepEqual(f.calls, []);
+});
+
+for (const progressToken of ['synthetic-progress', 1]) {
+  test(`tools/call принимает progressToken типа ${typeof progressToken} и передаёт порту только аргументы`, async () => {
+    const create = await loadMcp();
+    const f = fixture();
+    const handler = create(f.ports);
+    await handshake(handler);
+    const args = { snapshotNumber: 1, nodeNumber: 2, options: { deep: true } };
+    const reply = await handler(
+      request(2, 'tools/call', {
+        name: 'readText',
+        arguments: args,
+        _meta: { progressToken },
+      }),
+    );
+    assert.equal(object(reply).error, undefined);
+    assert.deepEqual(f.calls, [['readText', args]]);
+    assert.deepEqual(resultContent(reply)[0], { type: 'text', text: 'synthetic text' });
+  });
+}
+
+test('метаданные MCP сохраняют проверку готовности соединения', async () => {
+  const create = await loadMcp();
+  const f = fixture();
+  const handler = create(f.ports);
+  const _meta = { progressToken: 1 };
+  const list = request(2, 'tools/list', { _meta });
+  const task = request(3, 'tools/call', { name: 'current_task', _meta });
+  assert.equal(errorCode(await handler(list)), -32002);
+  assert.equal(errorCode(await handler(task)), -32002);
+  assert.equal(result(await handler(init)).protocolVersion, '2025-11-25');
+  assert.equal(errorCode(await handler(list)), -32002);
+  assert.equal(errorCode(await handler(task)), -32002);
+  assert.deepEqual(f.calls, []);
+});
+
+test('tools/call с progressToken учитывает разрешение владельца', async () => {
+  const create = await loadMcp();
+  const f = fixture();
+  const handler = create(f.ports);
+  await handshake(handler);
+  const params = { name: 'current_task', _meta: { progressToken: 1 } };
+  const blocked = await handler(request(2, 'tools/call', params));
+  assert.deepEqual(blocked, {
+    jsonrpc: '2.0',
+    id: 2,
+    result: { content: [{ type: 'text', text: 'blocked' }], isError: true },
+  });
+  f.open();
+  const content = resultContent(await handler(request(3, 'tools/call', params)));
+  assert.deepEqual(content, [{ type: 'text', text: JSON.stringify(f.task) }]);
+  assert.deepEqual(f.calls, [['getTask'], ['getTask']]);
+});
+
+test('tools/list и tools/call отклоняют неверные метаданные и неизвестные параметры', async () => {
+  const invalidParams = [
+    { _meta: null },
+    { _meta: [] },
+    { _meta: 'synthetic' },
+    { _meta: { progressToken: 1, extra: true } },
+    { _meta: { progressToken: null } },
+    { _meta: { progressToken: true } },
+    { _meta: { progressToken: [] } },
+    { _meta: { progressToken: {} } },
+    { _meta: { progressToken: 1 }, extra: true },
+    { progressToken: 1 },
+  ];
+  const create = await loadMcp();
+  const f = fixture();
+  const handler = create(f.ports);
+  await handshake(handler);
+  for (const [index, params] of invalidParams.entries()) {
+    const list = request(2 + index * 2, 'tools/list', params);
+    const snapshot = request(list.id + 1, 'tools/call', {
+      name: 'snapshot',
+      arguments: {},
+      ...params,
+    });
+    for (const message of [list, snapshot]) {
+      assert.equal(errorCode(await handler(message)), -32602, JSON.stringify(message));
+    }
+  }
+  assert.deepEqual(f.calls, []);
+});
+
+test('tools/call с progressToken сохраняет строгую проверку инструментов и аргументов', async () => {
+  const create = await loadMcp();
+  const f = fixture();
+  const handler = create(f.ports);
+  await handshake(handler);
+  const _meta = { progressToken: 'synthetic-progress' };
+  const selector = { snapshotNumber: 1, nodeNumber: 2 };
+  const invalid = [
+    { name: 'current_task', arguments: { extra: true } },
+    { name: 'snapshot', arguments: { _meta } },
+    { name: 'readText', arguments: { ...selector, nodeNumber: '2' } },
+    { name: 'readText', arguments: { ...selector, options: { deep: true, extra: true } } },
+  ];
+  for (const [index, params] of invalid.entries()) {
+    const message = request(2 + index, 'tools/call', { ...params, _meta });
+    assert.equal(errorCode(await handler(message)), -32602, JSON.stringify(message));
+  }
+  const unknown = request(6, 'tools/call', { name: 'synthetic-unknown-tool', _meta });
+  assert.equal(errorCode(await handler(unknown)), -32601);
   assert.deepEqual(f.calls, []);
 });
 
