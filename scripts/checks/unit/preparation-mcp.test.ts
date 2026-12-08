@@ -17,6 +17,7 @@ const init = request(1, 'initialize', {
   clientInfo: { name: 'synthetic-client', version: '1' },
 });
 const initialized = { jsonrpc: '2.0', method: 'notifications/initialized' };
+const syntheticThreadId = '12345678-1234-4234-8234-123456789abc';
 
 function fixture() {
   const calls: unknown[][] = [];
@@ -205,6 +206,62 @@ test('tools/call с progressToken учитывает разрешение вла
   const content = resultContent(await handler(request(3, 'tools/call', params)));
   assert.deepEqual(content, [{ type: 'text', text: JSON.stringify(f.task) }]);
   assert.deepEqual(f.calls, [['getTask'], ['getTask']]);
+});
+
+test('tools/call принимает progressToken и threadId, сохраняя разрешение владельца и аргументы порта', async () => {
+  const create = await loadMcp();
+  const f = fixture();
+  const handler = create(f.ports);
+  await handshake(handler);
+  const _meta = { progressToken: 1, threadId: syntheticThreadId };
+  const taskParams = { _meta, name: 'current_task', arguments: {} };
+  assert.deepEqual(await handler(request(2, 'tools/call', taskParams)), {
+    jsonrpc: '2.0',
+    id: 2,
+    result: { content: [{ type: 'text', text: 'blocked' }], isError: true },
+  });
+  assert.deepEqual(f.calls, [['getTask']]);
+
+  f.open();
+  const task = await handler(request(3, 'tools/call', taskParams));
+  assert.deepEqual(resultContent(task), [{ type: 'text', text: JSON.stringify(f.task) }]);
+  const args = { snapshotNumber: 1, nodeNumber: 2, options: { deep: true } };
+  const read = await handler(
+    request(4, 'tools/call', { _meta, name: 'readText', arguments: args }),
+  );
+  assert.deepEqual(resultContent(read)[0], { type: 'text', text: 'synthetic text' });
+  assert.deepEqual(f.calls, [
+    ['getTask'],
+    ['getTask'],
+    ['readText', { snapshotNumber: 1, nodeNumber: 2, options: { deep: true } }],
+  ]);
+});
+
+test('threadId допускается только как UUID в метаданных tools/call', async () => {
+  const create = await loadMcp();
+  const f = fixture();
+  const handler = create(f.ports);
+  await handshake(handler);
+  const _meta = { progressToken: 1, threadId: syntheticThreadId };
+  const params = { _meta, name: 'readText', arguments: { snapshotNumber: 1, nodeNumber: 2 } };
+  const invalid = [
+    request(2, 'tools/call', { ...params, _meta: { ..._meta, threadId: syntheticThreadId + '0' } }),
+    request(3, 'tools/call', {
+      ...params,
+      _meta: { ..._meta, threadId: '12345678-1234-4234-8234-123456789abg' },
+    }),
+    request(4, 'tools/call', { ...params, _meta: { ..._meta, threadId: 1 } }),
+    request(5, 'tools/call', { ...params, _meta: { ..._meta, extra: true } }),
+    request(6, 'tools/call', {
+      ...params,
+      arguments: { ...params.arguments, threadId: syntheticThreadId },
+    }),
+    request(7, 'tools/list', { _meta }),
+  ];
+  for (const message of invalid) {
+    assert.equal(errorCode(await handler(message)), -32602, JSON.stringify(message));
+  }
+  assert.deepEqual(f.calls, []);
 });
 
 test('tools/list и tools/call отклоняют неверные метаданные и неизвестные параметры', async () => {
