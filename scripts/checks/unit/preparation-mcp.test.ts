@@ -18,8 +18,19 @@ const init = request(1, 'initialize', {
 });
 const initialized = { jsonrpc: '2.0', method: 'notifications/initialized' };
 const syntheticThreadId = '12345678-1234-4234-8234-123456789abc';
+const codexExecCallMetadata = {
+  callId: 'synthetic-call',
+  threadId: syntheticThreadId,
+  sessionId: '23456789-2345-4345-8345-23456789abcd',
+  windowId: 'synthetic-window',
+  itemId: 'synthetic-item',
+  'x-codex-turn-metadata': {
+    threadId: false,
+    syntheticOptionalTurnData: [{ tag: 'synthetic-turn' }, null],
+  },
+};
 
-function fixture() {
+function fixture({ gateRead = false } = {}) {
   const calls: unknown[][] = [];
   let ownerOpened = false;
   const task = {
@@ -46,6 +57,7 @@ function fixture() {
     },
     readText: async (...args: unknown[]) => {
       calls.push(['readText', ...args]);
+      if (gateRead && !ownerOpened) return { ok: false, code: 'session-unavailable' };
       return {
         ok: true,
         text: 'synthetic text',
@@ -139,6 +151,19 @@ test('согласует MCP и объявляет только ограниче
   assert.equal(options.additionalProperties, false);
   assert.deepEqual(Object.keys(object(options.properties)), ['deep']);
   assert.equal(object(object(options.properties).deep).type, 'boolean');
+  assert.deepEqual(f.calls, []);
+});
+
+test('tools/list объявляет для всех трёх инструментов ровно readOnlyHint: true', async () => {
+  const create = await loadMcp();
+  const f = fixture();
+  const handler = create(f.ports);
+  await handshake(handler);
+  const tools = array(result(await handler(request(2, 'tools/list'))).tools).map(object);
+  assert.equal(tools.length, 3);
+  for (const tool of tools) {
+    assert.deepEqual(tool.annotations, { readOnlyHint: true }, string(tool.name));
+  }
   assert.deepEqual(f.calls, []);
 });
 
@@ -260,6 +285,95 @@ test('threadId допускается только как UUID в метадан
   ];
   for (const message of invalid) {
     assert.equal(errorCode(await handler(message)), -32602, JSON.stringify(message));
+  }
+  assert.deepEqual(f.calls, []);
+});
+
+test('Codex Exec передаёт полные метаданные tools/call без изменения допуска и аргументов readText', async () => {
+  const create = await loadMcp();
+  const f = fixture({ gateRead: true });
+  const handler = create(f.ports);
+  await handshake(handler);
+  const args = { snapshotNumber: 1, nodeNumber: 2, options: { deep: true } };
+  const expectedCall = ['readText', { snapshotNumber: 1, nodeNumber: 2, options: { deep: true } }];
+  const params = {
+    name: 'readText',
+    arguments: args,
+    _meta: { progressToken: 1, ...codexExecCallMetadata },
+  };
+  assert.deepEqual(await handler(request(2, 'tools/call', params)), {
+    jsonrpc: '2.0',
+    id: 2,
+    result: { content: [{ type: 'text', text: 'session-unavailable' }], isError: true },
+  });
+  assert.deepEqual(f.calls, [expectedCall]);
+
+  f.open();
+  const reply = await handler(
+    request(3, 'tools/call', {
+      ...params,
+      _meta: {
+        ...params._meta,
+        callId: 'c'.repeat(256),
+        windowId: 'w'.repeat(256),
+        itemId: 'i'.repeat(256),
+        'x-codex-turn-metadata': {},
+      },
+    }),
+  );
+  assert.deepEqual(reply, {
+    jsonrpc: '2.0',
+    id: 3,
+    result: {
+      content: [
+        { type: 'text', text: 'synthetic text' },
+        { type: 'text', text: JSON.stringify({ ...f.snapshot, snapshot: 2 }) },
+        { type: 'image', mimeType: 'image/png', data: f.bytes.toString('base64') },
+      ],
+    },
+  });
+  assert.deepEqual(f.calls, [expectedCall, expectedCall]);
+});
+
+test('tools/call отклоняет неверные значения и неизвестные ключи внешних метаданных Codex Exec', async () => {
+  const create = await loadMcp();
+  const f = fixture();
+  const handler = create(f.ports);
+  await handshake(handler);
+  const tooLong = 'x'.repeat(257);
+  const invalidCallId = [1, '', tooLong];
+  const invalidUuid = [1, 'synthetic-not-a-uuid', tooLong];
+  const invalidValues = {
+    callId: invalidCallId,
+    threadId: invalidUuid,
+    sessionId: invalidUuid,
+    windowId: invalidCallId,
+    itemId: invalidCallId,
+    'x-codex-turn-metadata': [null, [], 'synthetic-turn'],
+    extra: [true],
+  };
+  let id = 2;
+  for (const [key, values] of Object.entries(invalidValues)) {
+    for (const value of values) {
+      const message = request(id++, 'tools/call', {
+        name: 'readText',
+        arguments: { snapshotNumber: 1, nodeNumber: 2 },
+        _meta: { progressToken: 1, [key]: value },
+      });
+      assert.equal(errorCode(await handler(message)), -32602, `${key}: ${JSON.stringify(value)}`);
+    }
+  }
+  assert.deepEqual(f.calls, []);
+});
+
+test('tools/list отклоняет каждый ключ метаданных, допустимый только для tools/call', async () => {
+  const create = await loadMcp();
+  const f = fixture();
+  const handler = create(f.ports);
+  await handshake(handler);
+  for (const [index, [key, value]] of Object.entries(codexExecCallMetadata).entries()) {
+    const message = request(2 + index, 'tools/list', { _meta: { progressToken: 1, [key]: value } });
+    assert.equal(errorCode(await handler(message)), -32602, key);
   }
   assert.deepEqual(f.calls, []);
 });
