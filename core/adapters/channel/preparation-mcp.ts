@@ -70,11 +70,13 @@ const tools = [
     name: 'current_task',
     description: 'Get the current preparation task',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+    annotations: { readOnlyHint: true },
   },
   {
     name: 'snapshot',
     description: 'Get the protected snapshot',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+    annotations: { readOnlyHint: true },
   },
   {
     name: 'readText',
@@ -93,6 +95,7 @@ const tools = [
       required: ['snapshotNumber', 'nodeNumber'],
       additionalProperties: false,
     },
+    annotations: { readOnlyHint: true },
   },
 ];
 function object(value: unknown): value is Record<string, unknown> {
@@ -120,14 +123,36 @@ function fields(
     ) && required.every((key) => Object.hasOwn(value, key))
   );
 }
-function validToolMetadata(params: Record<string, unknown>): boolean {
+function boundedId(value: unknown): boolean {
+  return typeof value === 'string' && value.length > 0 && value.length <= 256;
+}
+function uuid(value: unknown): boolean {
+  return typeof value === 'string' && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(value);
+}
+const callMetadataValidators = {
+  callId: boundedId,
+  threadId: uuid,
+  sessionId: uuid,
+  windowId: boundedId,
+  itemId: boundedId,
+  'x-codex-turn-metadata': object,
+};
+const callMetadataFields = ['progressToken', ...Object.keys(callMetadataValidators)];
+function validToolMetadata(
+  params: Record<string, unknown>,
+  method: 'tools/list' | 'tools/call',
+): boolean {
   if (!Object.hasOwn(params, '_meta')) return true;
   const meta = params._meta;
-  if (!fields(meta, ['progressToken'])) return false;
+  if (!fields(meta, method === 'tools/call' ? callMetadataFields : ['progressToken'])) return false;
   return (
-    !Object.hasOwn(meta, 'progressToken') ||
-    typeof meta.progressToken === 'string' ||
-    Number.isSafeInteger(meta.progressToken)
+    (!Object.hasOwn(meta, 'progressToken') ||
+      typeof meta.progressToken === 'string' ||
+      Number.isSafeInteger(meta.progressToken)) &&
+    (method === 'tools/list' ||
+      Object.entries(callMetadataValidators).every(
+        ([key, validate]) => !Object.hasOwn(meta, key) || validate(meta[key]),
+      ))
   );
 }
 function positive(value: unknown): value is number {
@@ -220,7 +245,7 @@ function create(ports: Ports) {
       if (state !== 'ready') return error(STATE);
       if (message.method === 'tools/list') {
         const p = message.params;
-        if (p !== undefined && (!fields(p, ['_meta']) || !validToolMetadata(p)))
+        if (p !== undefined && (!fields(p, ['_meta']) || !validToolMetadata(p, message.method)))
           return error(INVALID);
         return reply({ tools });
       }
@@ -229,7 +254,7 @@ function create(ports: Ports) {
       if (
         !fields(p, ['name', 'arguments', '_meta'], ['name']) ||
         typeof p.name !== 'string' ||
-        !validToolMetadata(p)
+        !validToolMetadata(p, message.method)
       )
         return error(INVALID);
       if (p.name !== 'current_task' && p.name !== 'snapshot' && p.name !== 'readText') {

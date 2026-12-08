@@ -367,7 +367,7 @@ Use the same release and archives to resume an interrupted transition. After the
 
 The release operator prepares the command above with the fixed source line `from=2899de2966a9f245eeebbbddab6171aea3c4cff6`, the target version `1.0.24`, and the separately approved target Git SHA and recovery script SHA-256. The four prepared release archives are the final argument for this transition. Close the Foliome window and run the complete command supplied by the release operator. macOS asks for one administrator confirmation after the application preflight. If execution is interrupted, run the same command with the same archives. If it reports a restored update failure, run it again to apply the release to the restored source installation.
 
-Foliome v1.0.25 installs as a regular app update on the v1.0.24 trusted base and lets Codex complete initial tool discovery with standard MCP progress metadata.
+Foliome v1.0.25 installs as a regular app update on the v1.0.24 trusted base. Codex Exec 0.167.0 can discover and call the three read-only preparation tools (`current_task`, `snapshot`, and `readText`) under the existing Codex approval settings. Foliome validates and discards the MCP transport metadata at the channel and applies its existing authorization checks to each call.
 
 Development uses Node.js 26.13.1 and the locked dependencies: `npm ci --ignore-scripts`, followed by `npm run typecheck`, `npm run lint`, `npm run format:check`, `npm test`, `npm run test:stand`, and `npm run test:attacks`. The stand uses system Google Chrome and synthetic pages on macOS.
 
