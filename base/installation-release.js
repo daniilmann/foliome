@@ -16,6 +16,20 @@ const guid = /^[0-9A-F]{8}(?:-[0-9A-F]{4}){3}-[0-9A-F]{12}$/;
 const limit = 131072;
 const recoverySource = 'd9a712c05abf8f92f5824b61ef84b1764ef8b812';
 const recoveryVersion = '1.0.16';
+const legacyRecovery = Object.freeze({
+  initialSha: recoverySource,
+  sourceSha: recoverySource,
+  sourceVersion: recoveryVersion,
+  activeSha: recoverySource,
+  activeVersion: recoveryVersion,
+});
+const networkRecovery = Object.freeze({
+  initialSha: recoverySource,
+  sourceSha: '2899de2966a9f245eeebbbddab6171aea3c4cff6',
+  sourceVersion: '1.0.17',
+  activeSha: 'c2563d379dc802c0fb3d0ec6bc34b6ba6659f36c',
+  activeVersion: '1.0.23',
+});
 const positive = (n) => Number.isSafeInteger(n) && n > 0;
 const matches = (re, value) => typeof value === 'string' && re.test(value);
 const exact = (value, keys) =>
@@ -162,21 +176,98 @@ function initialProofSha256(sha, keySet, { id, runId, attempt }) {
     .digest('hex');
 }
 
-function recoveryPhase(state, target, targetVersion, pending) {
+function receiptDigest(files) {
+  return createHash('sha256')
+    .update(
+      JSON.stringify(
+        Object.keys(files)
+          .sort()
+          .map((name) => [name, files[name]]),
+      ),
+    )
+    .digest('hex');
+}
+
+function recoveryPolicy(from) {
+  if (from === networkRecovery.sourceSha) return networkRecovery;
+  if (from === legacyRecovery.sourceSha) return legacyRecovery;
+  throw Error('boundary-state');
+}
+
+function assertRecoveryTarget(policy, target, targetVersion) {
   if (
-    !state ||
     !matches(sha, target) ||
-    target === recoverySource ||
+    [policy.initialSha, policy.sourceSha, policy.activeSha].includes(target) ||
     !matches(version, targetVersion) ||
-    !isReleaseNewer(targetVersion, recoveryVersion) ||
-    state.initialSha !== recoverySource
+    (policy === networkRecovery
+      ? targetVersion !== '1.0.24'
+      : !isReleaseNewer(targetVersion, policy.sourceVersion))
   )
     throw Error('boundary-state');
-  if (state.sha === recoverySource && state.version === recoveryVersion)
+}
+
+function transitionPhase(state, target, targetVersion, pending, policy, sourceSha, sourceVersion) {
+  assertRecoveryTarget(policy, target, targetVersion);
+  if (state?.initialSha !== policy.initialSha) throw Error('boundary-state');
+  if (state.sha === sourceSha && state.version === sourceVersion)
     return pending ? 'resume' : 'prepare';
   if (state.sha === target && state.version === targetVersion)
     return pending ? 'resume' : 'complete';
   throw Error('boundary-state');
+}
+
+function recoveryPhase(state, target, targetVersion, pending, from = recoverySource) {
+  const policy = recoveryPolicy(from);
+  return transitionPhase(
+    state,
+    target,
+    targetVersion,
+    pending,
+    policy,
+    policy.activeSha,
+    policy.activeVersion,
+  );
+}
+
+function recoveryAuthorityPhase(state, target, targetVersion, pending, from) {
+  const policy = recoveryPolicy(from);
+  return transitionPhase(
+    state,
+    target,
+    targetVersion,
+    pending,
+    policy,
+    policy.sourceSha,
+    policy.sourceVersion,
+  );
+}
+
+function requireRecoveryHandoff(handoff, policy, target, targetVersion) {
+  assertRecoveryTarget(policy, target, targetVersion);
+  if (
+    handoff.kind !== 'update' ||
+    handoff.password !== true ||
+    handoff.current !== policy.activeSha ||
+    handoff.fromVersion !== policy.activeVersion ||
+    handoff.sha !== target ||
+    handoff.version !== targetVersion
+  )
+    throw Error('boundary-state');
+}
+
+function assertNetworkRecoveryPfDelta(previous, next) {
+  const table =
+    /^table <foliome_cloudflare4> const \{ (\d{1,3}(?:\.\d{1,3}){3}\/\d{1,2}(?:, \d{1,3}(?:\.\d{1,3}){3}\/\d{1,2})*) \}\n/.exec(
+      previous,
+    );
+  const additions = ['8.47.69.0/24', '8.6.112.0/24'];
+  if (
+    !table ||
+    additions.some((cidr) => table[1].split(', ').includes(cidr)) ||
+    next !==
+      table[0].slice(0, -3) + ', ' + additions.join(', ') + previous.slice(table[0].length - 3)
+  )
+    throw Error('boundary-pf');
 }
 
 module.exports = {
@@ -185,6 +276,12 @@ module.exports = {
   parseInstallationRelease,
   readInstallationRelease,
   recoveryPhase,
+  recoveryAuthorityPhase,
+  recoveryPolicy,
+  assertRecoveryTarget,
+  requireRecoveryHandoff,
+  assertNetworkRecoveryPfDelta,
+  receiptDigest,
   recoverySource,
   recoveryVersion,
   encodeInstallationRelease,

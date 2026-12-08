@@ -9,6 +9,7 @@ const { spawn, execFile } = require('node:child_process');
 const { DatabaseSync, backup } = require('node:sqlite');
 const { promisify } = require('node:util');
 const { pathToFileURL } = require('node:url');
+const { receiptDigest } = require('./installation-release.js');
 
 const systemRoot = '/Library/Application Support/Foliome';
 const shaPattern = /^[a-f0-9]{40}$/;
@@ -617,18 +618,6 @@ async function releaseProof(paths, updates, sha, authority, files) {
   return initial;
 }
 
-function receiptDigest(files) {
-  return createHash('sha256')
-    .update(
-      JSON.stringify(
-        Object.keys(files)
-          .sort()
-          .map((name) => [name, files[name]]),
-      ),
-    )
-    .digest('hex');
-}
-
 async function savedCurrentMetadata(paths, updates, { current: sha, previous }, authority) {
   const files = await readInventory(path.join(paths.accepted, sha + '.json'), sha, paths.uid);
   const stage = path.join(paths.data, 'install-staging');
@@ -678,12 +667,17 @@ async function stageOwnerRelease(
   activeVersion,
   rejected,
   readArchive,
+  networkRecovery = false,
 ) {
   const { stageReleaseFromOrigin } = require('./release-pipeline.js');
   const { releasePolicy, keySetSha256 } = require('./installation-release.js');
   const { materializeRelease } = require('./release-materialization.js');
   const { publishStage, readPrivate } = require('./first-install.js');
-  const { ownerPayload, needsRoot } = require('./install-production.js');
+  const {
+    ownerPayload,
+    needsRoot,
+    verifyNetworkRecoveryCandidate,
+  } = require('./install-production.js');
   const { prepare } = require('./install-owner.js');
   const stageParent = path.join(paths.data, 'install-staging');
   await directory(stageParent, paths.uid);
@@ -713,10 +707,10 @@ async function stageOwnerRelease(
       stage.tree.some(({ path }) => /^(system|executor)\//i.test(path))
     )
       throw Error('incompatible');
-    const password = await needsRoot(
-      { stage, manifest, runtime: stage.runtime, kind: 'update' },
-      authority,
-    );
+    const candidate = { stage, manifest, runtime: stage.runtime, kind: 'update' };
+    const password = networkRecovery
+      ? await verifyNetworkRecoveryCandidate(candidate, authority)
+      : await needsRoot(candidate, authority);
     const target = path.join(scratch, 'materialized');
     await fs.mkdir(target, { mode: 0o700 });
     const materialized = await materializeRelease({
@@ -1200,17 +1194,28 @@ async function superviseOwner(paths, previousOnly) {
   return true;
 }
 
-async function recoverApprovedRelease({ sha, version, readArchive, checkBoundary, finish }) {
+async function recoverApprovedRelease({ from, sha, version, readArchive, checkBoundary, finish }) {
   const {
     readInstallationRelease,
     recoveryPhase,
     recoverySource,
-    recoveryVersion,
+    recoveryAuthorityPhase,
+    recoveryPolicy,
+    assertRecoveryTarget,
+    requireRecoveryHandoff,
   } = require('./installation-release.js');
-  const { parseHandoff, rootFence } = require('./install-production.js');
-  const { exclusive } = require('./activation-state.js');
+  const {
+    parseHandoff,
+    rootFence,
+    sameRecoveryHandoff,
+    verifyNetworkRecoveryReceipt,
+  } = require('./install-production.js');
+  const { exclusive, sameSelection } = require('./activation-state.js');
   const { stat } = require('./install-transaction.js');
   const { requireAcl } = require('./install-platform.js');
+  const source = from ?? recoverySource;
+  const requested = recoveryPolicy(source);
+  assertRecoveryTarget(requested, sha, version);
   const home = os.userInfo().homedir;
   const { data } = await installedPaths(home, systemRoot);
   return exclusive(path.join(data, 'launcher'), () =>
@@ -1224,7 +1229,11 @@ async function recoverApprovedRelease({ sha, version, readArchive, checkBoundary
           throw error;
         });
         if (authority && authority.ownerUid !== paths.uid) throw Error('boundary-state');
-        const mode = authority ? recoveryPhase(authority, sha, version, fenced) : 'resume';
+        const mode = authority
+          ? recoveryAuthorityPhase(authority, sha, version, fenced, source)
+          : 'resume';
+        const policy = authority?.sha === source ? recoveryPolicy(authority.sha) : requested;
+        const network = policy.sourceSha !== policy.activeSha;
         const updates = path.join(paths.data, 'updates');
         await makePrivate(updates, paths.uid);
         const rejectedDir = path.join(updates, 'rejected');
@@ -1233,40 +1242,71 @@ async function recoverApprovedRelease({ sha, version, readArchive, checkBoundary
         await requireAcl(rejectedDir, []);
         const record = await readRecord(path.join(updates, 'handoff.json'), paths.uid);
         const pending = record ? parseHandoff(record) : null;
-        if (
-          pending &&
-          (pending.kind !== 'update' ||
-            !pending.password ||
-            pending.sha !== sha ||
-            pending.current !== recoverySource ||
-            pending.fromVersion !== recoveryVersion ||
-            pending.version !== version)
-        )
-          throw Error('boundary-state');
+        if (pending) requireRecoveryHandoff(pending, policy, sha, version);
         if (mode === 'resume') {
           if (!pending || finish) throw Error('restore-failed');
           return 'authorize';
         }
-        if (pending) await recordHandoff(paths, updates, pending, 'update-failed');
-        if (mode === 'prepare' && !finish) {
-          if (paths.state?.current !== recoverySource) throw Error('boundary-state');
-          await checkBoundary();
-          paths.inventory = await verifyInventory(
-            paths.release,
-            path.join(paths.accepted, recoverySource + '.json'),
-            recoverySource,
-            paths.uid,
-          );
+        async function verifyReceipt(expectedPhase) {
+          const active = await trustedMetadata(paths, paths.state.current, paths.inventory);
+          if (
+            recoveryPhase(
+              {
+                initialSha: authority.initialSha,
+                sha: paths.state.current,
+                version: active.manifest.version,
+              },
+              sha,
+              version,
+              false,
+              source,
+            ) !== expectedPhase
+          )
+            throw Error('boundary-state');
           await savedCurrentMetadata(paths, updates, paths.state, authority);
+          const scratch = await fs.mkdtemp(path.join(paths.tmpdir, 'recovery-'));
+          try {
+            const verified = await verifyNetworkRecoveryReceipt(
+              { ...paths.state, version: active.manifest.version },
+              authority,
+              policy,
+              scratch,
+              { home, uid: paths.uid },
+            );
+            if (receiptDigest(active.files) !== receiptDigest(verified.files))
+              throw Error('receipt');
+            paths.inventory = active.files;
+            return verified.workflow;
+          } finally {
+            await fs.rm(scratch, { recursive: true, force: true });
+          }
+        }
+        if (pending && !network) await recordHandoff(paths, updates, pending, 'update-failed');
+        if (mode === 'prepare' && !finish) {
+          if (paths.state?.current !== policy.activeSha) throw Error('boundary-state');
+          await checkBoundary();
+          if (network) await verifyReceipt('prepare');
+          else {
+            paths.inventory = await verifyInventory(
+              paths.release,
+              path.join(paths.accepted, policy.activeSha + '.json'),
+              policy.activeSha,
+              paths.uid,
+            );
+            await savedCurrentMetadata(paths, updates, paths.state, authority);
+          }
           const rejected = await rejectedShas(rejectedDir, paths.uid);
+          // Ordinary discovery can reject this release for the planner change.
+          // The operator's approval is for this exact SHA in the network transition.
           const target = await stageOwnerRelease(
             paths,
             updates,
             { commit: sha, version },
             authority,
-            recoveryVersion,
-            rejected,
+            policy.activeVersion,
+            network ? rejected.filter((commit) => commit !== sha) : rejected,
             readArchive,
+            network,
           );
           if (!target.password) throw Error('boundary-state');
           const handoff = parseHandoff({
@@ -1274,7 +1314,7 @@ async function recoverApprovedRelease({ sha, version, readArchive, checkBoundary
             sha,
             ...paths.state,
             version,
-            fromVersion: recoveryVersion,
+            fromVersion: policy.activeVersion,
             workflow: target.proof.workflow,
             password: true,
           });
@@ -1285,19 +1325,51 @@ async function recoverApprovedRelease({ sha, version, readArchive, checkBoundary
             manifest: target.manifest,
             tree: target.tree,
           };
-          const current = await validateOwnerOffer(paths, updates, offer, authority);
+          let current;
+          if (network) {
+            current = await readInstallationRelease();
+            if (
+              JSON.stringify(current) !== JSON.stringify(authority) ||
+              (await stat(rootFence)) ||
+              !sameSelection(readActivation(paths.dbPath), handoff)
+            )
+              throw Error('boundary-state');
+            if (pending && !sameRecoveryHandoff(pending, handoff)) throw Error('boundary-state');
+          } else current = await validateOwnerOffer(paths, updates, offer, authority);
           await prepareOwnerOffer(paths, updates, offer, current);
           return 'authorize';
         }
+        if (network && mode === 'prepare') {
+          if (!pending || !sameSelection(paths.state, pending)) throw Error('restore-failed');
+          await verifyReceipt('prepare');
+          await checkBoundary();
+          await recordHandoff(paths, updates, pending, 'update-failed');
+          throw Error('update-failed');
+        }
         const installed = await readInstallationRelease();
         if (
-          recoveryPhase(installed, sha, version, !!(await stat(rootFence))) !== 'complete' ||
+          recoveryAuthorityPhase(installed, sha, version, !!(await stat(rootFence)), source) !==
+            'complete' ||
           readActivation(paths.dbPath).current !== sha
         ) {
           const result = await readRecord(path.join(updates, 'result.json'), paths.uid);
           throw Error(result?.code ?? 'restore-failed');
         }
+        if (network) {
+          if (
+            JSON.stringify(installed) !== JSON.stringify(authority) ||
+            paths.state.previous !== policy.activeSha
+          )
+            throw Error('boundary-state');
+          const workflow = await verifyReceipt('complete');
+          if (
+            pending &&
+            ['id', 'runId', 'attempt'].some((key) => pending.workflow[key] !== workflow[key])
+          )
+            throw Error('boundary-state');
+        }
         await checkBoundary();
+        if (pending && network) await recordHandoff(paths, updates, pending, 'update-failed');
         return 'complete';
       },
     }),

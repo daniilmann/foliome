@@ -8,7 +8,7 @@ For a source with a separate HTTPS sign-in origin, the owner can keep a private 
 
 Version 1.0.17 repaired the installed Codex size check and added a reviewed one-time transition from v1.0.16. Existing installations without the PF helper artifact contract require a separate trusted-base transition.
 
-The system installation plan includes two additional verified Cloudflare IPv4 ranges for Codex. Existing installations with a pinned system planner require a reviewed trusted-base transition for this change.
+Version 1.0.24 adds two verified Cloudflare IPv4 ranges for Codex. An installation initialized on v1.0.16 with the approved v1.0.17 trusted base and v1.0.23 active application uses a reviewed one-time transition. The installer checks the complete packet-filter anchor and preserves the existing SSH configuration, keys, and application data.
 
 ## First install on macOS
 
@@ -182,8 +182,14 @@ umask 0077;
 sub fail { die "recovery-bootstrap\n"; }
 $^O eq 'darwin' && $< == 0 && $> == 0 && @ARGV == 1 or fail();
 my ($work) = $ARGV[0] =~ m{\A(/private/tmp/foliome-recovery\.[A-Za-z0-9]{8})/tree/scripts/runtime-recovery\.js\z};
-defined($work) && $source eq 'd9a712c05abf8f92f5824b61ef84b1764ef8b812' &&
+my $initial = 'd9a712c05abf8f92f5824b61ef84b1764ef8b812';
+my $network = $source eq '2899de2966a9f245eeebbbddab6171aea3c4cff6';
+my $source_version = $network ? '1.0.17' : '1.0.16';
+my $prior_app = $network ? 'c2563d379dc802c0fb3d0ec6bc34b6ba6659f36c' : $initial;
+my $prior_version = $network ? '1.0.23' : '1.0.16';
+defined($work) && ($source eq $initial || ($network && $version eq '1.0.24')) &&
   $target =~ /\A[a-f0-9]{40}\z/ && $target ne $source &&
+  (!$network || ($target ne $initial && $target ne $prior_app)) &&
   $version =~ /\A(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\z/ &&
   $digest =~ /\A[a-f0-9]{64}\z/ or fail();
 
@@ -232,17 +238,34 @@ for my $dir ('/', '/Library', '/Library/Application Support', $system, $admin, "
 my @admin = lstat($admin);
 ($admin[2] & 07777) == 0700 && $admin[5] == 0 or fail();
 my $active = "$system/installation-release.json";
+my $fence = "$system/.update-pending";
+my $pending = lstat($fence);
+if ($network && $pending) {
+  my $fd = open_protected($fence, 0644);
+  my @s = stat($fd);
+  @s && $s[7] == 0 && close($fd) or fail();
+}
 my $authority_file = $active;
 my $fallback;
+my $journal;
+if ($network && $pending && lstat("$admin/pending.json")) {
+  $journal = JSON::PP::decode_json(
+    read_bounded(open_protected("$admin/pending.json", 0600), 1048576)
+  );
+}
+sub verify_plan {
+  my ($plan) = @_;
+  ref($plan) eq 'HASH' && $plan->{kind} eq 'update' && $plan->{current} eq $prior_app &&
+    $plan->{sha} eq $target && $plan->{fromVersion} eq $prior_version && $plan->{version} eq $version &&
+    $plan->{password} or fail();
+}
+verify_plan($journal->{activation}) if $journal;
 if (!lstat($active)) {
-  $!{ENOENT} && lstat("$system/.update-pending") or fail();
+  $!{ENOENT} && $pending or fail();
   my $journal = JSON::PP::decode_json(
     read_bounded(open_protected("$admin/pending.json", 0600), 1048576)
   );
-  my $plan = $journal->{activation};
-  ref($plan) eq 'HASH' && $plan->{kind} eq 'update' && $plan->{current} eq $source &&
-    $plan->{sha} eq $target && $plan->{fromVersion} eq '1.0.16' && $plan->{version} eq $version &&
-    $plan->{password} or fail();
+  verify_plan($journal->{activation});
   my @authority_ops = grep { $_->{target} eq $active } @{$journal->{operations}};
   @authority_ops == 1 or fail();
   my $op = $authority_ops[0];
@@ -258,10 +281,9 @@ if ($fallback) {
 }
 my $authority_bytes = read_bounded($authority_fd, 131072);
 my $authority = JSON::PP::decode_json($authority_bytes);
-$authority->{initialSha} eq $source && $authority->{ownerUid} == $console[4] &&
-  (($authority->{sha} eq $source && $authority->{version} eq '1.0.16') ||
-    ($authority->{sha} eq $target && $authority->{version} eq $version &&
-      lstat("$system/.update-pending"))) or fail();
+$authority->{initialSha} eq $initial && $authority->{ownerUid} == $console[4] &&
+  (($authority->{sha} eq $source && $authority->{version} eq $source_version) ||
+    ($authority->{sha} eq $target && $authority->{version} eq $version && $pending)) or fail();
 
 my $reader = "$system/base/read-release-file.pl";
 sha256_hex(read_bounded(open_protected($reader, 0644), 131072)) eq
@@ -281,6 +303,31 @@ $node[7] > 0 && $node[7] <= 268435456 &&
 system('/usr/bin/codesign', '--verify', '--strict', '--check-notarization', '-R',
   '=anchor apple generic and identifier "node" and certificate leaf[subject.OU] = "HX7739G8FX"',
   $node) == 0 or fail();
+if ($network && !$journal) {
+  # Read the activation marker as the owner using only the installed trusted base.
+  for my $file ('install-platform.js', 'install-owner.js') {
+    close(open_protected("$system/base/$file", 0644)) or fail();
+  }
+  my $marker_check = <<'MARKER_CHECK';
+const base = '/Library/Application Support/Foliome/base';
+const { localOwner, run } = require(base + '/install-platform.js');
+(async () => {
+  const [target, prior, expected, uid] = process.argv.slice(1);
+  const owner = await localOwner();
+  if (String(owner.uid) !== uid) throw Error();
+  const raw = await run(base + '/node', [
+    '--disable-sigusr1', base + '/install-owner.js', 'activation-status', target,
+  ], { uid: owner.uid, gid: owner.gid });
+  const state = JSON.parse(raw);
+  if (state.current !== expected || (expected === target && state.previous !== prior))
+    throw Error();
+})().catch(() => { process.exitCode = 1; });
+MARKER_CHECK
+  my $expected = $authority->{sha} eq $target ? $target : $prior_app;
+  chdir '/' or fail();
+  system('/usr/bin/env', '-i', $node, '--disable-sigusr1', '-e', $marker_check,
+    $target, $prior_app, $expected, $console[4]) == 0 or fail();
+}
 my $sandbox = tempdir('runtime-recovery-XXXXXXXX', DIR => $admin, CLEANUP => 1);
 sub write_private {
   my ($file, $content) = @_;
@@ -304,12 +351,21 @@ case "$decision" in
   complete) ;;
   *) exit 1 ;;
 esac
+if [ "$decision" = complete ] && [ "$from" = 2899de2966a9f245eeebbbddab6171aea3c4cff6 ]; then
+  exit 0
+fi
 /usr/bin/env -i "$node" --disable-sigusr1 "$script" finish "$from" "$target" "$version" "$hash" "$4"
-/usr/bin/env -i "$node" --disable-sigusr1 '/Library/Application Support/Foliome/base/first-install.js' finish "$target" "$5"
+if [ "$from" = d9a712c05abf8f92f5824b61ef84b1764ef8b812 ]; then
+  /usr/bin/env -i "$node" --disable-sigusr1 '/Library/Application Support/Foliome/base/first-install.js' finish "$target" "$5"
+fi
 FOLIOME
 ```
 
 Use the same release and archives to resume an interrupted transition. After the system step, complete Codex device sign-in if prompted. The recovery preserves your configuration and data. Reopen Foliome and complete the packet-filter and controlled-reading checks above.
+
+## Install v1.0.24 on the approved v1.0.17 base
+
+The release operator prepares the command above with the fixed source line `from=2899de2966a9f245eeebbbddab6171aea3c4cff6`, the target version `1.0.24`, and the separately approved target Git SHA and recovery script SHA-256. The four prepared release archives are the final argument for this transition. Close the Foliome window and run the complete command supplied by the release operator. macOS asks for one administrator confirmation after the application preflight. If execution is interrupted, run the same command with the same archives. If it reports a restored update failure, run it again to apply the release to the restored source installation.
 
 Development uses Node.js 26.13.1 and the locked dependencies: `npm ci --ignore-scripts`, followed by `npm run typecheck`, `npm run lint`, `npm run format:check`, `npm test`, `npm run test:stand`, and `npm run test:attacks`. The stand uses system Google Chrome and synthetic pages on macOS.
 

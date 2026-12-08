@@ -19,14 +19,21 @@ const {
   encodeInstallationRelease,
   initialProofSha256,
   keySetSha256,
+  parseInstallationRelease,
   readInstallationRelease,
-  recoveryPhase,
-  recoverySource,
-  recoveryVersion,
+  receiptDigest,
+  assertNetworkRecoveryPfDelta,
+  recoveryAuthorityPhase,
+  recoveryPolicy,
+  requireRecoveryHandoff,
   releasePolicy,
 } = require('./installation-release.js');
 const { verifiedRuntime } = require('./publisher-verification.js');
-const { materializeForInstaller } = require('./release-materialization.js');
+const {
+  materializeForInstaller,
+  materializeRelease,
+  releaseReceipt,
+} = require('./release-materialization.js');
 const {
   bootEvidence,
   checkLocalPfEffects,
@@ -207,6 +214,18 @@ function sameWorkflow(left, right) {
   return left.id === right.id && left.runId === right.runId && left.attempt === right.attempt;
 }
 
+function sameRecoveryHandoff(left, right) {
+  return (
+    sameSelection(left, right) &&
+    left.kind === right.kind &&
+    left.sha === right.sha &&
+    left.version === right.version &&
+    left.fromVersion === right.fromVersion &&
+    left.password === right.password &&
+    sameWorkflow(left.workflow, right.workflow)
+  );
+}
+
 async function compareBase(tree) {
   const observed = new Map(tree.map((entry) => [entry.path, entry]));
   if (
@@ -295,8 +314,107 @@ async function needsRoot({ stage, manifest, runtime, kind }, current) {
   return baseChanged || rootChanged;
 }
 
-const handoffRelative = 'Library/Application Support/Foliome/data/updates/handoff.json';
+const ownerDataRelative = 'Library/Application Support/Foliome/data/';
 const versionPattern = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
+
+function readRecoveryOwnerData(owner, relative, limit) {
+  return readOwnerStage(owner.home, owner.uid, ownerDataRelative + relative, 0o600, limit);
+}
+
+function readRecoveryOwnerRecord(owner, relative, limit) {
+  return readRecoveryOwnerData(owner, relative, limit).then((bytes) =>
+    JSON.parse(bytes.toString('utf8')),
+  );
+}
+
+async function readOwnerHandoff(owner) {
+  return parseHandoff(await readRecoveryOwnerRecord(owner, 'updates/handoff.json', 4096));
+}
+
+async function verifyNetworkRecoveryCandidate({ stage, manifest, runtime }, current) {
+  const installed = await installedRuntime(current);
+  if (
+    manifest.version !== '1.0.24' ||
+    manifest.baseChange !== true ||
+    manifest.rootChange !== true ||
+    manifest.securityFix !== null ||
+    manifest.securityNarrowing !== null ||
+    stage.tree.some(({ path }) => /^(system|executor)\//i.test(path)) ||
+    !installed.pfHelper ||
+    manifest.pfHelper?.sha256 !== installed.pfHelper ||
+    !['node', 'codex', 'pfHelper'].every((name) => runtime[name] === installed[name]) ||
+    !stage.tree.some(({ path, sha256 }) => path === plannerPath && sha256 !== installed.planner) ||
+    !(await compareBase(stage.tree))
+  )
+    throw Error('incompatible');
+  return true;
+}
+
+async function verifyObservedRecoveryReceipt(stage, materialized, previous, owner) {
+  const { sha } = stage;
+  const receipt = await readRecoveryOwnerRecord(owner, 'accepted/' + sha + '.json', 1024 * 1024);
+  const proof = await readRecoveryOwnerRecord(owner, 'updates/' + sha + '.json', 4096);
+  const verified = releaseReceipt(materialized);
+  const planner = stage.tree.find(({ path }) => path === plannerPath)?.sha256;
+  if (
+    receipt.sha !== verified.sha ||
+    Object.keys(receipt).length !== 2 ||
+    receiptDigest(verified.files) !== proof.receipt ||
+    receiptDigest(receipt.files) !== proof.receipt ||
+    proof.previous !== previous ||
+    proof.checks !== stage.checks ||
+    !sameWorkflow(stage.workflow, proof.workflow) ||
+    Object.keys(proof.workflow).length !== 3 ||
+    Object.keys(proof.runtime).length !== 4 ||
+    !['node', 'codex', 'pfHelper'].every((name) => proof.runtime[name] === stage.runtime[name]) ||
+    proof.runtime.planner !== planner
+  )
+    throw Error('receipt');
+  return { files: verified.files, workflow: stage.workflow };
+}
+
+async function verifyNetworkRecoveryReceipt(selection, current, policy, scratch, owner) {
+  const { current: sha, previous, version } = selection;
+  const prefix = 'install-staging/' + sha + '/.release-artifacts/';
+  const stage = await stageReleaseFromOrigin(
+    { commit: sha, version },
+    {
+      mode: 'admin',
+      policy: releasePolicy(policy.sourceVersion, current),
+      stagingRoot: scratch,
+      scratchRoot: scratch,
+      productionErrors: true,
+    },
+    { readArchive: (name, limit) => readRecoveryOwnerData(owner, prefix + name, limit) },
+  );
+  if (!stage.ok || stage.sha !== sha || stage.version !== version)
+    throw Error(stage.code ?? 'release-verification');
+  try {
+    const installed = await installedRuntime(current);
+    await verifyNetworkRecoveryRuntime(stage, installed);
+    const releasesRoot = await fs.mkdtemp(path.join(scratch, 'receipt-'));
+    const materialize = process.getuid() === 0 ? materializeForInstaller : materializeRelease;
+    try {
+      const materialized = await materialize({ stage, approval: sha, releasesRoot });
+      if (!materialized.ok) throw Error('release-materialization');
+      return await verifyObservedRecoveryReceipt(stage, materialized, previous, owner);
+    } finally {
+      await fs.rm(releasesRoot, { recursive: true, force: true });
+    }
+  } finally {
+    await fs.rm(stage.stagingDir, { recursive: true, force: true });
+  }
+}
+
+async function verifyNetworkRecoveryRuntime(stage, installed) {
+  if (
+    !installed.pfHelper ||
+    !['node', 'codex', 'pfHelper'].every((name) => stage.runtime[name] === installed[name]) ||
+    stage.tree.find(({ path }) => path === plannerPath)?.sha256 !== installed.planner ||
+    (await compareBase(stage.tree))
+  )
+    throw Error('boundary-base');
+}
 
 function parseHandoff(value) {
   const fields = [
@@ -571,25 +689,44 @@ async function systemFile(tx, { path: target, mode, content, acl = [] }) {
   );
 }
 
-async function planFor(selected, owner, agent, scratch) {
+async function planFor(selected, owner, agent, scratch, networkRecovery = false) {
   let newHostKey;
   let privateHost = hostFile;
   await authorize(hostFile);
   if (!(await stat(hostFile))) {
+    if (networkRecovery) throw Error('boundary-ssh');
     privateHost = path.join(scratch, 'host');
     await run('/usr/bin/ssh-keygen', ['-q', '-t', 'ed25519', '-N', '', '-f', privateHost]);
     newHostKey = await fs.readFile(privateHost);
   }
   const host = await verifyHostKey(privateHost);
-  const result = planInstalledSystemInstall({
+  const input = {
     owner,
     agent,
     keys: { ...selected.keys, host },
     sha: selected.stage.sha,
     runtime: { node: selected.manifest.node.version, codex: selected.manifest.codex.version },
-  });
+  };
+  const result = planInstalledSystemInstall(input);
   if (!result.ok) throw Error('boundary-config');
   const { plan } = result;
+  let baselinePf;
+  if (networkRecovery) {
+    const installedPlanner = require(path.join(base, 'system-install-layout.js'));
+    const baseline = installedPlanner.planInstalledSystemInstall(input);
+    // Both plans use the target SHA, including the generated launcher paths.
+    const withoutPf = (plan) => ({
+      ...plan,
+      files: plan.files.filter(({ path }) => path !== pfFile),
+    });
+    if (
+      !baseline.ok ||
+      JSON.stringify(withoutPf(baseline.plan)) !== JSON.stringify(withoutPf(plan))
+    )
+      throw Error('boundary-config');
+    baselinePf = baseline.plan.files.find(({ path }) => path === pfFile)?.content;
+    if (typeof baselinePf !== 'string') throw Error('boundary-config');
+  }
   if (
     plan.paths.base !== base ||
     plan.paths.node !== node ||
@@ -612,7 +749,7 @@ async function planFor(selected, owner, agent, scratch) {
   const pf = plan.files.find((file) => file.path === pfFile);
   const task = plan.files.find((file) => file.path === plist);
   if (!sshRule || !pf || !task) throw Error('boundary-config');
-  return { plan, settings, host, newHostKey, pf, task };
+  return { plan, settings, host, newHostKey, pf, task, baselinePf };
 }
 
 async function replaceTrustedBase(tx, selected, executable, pfHelper) {
@@ -757,16 +894,28 @@ async function waitForQuietExecutor(binary, uid) {
   throw Error('boundary-executor-busy');
 }
 
-async function preparePf(tx, binding, helper, config, previousConfig, ssh, executorUid) {
-  const port = await pfPort(binding, helper);
+async function preparePf(
+  tx,
+  binding,
+  helper,
+  config,
+  previousConfig,
+  ssh,
+  executorUid,
+  network = false,
+) {
+  const port = await pfPort(binding, network ? undefined : helper);
   const initial = await livePfPolicy(false);
   const expected = await expectedPfPolicy(config);
+  if (network && (!initial.enabled || !initial.rules || !previousConfig))
+    throw Error('boundary-pf');
   if (initial.rules || Object.keys(initial.tables).length) {
     if (!previousConfig || !(await matchesPfConfig(previousConfig, initial)))
       throw Error('boundary-pf');
   } else previousConfig = null;
   const loopback = await port.loopback();
   const retained = await port.reference.observe();
+  if (network && (loopback !== 'filter' || !retained)) throw Error('boundary-pf');
   const changed = !verifyPfRules(expected, { ...initial, enabled: true });
   const transition = changed || loopback !== 'filter' || !retained;
   if (transition) await port.waitForIdle(executorUid);
@@ -997,17 +1146,19 @@ async function asUser(person, mode, sha, input) {
   });
 }
 
+async function checkInstalledFile(file) {
+  await authorize(file.path);
+  if (
+    !fileMode(await fs.lstat(file.path), 0, file.mode, 0) ||
+    !(await fs.readFile(file.path)).equals(Buffer.from(file.content))
+  )
+    throw Error('boundary-refused');
+  await requireAcl(file.path, file.acl ?? []);
+}
+
 async function checkInstalledFiles(plan, host) {
   await lintProfiles();
-  for (const file of plan.files.filter((item) => item.uid === 0)) {
-    await authorize(file.path);
-    if (
-      !fileMode(await fs.lstat(file.path), 0, file.mode, 0) ||
-      !(await fs.readFile(file.path)).equals(Buffer.from(file.content))
-    )
-      throw Error('boundary-refused');
-    await requireAcl(file.path, file.acl ?? []);
-  }
+  for (const file of plan.files.filter((item) => item.uid === 0)) await checkInstalledFile(file);
   if ((await verifyHostKey(hostFile)) !== host) throw Error('boundary-refused');
   await checkSshContexts();
 }
@@ -1047,15 +1198,7 @@ async function apply(sha, initialInstall, scratch, journal, accounts, recovery) 
     return;
   }
 
-  const handoff = initialInstall
-    ? null
-    : parseHandoff(
-        JSON.parse(
-          (await readOwnerStage(owner.home, owner.uid, handoffRelative, 0o600, 4096)).toString(
-            'utf8',
-          ),
-        ),
-      );
+  const handoff = initialInstall ? null : await readOwnerHandoff(owner);
   if (
     handoff &&
     (handoff.sha !== sha ||
@@ -1063,12 +1206,27 @@ async function apply(sha, initialInstall, scratch, journal, accounts, recovery) 
       !sameSelection(await activationStatus(owner, sha), handoff))
   )
     throw Error('boundary-state');
+  const network = recovery && recovery.policy.sourceSha !== recovery.policy.activeSha;
   if (recovery) {
-    if (!handoff || recoveryPhase(current, sha, handoff.version, false) !== 'prepare')
+    if (
+      !handoff ||
+      recoveryAuthorityPhase(current, sha, recovery.version, false, recovery.policy.sourceSha) !==
+        'prepare'
+    )
       throw Error('boundary-state');
     if (recovery.version !== handoff.version) throw Error('boundary-state');
+    if (network) requireRecoveryHandoff(handoff, recovery.policy, sha, recovery.version);
     await requireBootEvidence(current);
     await checkApprovedBootFiles(current);
+    if (network) {
+      await verifyNetworkRecoveryReceipt(
+        { ...handoff, version: handoff.fromVersion },
+        current,
+        recovery.policy,
+        scratch,
+        owner,
+      );
+    }
   }
   const selected = await observe(
     sha,
@@ -1117,7 +1275,9 @@ async function apply(sha, initialInstall, scratch, journal, accounts, recovery) 
     throw Error('release-stage');
   if (
     handoff &&
-    !(await needsRoot({ ...selected, runtime: runtimeDigests, kind: handoff.kind }, current))
+    !(await (network
+      ? verifyNetworkRecoveryCandidate({ ...selected, runtime: runtimeDigests }, current)
+      : needsRoot({ ...selected, runtime: runtimeDigests, kind: handoff.kind }, current)))
   )
     throw Error('boundary-base');
   const replaceBase =
@@ -1133,8 +1293,10 @@ async function apply(sha, initialInstall, scratch, journal, accounts, recovery) 
     releasesRoot: materializedRoot,
   });
   if (!materialized.ok) throw Error('release-materialization');
+  if (network)
+    await verifyObservedRecoveryReceipt(selected.stage, materialized, handoff.current, owner);
   const lastPf = await pfSnapshot();
-  const lastSsh = await sshSnapshot();
+  const lastSsh = network ? undefined : await sshSnapshot();
   const currentBoot = await bootId();
   if (!runtime.pfHelper) throw Error('boundary-base');
   let previousConfig = null;
@@ -1142,7 +1304,9 @@ async function apply(sha, initialInstall, scratch, journal, accounts, recovery) 
     if (!current || current.pfRules !== lastPf.rules) throw Error('boundary-pf');
     const prior = await readVerifiedFile(pfFile, 0o644, 65536);
     if (hash(prior) !== current.pfDigest) throw Error('boundary-pf');
-    previousConfig = new TextDecoder('utf-8', { fatal: true }).decode(prior);
+    previousConfig = new TextDecoder('utf-8', { fatal: true, ignoreBOM: network === true }).decode(
+      prior,
+    );
   }
   if (handoff && !existing) throw Error('boundary-account');
   let initial;
@@ -1151,19 +1315,32 @@ async function apply(sha, initialInstall, scratch, journal, accounts, recovery) 
     if (state !== 'existing' && state !== 'absent') throw Error('boundary-state');
     initial = { sha, ownerUid: owner.uid, preexisting: state === 'existing' };
   }
+  const networkPlan = network ? await planFor(selected, owner, existing, scratch, true) : null;
+  if (networkPlan) {
+    if (previousConfig !== networkPlan.baselinePf) throw Error('boundary-pf');
+    assertNetworkRecoveryPfDelta(previousConfig, networkPlan.pf.content);
+    const live = await livePfPolicy();
+    if (
+      !(await withPfConfig(
+        previousConfig,
+        async (file) => verifyPfRules(await expectedPfPolicy(file), live),
+        scratch,
+      ))
+    )
+      throw Error('boundary-pf');
+  }
   await publishRootFence();
   const tx = await journal.begin(handoff ?? undefined, initial);
   const agent = handoff
     ? existing
     : (existing ?? (await accounts.prepare(sha, owner, await readLegacyExecutor(sha, owner.uid))));
-  const { plan, settings, host, newHostKey, pf, task } = await planFor(
-    selected,
-    owner,
-    agent,
-    scratch,
-  );
+  const { plan, settings, host, newHostKey, pf, task } =
+    networkPlan ?? (await planFor(selected, owner, agent, scratch));
   const payload = await ownerPayload(materialized, settings);
   const systemFiles = recovery ? plan.files.filter((file) => file.path !== sshMain) : plan.files;
+  const executorCommands = ['launch', 'owner-entry', 'channel-client'].map((name) =>
+    path.join(root, 'executor/root', name),
+  );
   await fs.writeFile(path.join(scratch, 'pf'), pf.content, { flag: 'wx', mode: 0o600 });
   await fs.writeFile(path.join(scratch, 'plist'), task.content, { flag: 'wx', mode: 0o600 });
   await run('/sbin/pfctl', ['-n', '-a', 'com.apple/foliome', '-f', path.join(scratch, 'pf')]);
@@ -1201,15 +1378,19 @@ async function apply(sha, initialInstall, scratch, journal, accounts, recovery) 
           : item.uid !== 0 || item.gid !== 0
       )
         throw Error('boundary-config');
+      if (network && item.path !== path.dirname(plan.paths.codex) && !(await stat(item.path)))
+        throw Error('boundary-permissions');
       await systemDirectory(tx, { ...item, gid: channel ? owner.gid : 0 });
     }
+    if (network && !(await stat(sshDirectory))) throw Error('boundary-permissions');
     await systemDirectory(tx, { path: sshDirectory, uid: 0, gid: 0, mode: 0o755, acl: [] });
     await systemFile(tx, pf);
     if (newHostKey) await systemFile(tx, { path: hostFile, mode: 0o600, content: newHostKey });
     for (const file of systemFiles.filter((item) => item.uid === 0 && item.path !== pfFile)) {
       if (file.gid !== 0 || ![0o600, 0o644, 0o755].includes(file.mode))
         throw Error('boundary-config');
-      await systemFile(tx, file);
+      if (network && !executorCommands.includes(file.path)) await checkInstalledFile(file);
+      else await systemFile(tx, file);
     }
     if (runtime.pfHelper && !replaceBase) {
       await systemDirectory(tx, {
@@ -1233,9 +1414,10 @@ async function apply(sha, initialInstall, scratch, journal, accounts, recovery) 
       previousConfig,
       lastSsh,
       agent.uid,
+      network === true,
     );
     await checkInstalledFiles({ ...plan, files: systemFiles }, host);
-    await startSsh(lastSsh);
+    if (!network) await startSsh(lastSsh);
     const live = await checkBootBoundary(host, agent, owner);
     await requireAcl(path.join(root, 'channel'), ['user:executor allow search']);
     if (!handoff) {
@@ -1312,23 +1494,40 @@ async function publishRootFence() {
   await syncDirectory(admin);
 }
 
-async function requireRecoveryJournal(sha, version, required) {
+async function requireRecoveryJournal(sha, recovery, required, pending) {
   const file = path.join(admin, 'pending.json');
   if (!(await stat(file))) {
     if (required) throw Error('boundary-state');
-    return;
+    return null;
   }
   const record = JSON.parse((await readVerifiedFile(file, 0o600, 1024 * 1024)).toString('utf8'));
   const handoff = parseHandoff(record.activation);
+  requireRecoveryHandoff(handoff, recovery.policy, sha, recovery.version);
+  if (pending && !sameRecoveryHandoff(handoff, pending)) throw Error('boundary-state');
+  return record;
+}
+
+async function requireRecoveryBaseline(record, owner, recovery) {
+  const operations = record.operations.filter(({ target }) => target === authority);
+  if (operations.length !== 1) throw Error('restore-failed');
+  const [{ token, before }] = operations;
+  if (!/^[a-f0-9]{32}$/.test(token) || !Array.isArray(before) || before.length !== 2)
+    throw Error('restore-failed');
+  const backup = path.join(root, '.foliome-install-' + token + '.old');
+  const entry = await fs.lstat(backup);
+  if (entry.dev !== before[0] || entry.ino !== before[1]) throw Error('restore-failed');
+  const prior = parseInstallationRelease(JSON.parse(await readVerifiedFile(backup, 0o644, 131072)));
   if (
-    handoff.kind !== 'update' ||
-    !handoff.password ||
-    handoff.current !== recoverySource ||
-    handoff.fromVersion !== recoveryVersion ||
-    handoff.sha !== sha ||
-    handoff.version !== version
+    prior.ownerUid !== owner.uid ||
+    recoveryAuthorityPhase(
+      prior,
+      recovery.stage.sha,
+      recovery.version,
+      false,
+      recovery.policy.sourceSha,
+    ) !== 'prepare'
   )
-    throw Error('boundary-state');
+    throw Error('restore-failed');
 }
 
 async function installApprovedSystem(sha, initialInstall, recovery) {
@@ -1362,13 +1561,62 @@ async function installApprovedSystem(sha, initialInstall, recovery) {
     const recovering = !!(await stat(rootFence));
     if (recovery) {
       const authorized = await approvedState();
+      const { from, version, stage } = recovery;
       if (
         initialInstall ||
+        !stage?.ok ||
+        stage.sha !== sha ||
+        stage.version !== version ||
         (!authorized && !recovering) ||
-        (authorized && recoveryPhase(authorized, sha, recovery.version, recovering) === 'complete')
+        (authorized &&
+          recoveryAuthorityPhase(authorized, sha, version, recovering, from) === 'complete')
       )
         throw Error('boundary-state');
-      if (recovering) await requireRecoveryJournal(sha, recovery.version, !authorized);
+      recovery = {
+        ...recovery,
+        policy: recoveryPolicy(authorized?.sha === from ? authorized.sha : from),
+      };
+      if (recovering && recovery.policy.sourceSha !== recovery.policy.activeSha) {
+        await trustedFile(rootFence, 0o644);
+        const owner = await localOwner();
+        if (authorized && authorized.ownerUid !== owner.uid) throw Error('boundary-state');
+        const pending = await readOwnerHandoff(owner);
+        requireRecoveryHandoff(pending, recovery.policy, sha, version);
+        if (!sameWorkflow(stage.workflow, pending.workflow)) throw Error('release-verification');
+        const record = await requireRecoveryJournal(sha, recovery, !authorized, pending);
+        if (!record) {
+          const committed = activationDecision(await activationStatus(owner, sha), pending);
+          if (committed !== (authorized.sha === sha)) throw Error('restore-failed');
+        }
+        await settleSystem(
+          journal,
+          async (selection) => {
+            if (!sameRecoveryHandoff(selection, pending)) throw Error('restore-failed');
+            const committed = await recoverActivation(selection);
+            if (committed && authorized?.sha !== sha) throw Error('restore-failed');
+            if (!committed && authorized?.sha !== from)
+              await requireRecoveryBaseline(record, owner, recovery);
+            return committed;
+          },
+          true,
+        );
+        const installed = await readInstallationRelease();
+        const committed = activationDecision(await activationStatus(owner, sha), pending);
+        const phase = recoveryAuthorityPhase(installed, sha, version, false, from);
+        if (installed.ownerUid !== owner.uid || committed !== (phase === 'complete'))
+          throw Error('restore-failed');
+        const runtime = await installedRuntime(installed);
+        if (committed) await verifyNetworkRecoveryRuntime(stage, runtime);
+        await settleSystem(journal);
+        return;
+      }
+      if (
+        !recovering &&
+        recovery.policy.sourceSha !== recovery.policy.activeSha &&
+        (await stat(path.join(admin, 'pending.json')))
+      )
+        throw Error('restore-failed');
+      if (recovering) await requireRecoveryJournal(sha, recovery, !authorized);
     }
     await settleSystem(journal);
     if (recovering && !initialInstall) return;
@@ -1400,5 +1648,9 @@ module.exports = {
   ownerPayload,
   rootFence,
   parseHandoff,
+  readOwnerHandoff,
+  sameRecoveryHandoff,
   activationCommitted,
+  verifyNetworkRecoveryCandidate,
+  verifyNetworkRecoveryReceipt,
 };

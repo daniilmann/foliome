@@ -12,6 +12,9 @@ const admin = path.join(root, '.install');
 const hex40 = /^[a-f0-9]{40}$/;
 const hex64 = /^[a-f0-9]{64}$/;
 const versionPattern = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
+const initialSha = 'd9a712c05abf8f92f5824b61ef84b1764ef8b812';
+const networkSource = '2899de2966a9f245eeebbbddab6171aea3c4cff6';
+const networkActive = 'c2563d379dc802c0fb3d0ec6bc34b6ba6659f36c';
 const archiveNames = new Set(['node', 'codex', 'playwrightCore', 'pfHelper']);
 
 function trustedCommand(program, args, capture = false) {
@@ -80,10 +83,15 @@ async function rootStage(from, target, version) {
       await handle.close();
     }
   });
+  const network = from === networkSource;
+  const sourceVersion = network ? '1.0.17' : '1.0.16';
   if (
     owner.uid !== authority.ownerUid ||
-    authority.initialSha !== from ||
-    (authority.sha !== from && authority.sha !== target)
+    authority.initialSha !== initialSha ||
+    !(
+      (authority.sha === from && authority.version === sourceVersion) ||
+      (pending && authority.sha === target && authority.version === version)
+    )
   )
     throw Error('boundary-state');
   const prefix =
@@ -92,7 +100,7 @@ async function rootStage(from, target, version) {
     { commit: target, version },
     {
       mode: 'admin',
-      policy: releasePolicy('1.0.16', authority),
+      policy: releasePolicy(network ? '1.0.23' : sourceVersion, authority),
       scratchRoot: scratch,
       stagingRoot: scratch,
       productionErrors: true,
@@ -107,13 +115,38 @@ async function rootStage(from, target, version) {
   if (!stage.ok || stage.sha !== target || stage.version !== version)
     throw Error(stage.code ?? 'release-verification');
   await verifyTrustedTree(stage);
+  if (network) {
+    const script = stage.tree.find(({ path }) => path === 'scripts/runtime-recovery.js');
+    const { parseHandoff } = require(path.join(base, 'install-production.js'));
+    const handoff = parseHandoff(
+      JSON.parse(
+        await platform.readOwnerStage(
+          owner.home,
+          owner.uid,
+          'Library/Application Support/Foliome/data/updates/handoff.json',
+          0o600,
+          4096,
+        ),
+      ),
+    );
+    if (
+      script?.sha256 !==
+        createHash('sha256')
+          .update(await fs.readFile(__filename))
+          .digest('hex') ||
+      handoff.kind !== 'update' ||
+      !handoff.password ||
+      handoff.current !== networkActive ||
+      handoff.fromVersion !== '1.0.23' ||
+      handoff.sha !== target ||
+      handoff.version !== version ||
+      ['id', 'runId', 'attempt'].some((key) => handoff.workflow[key] !== stage.workflow[key])
+    )
+      throw Error('boundary-state');
+  }
   const source = path.join(stage.stagingDir, 'base');
-  const { recoverySource, recoveryPhase } = require(path.join(source, 'installation-release.js'));
-  if (recoverySource !== from) throw Error('boundary-state');
-  const phase = recoveryPhase(authority, target, version, pending);
-  if (phase === 'complete') throw Error('boundary-state');
   const { installApprovedSystem } = require(path.join(source, 'install-production.js'));
-  await installApprovedSystem(target, false, { version, stage });
+  await installApprovedSystem(target, false, { from, version, stage });
 }
 
 async function ownerStage(from, target, version, digest, archives, finish) {
@@ -144,10 +177,9 @@ async function ownerStage(from, target, version, digest, archives, finish) {
   )
     throw Error('recovery-input');
   const { readPrivate } = require('../base/first-install.js');
-  const { recoverySource } = require('../base/installation-release.js');
   const { recoverApprovedRelease } = require('../base/launcher.js');
-  if (from !== recoverySource) throw Error('boundary-state');
   const decision = await recoverApprovedRelease({
+    from,
     sha: target,
     version,
     checkBoundary,
@@ -171,8 +203,15 @@ async function main() {
     process.execArgv.join(' ') !== '--disable-sigusr1' ||
     process.getuid() !== process.geteuid() ||
     !hasCleanInstallerEnvironment() ||
-    !hex40.test(from ?? '') ||
+    (from !== initialSha &&
+      !(
+        from === networkSource &&
+        version === '1.0.24' &&
+        target !== initialSha &&
+        target !== networkActive
+      )) ||
     !hex40.test(target ?? '') ||
+    target === from ||
     !versionPattern.test(version ?? '')
   )
     throw Error('recovery-input');
