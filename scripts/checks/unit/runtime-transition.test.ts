@@ -2,14 +2,25 @@ const assert: typeof import('node:assert/strict') = require('node:assert/strict'
 const { test }: typeof import('node:test') = require('node:test');
 
 const {
+  assertNetworkRecoveryPfDelta,
   recoveryPhase,
+  recoveryPolicy,
 }: {
+  assertNetworkRecoveryPfDelta: (previous: string, next: string) => void;
   recoveryPhase: (
     state: { sha: string; initialSha: string; version: string },
     sha: string,
     version: string,
     pending: boolean,
+    from?: string,
   ) => 'prepare' | 'resume' | 'complete';
+  recoveryPolicy: (from: string) => Readonly<{
+    initialSha: string;
+    sourceSha: string;
+    sourceVersion: string;
+    activeSha: string;
+    activeVersion: string;
+  }>;
 } = require('../../../base/installation-release.js');
 
 const from = 'd9a712c05abf8f92f5824b61ef84b1764ef8b812';
@@ -35,6 +46,88 @@ test('разовый переход принимает только исходн
   assert.throws(() => recoveryPhase(current, target, '1.0.16', false), /boundary-state/);
   assert.throws(() => recoveryPhase(current, '../other', '1.0.17', false), /boundary-state/);
   assert.throws(() => recoveryPhase(current, target, '01.0.17', false), /boundary-state/);
+});
+
+const networkSource = '2899de2966a9f245eeebbbddab6171aea3c4cff6';
+const networkActive = {
+  initialSha: from,
+  sha: 'c2563d379dc802c0fb3d0ec6bc34b6ba6659f36c',
+  version: '1.0.23',
+};
+const networkVersion = '1.0.24';
+
+test('сетевой переход регистрирует точный неизменяемый профиль доверия', () => {
+  const policy = recoveryPolicy(networkSource);
+  assert.deepEqual(policy, {
+    initialSha: from,
+    sourceSha: networkSource,
+    sourceVersion: '1.0.17',
+    activeSha: networkActive.sha,
+    activeVersion: networkActive.version,
+  });
+  assert.ok(Object.isFrozen(policy));
+  assert.throws(() => recoveryPolicy(unrelated));
+});
+
+test('сетевой переход различает подготовку, восстановление и завершение', () => {
+  const complete = { ...networkActive, sha: target, version: networkVersion };
+  assert.equal(
+    recoveryPhase(networkActive, target, networkVersion, false, networkSource),
+    'prepare',
+  );
+  assert.equal(recoveryPhase(networkActive, target, networkVersion, true, networkSource), 'resume');
+  assert.equal(recoveryPhase(complete, target, networkVersion, true, networkSource), 'resume');
+  assert.equal(recoveryPhase(complete, target, networkVersion, false, networkSource), 'complete');
+});
+
+test('сетевой переход отклоняет смешанную идентичность и другую версию назначения', () => {
+  for (const [state, version, source] of [
+    [current, networkVersion, networkSource],
+    [{ ...networkActive, initialSha: networkSource }, networkVersion, networkSource],
+    [{ ...networkActive, sha: networkSource }, networkVersion, networkSource],
+    [{ ...networkActive, version: '1.0.17' }, networkVersion, networkSource],
+    [networkActive, networkVersion, from],
+    [networkActive, '1.0.25', networkSource],
+  ] as const) {
+    assert.throws(() => recoveryPhase(state, target, version, false, source), /boundary-state/);
+  }
+});
+
+function pfAnchor(ipv4: string) {
+  return [
+    `table <foliome_cloudflare4> const { ${ipv4} }`,
+    'table <foliome_cloudflare6> const { 2001:db8::/32 }',
+    'block return in quick on ! lo0 proto tcp from any to any port 22',
+    'block return in quick on lo0 inet proto tcp from ! 127.0.0.1 to any port 22',
+    'block return in quick on lo0 inet proto tcp from any to ! 127.0.0.1 port 22',
+    'block return in quick on lo0 inet6 proto tcp from any to any port 22',
+    'block return-rst in quick on lo0 inet proto tcp from any to 127.0.0.1 port 49151',
+    'pass out quick on lo0 inet proto tcp from 127.0.0.1 to 127.0.0.1 port 49151 user 503 no state',
+    'pass out quick inet proto tcp from any to <foliome_cloudflare4> port 443 user 503 keep state',
+    'pass out quick inet6 proto tcp from any to <foliome_cloudflare6> port 443 user 503 keep state',
+    'block drop out quick proto { tcp, udp } all user 503',
+    '',
+  ].join('\n');
+}
+
+const previousIpv4 = '192.0.2.0/24, 198.51.100.0/24';
+const nextIpv4 = `${previousIpv4}, 8.47.69.0/24, 8.6.112.0/24`;
+
+test('сетевой переход принимает полный якорь PF с двумя разрешёнными префиксами', () => {
+  assert.doesNotThrow(() =>
+    assertNetworkRecoveryPfDelta(pfAnchor(previousIpv4), pfAnchor(nextIpv4)),
+  );
+});
+
+test('сетевой переход отклоняет лишний префикс и изменение правила вне таблицы IPv4', () => {
+  assert.equal(typeof assertNetworkRecoveryPfDelta, 'function');
+  const previous = pfAnchor(previousIpv4);
+  assert.throws(() =>
+    assertNetworkRecoveryPfDelta(previous, pfAnchor(`${nextIpv4}, 203.0.113.0/24`)),
+  );
+  assert.throws(() =>
+    assertNetworkRecoveryPfDelta(previous, pfAnchor(nextIpv4).replace('port 22', 'port 2222')),
+  );
 });
 
 test('команда восстановления проверяет синтаксис владельца и первого root-входа', () => {
