@@ -253,6 +253,11 @@ test('план задаёт один якорь PF, разовую задачу 
       assert.ok(wrapper.content.includes(name));
     assert.equal(plan.files.filter((entry) => entry.path.includes('pf.anchors/')).length, 1);
     assert.equal(plan.files.filter((entry) => entry.path.includes('LaunchDaemons/')).length, 1);
+    const cloudflare4 = pf.content.match(/^table <foliome_cloudflare4> const \{([^}]*)\}/m);
+    assert.ok(cloudflare4, 'missing IPv4 Cloudflare PF table');
+    const ranges = cloudflare4[1].split(',').map((range) => range.trim());
+    const missing = ['8.47.69.0/24', '8.6.112.0/24'].filter((range) => !ranges.includes(range));
+    assert.deepEqual(missing, [], 'missing CIDRs from the IPv4 Cloudflare PF table');
   } finally {
     await fs.rm(f.root, { recursive: true, force: true });
   }
