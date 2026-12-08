@@ -120,6 +120,16 @@ function fields(
     ) && required.every((key) => Object.hasOwn(value, key))
   );
 }
+function validToolMetadata(params: Record<string, unknown>): boolean {
+  if (!Object.hasOwn(params, '_meta')) return true;
+  const meta = params._meta;
+  if (!fields(meta, ['progressToken'])) return false;
+  return (
+    !Object.hasOwn(meta, 'progressToken') ||
+    typeof meta.progressToken === 'string' ||
+    Number.isSafeInteger(meta.progressToken)
+  );
+}
 function positive(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
 }
@@ -209,12 +219,18 @@ function create(ports: Ports) {
       }
       if (state !== 'ready') return error(STATE);
       if (message.method === 'tools/list') {
-        if (message.params !== undefined && !fields(message.params, [])) return error(INVALID);
+        const p = message.params;
+        if (p !== undefined && (!fields(p, ['_meta']) || !validToolMetadata(p)))
+          return error(INVALID);
         return reply({ tools });
       }
       if (message.method !== 'tools/call') return error(METHOD);
       const p = message.params;
-      if (!fields(p, ['name', 'arguments'], ['name']) || typeof p.name !== 'string')
+      if (
+        !fields(p, ['name', 'arguments', '_meta'], ['name']) ||
+        typeof p.name !== 'string' ||
+        !validToolMetadata(p)
+      )
         return error(INVALID);
       if (p.name !== 'current_task' && p.name !== 'snapshot' && p.name !== 'readText') {
         const result = await ports.unsupported?.('unsupported');

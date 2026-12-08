@@ -1,6 +1,6 @@
 {
   "schema": "foliome-release/1",
-  "version": "1.0.24",
+  "version": "1.0.25",
   "node": {
     "version": "26.13.1",
     "sha256": "aec2514ea1ceb2ba52455e9ec65986f6749a06dd759e5db2a72e6889668c9735"
@@ -16,9 +16,9 @@
   },
   "securityFix": null,
   "securityNarrowing": null,
-  "rootChange": true,
-  "baseChange": true,
-  "notesRu": "В список исходящих адресов исполнителя добавлены два подтверждённых диапазона Cloudflare для Codex. Для существующей установки требуется согласованный переход доверенной основы.",
+  "rootChange": false,
+  "baseChange": false,
+  "notesRu": "Codex завершает начальное обнаружение инструментов со стандартными метаданными прогресса. Это обычное обновление приложения на доверенной основе v1.0.24.",
   "pfHelper": {
     "sha256": "92424f0867862ac05cdafa59245a62e069b721b62dc923ba15e887e9b6d39a48"
   }
