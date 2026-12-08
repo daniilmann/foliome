@@ -1,3 +1,3 @@
-# Foliome 1.0.23
+# Foliome 1.0.24
 
-The local technical log traces browser setup, login checks, executor startup and the first controlled read. It records predefined operation and result codes. On failure it saves the preceding diagnostic events at the default log level. Use Debug for detailed traces on successful runs. Install this release through the in-app updater.
+The system installation plan adds two verified Cloudflare IPv4 ranges for Codex on TCP 443. Local network restrictions remain in the packet-filter rules. An existing installation with a pinned system planner requires a reviewed trusted-base transition before installing this release.
