@@ -316,6 +316,51 @@ async function needsRoot({ stage, manifest, runtime, kind }, current) {
 
 const ownerDataRelative = 'Library/Application Support/Foliome/data/';
 const versionPattern = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
+const inventoryLimit = 1024 * 1024;
+const inventoryProbe = `
+  const fs = require('node:fs/promises');
+  const path = require('node:path');
+  const [home, uidText, gidText, sha] = process.argv.slice(1);
+  const uid = Number(uidText);
+  const gid = Number(gidText);
+  async function observe() {
+    if (uid < 501 || process.getuid() !== uid || process.geteuid() !== uid ||
+        process.getgid() !== gid || process.getegid() !== gid ||
+        process.getgroups().some((group) => group !== gid))
+      throw Error('inventory-owner');
+    const library = path.join(home, 'Library');
+    const support = path.join(library, 'Application Support');
+    const userRoot = path.join(support, 'Foliome');
+    const app = path.join(userRoot, 'app');
+    const releases = path.join(app, 'releases');
+    const data = path.join(userRoot, 'data');
+    const accepted = path.join(data, 'accepted');
+    for (const dir of [home, library, support, userRoot, app, releases, data, accepted]) {
+      const entry = await fs.lstat(dir);
+      const mask = dir === library || dir === support ? 0o7022 : 0o7077;
+      if (!entry.isDirectory() || entry.uid !== uid || (entry.mode & mask))
+        throw Error('inventory-path');
+    }
+    const { verifyInventory } = require(path.join(path.dirname(process.execPath), 'launcher.js'));
+    const files = await verifyInventory(path.join(releases, sha), path.join(accepted, sha + '.json'), sha, uid);
+    process.stdout.write(JSON.stringify(files));
+  }
+  observe().catch(() => { process.exitCode = 1; });
+`;
+
+async function verifyRecoveryInventory(owner, sha, expected) {
+  if (!shaPattern.test(sha) || !/^[a-f0-9]{64}$/.test(expected)) throw Error('receipt');
+  await rootParents(base);
+  await trustedFile(node, 0o755);
+  await trustedFile(path.join(base, 'launcher.js'), 0o644);
+  const { home, uid, gid } = owner;
+  const observed = await run(
+    node,
+    ['--disable-sigusr1', '-e', inventoryProbe, '--', home, String(uid), String(gid), sha],
+    { uid, gid, limit: inventoryLimit, timeout: 15000 },
+  );
+  if (receiptDigest(JSON.parse(observed.toString('utf8'))) !== expected) throw Error('receipt');
+}
 
 function readRecoveryOwnerData(owner, relative, limit) {
   return readOwnerStage(owner.home, owner.uid, ownerDataRelative + relative, 0o600, limit);
@@ -352,7 +397,7 @@ async function verifyNetworkRecoveryCandidate({ stage, manifest, runtime }, curr
 
 async function verifyObservedRecoveryReceipt(stage, materialized, previous, owner) {
   const { sha } = stage;
-  const receipt = await readRecoveryOwnerRecord(owner, 'accepted/' + sha + '.json', 1024 * 1024);
+  const receipt = await readRecoveryOwnerRecord(owner, 'accepted/' + sha + '.json', inventoryLimit);
   const proof = await readRecoveryOwnerRecord(owner, 'updates/' + sha + '.json', 4096);
   const verified = releaseReceipt(materialized);
   const planner = stage.tree.find(({ path }) => path === plannerPath)?.sha256;
@@ -371,6 +416,18 @@ async function verifyObservedRecoveryReceipt(stage, materialized, previous, owne
   )
     throw Error('receipt');
   return { files: verified.files, workflow: stage.workflow };
+}
+
+async function materializeRecoveryReceipt(stage, previous, scratch, owner) {
+  const releasesRoot = await fs.mkdtemp(path.join(scratch, 'receipt-'));
+  const materialize = process.getuid() === 0 ? materializeForInstaller : materializeRelease;
+  try {
+    const materialized = await materialize({ stage, approval: stage.sha, releasesRoot });
+    if (!materialized.ok) throw Error('release-materialization');
+    return await verifyObservedRecoveryReceipt(stage, materialized, previous, owner);
+  } finally {
+    await fs.rm(releasesRoot, { recursive: true, force: true });
+  }
 }
 
 async function verifyNetworkRecoveryReceipt(selection, current, policy, scratch, owner) {
@@ -392,15 +449,7 @@ async function verifyNetworkRecoveryReceipt(selection, current, policy, scratch,
   try {
     const installed = await installedRuntime(current);
     await verifyNetworkRecoveryRuntime(stage, installed);
-    const releasesRoot = await fs.mkdtemp(path.join(scratch, 'receipt-'));
-    const materialize = process.getuid() === 0 ? materializeForInstaller : materializeRelease;
-    try {
-      const materialized = await materialize({ stage, approval: sha, releasesRoot });
-      if (!materialized.ok) throw Error('release-materialization');
-      return await verifyObservedRecoveryReceipt(stage, materialized, previous, owner);
-    } finally {
-      await fs.rm(releasesRoot, { recursive: true, force: true });
-    }
+    return await materializeRecoveryReceipt(stage, previous, scratch, owner);
   } finally {
     await fs.rm(stage.stagingDir, { recursive: true, force: true });
   }
@@ -469,11 +518,25 @@ function activationCommitted(state, selection) {
   );
 }
 
-async function recoverActivation(selection) {
-  parseHandoff(selection);
-  const owner = await localOwner();
+async function recoverActivation(record) {
+  const selection = parseHandoff(record.handoff ?? record);
+  const owner = record.handoff ? await installedOwner(record.ownerUid) : await localOwner();
   const state = await activationStatus(owner, selection.sha, true);
-  return activationDecision(state, selection);
+  return verifiedActivationDecision(state, record, owner);
+}
+
+async function verifiedActivationDecision(state, record, owner) {
+  const selection = record.handoff ?? record;
+  const committed = activationDecision(state, selection);
+  if (record.handoff) {
+    if (record.ownerUid !== owner.uid) throw Error('restore-failed');
+    await verifyRecoveryInventory(
+      owner,
+      committed ? selection.sha : selection.current,
+      committed ? record.targetReceipt : record.currentReceipt,
+    );
+  }
+  return committed;
 }
 
 function activationDecision(state, selection) {
@@ -1207,6 +1270,7 @@ async function apply(sha, initialInstall, scratch, journal, accounts, recovery) 
   )
     throw Error('boundary-state');
   const network = recovery && recovery.policy.sourceSha !== recovery.policy.activeSha;
+  let currentReceipt;
   if (recovery) {
     if (
       !handoff ||
@@ -1219,13 +1283,15 @@ async function apply(sha, initialInstall, scratch, journal, accounts, recovery) 
     await requireBootEvidence(current);
     await checkApprovedBootFiles(current);
     if (network) {
-      await verifyNetworkRecoveryReceipt(
+      const { files } = await verifyNetworkRecoveryReceipt(
         { ...handoff, version: handoff.fromVersion },
         current,
         recovery.policy,
         scratch,
         owner,
       );
+      currentReceipt = receiptDigest(files);
+      await verifyRecoveryInventory(owner, handoff.current, currentReceipt);
     }
   }
   const selected = await observe(
@@ -1293,8 +1359,19 @@ async function apply(sha, initialInstall, scratch, journal, accounts, recovery) 
     releasesRoot: materializedRoot,
   });
   if (!materialized.ok) throw Error('release-materialization');
-  if (network)
-    await verifyObservedRecoveryReceipt(selected.stage, materialized, handoff.current, owner);
+  let activationRecord = handoff ?? undefined;
+  if (network) {
+    const { files } = await verifyObservedRecoveryReceipt(
+      selected.stage,
+      materialized,
+      handoff.current,
+      owner,
+    );
+    const targetReceipt = receiptDigest(files);
+    await verifyRecoveryInventory(owner, sha, targetReceipt);
+    // Keep independently verified digests with the activation decision for offline recovery.
+    activationRecord = { handoff, ownerUid: owner.uid, currentReceipt, targetReceipt };
+  }
   const lastPf = await pfSnapshot();
   const lastSsh = network ? undefined : await sshSnapshot();
   const currentBoot = await bootId();
@@ -1330,7 +1407,7 @@ async function apply(sha, initialInstall, scratch, journal, accounts, recovery) 
       throw Error('boundary-pf');
   }
   await publishRootFence();
-  const tx = await journal.begin(handoff ?? undefined, initial);
+  const tx = await journal.begin(activationRecord, initial);
   const agent = handoff
     ? existing
     : (existing ?? (await accounts.prepare(sha, owner, await readLegacyExecutor(sha, owner.uid))));
@@ -1459,11 +1536,11 @@ async function apply(sha, initialInstall, scratch, journal, accounts, recovery) 
     }
   } finally {
     try {
-      await settleSystem(journal, async (selection) => {
+      await settleSystem(journal, async (record) => {
         const state = await activation?.select('status');
-        if (state) return activationDecision(state, selection);
+        if (state) return verifiedActivationDecision(state, record, owner);
         await activation?.close();
-        return recoverActivation(selection);
+        return recoverActivation(record);
       });
     } finally {
       await activation?.close();
@@ -1501,7 +1578,8 @@ async function requireRecoveryJournal(sha, recovery, required, pending) {
     return null;
   }
   const record = JSON.parse((await readVerifiedFile(file, 0o600, 1024 * 1024)).toString('utf8'));
-  const handoff = parseHandoff(record.activation);
+  const network = recovery.policy.sourceSha !== recovery.policy.activeSha;
+  const handoff = parseHandoff(network ? record.activation?.handoff : record.activation);
   requireRecoveryHandoff(handoff, recovery.policy, sha, recovery.version);
   if (pending && !sameRecoveryHandoff(handoff, pending)) throw Error('boundary-state');
   return record;
@@ -1590,9 +1668,14 @@ async function installApprovedSystem(sha, initialInstall, recovery) {
         }
         await settleSystem(
           journal,
-          async (selection) => {
-            if (!sameRecoveryHandoff(selection, pending)) throw Error('restore-failed');
-            const committed = await recoverActivation(selection);
+          async (activation) => {
+            if (
+              activation.ownerUid !== owner.uid ||
+              !sameRecoveryHandoff(activation.handoff, pending)
+            )
+              throw Error('restore-failed');
+            const state = await activationStatus(owner, sha, true);
+            const committed = await verifiedActivationDecision(state, activation, owner);
             if (committed && authorized?.sha !== sha) throw Error('restore-failed');
             if (!committed && authorized?.sha !== from)
               await requireRecoveryBaseline(record, owner, recovery);
@@ -1607,6 +1690,27 @@ async function installApprovedSystem(sha, initialInstall, recovery) {
           throw Error('restore-failed');
         const runtime = await installedRuntime(installed);
         if (committed) await verifyNetworkRecoveryRuntime(stage, runtime);
+        if (!record) {
+          const scratch = await fs.mkdtemp(path.join(admin, 'work-'));
+          try {
+            const { files } = committed
+              ? await materializeRecoveryReceipt(stage, pending.current, scratch, owner)
+              : await verifyNetworkRecoveryReceipt(
+                  { ...pending, version: pending.fromVersion },
+                  installed,
+                  recovery.policy,
+                  scratch,
+                  owner,
+                );
+            await verifyRecoveryInventory(
+              owner,
+              committed ? sha : pending.current,
+              receiptDigest(files),
+            );
+          } finally {
+            await fs.rm(scratch, { recursive: true, force: true });
+          }
+        }
         await settleSystem(journal);
         return;
       }

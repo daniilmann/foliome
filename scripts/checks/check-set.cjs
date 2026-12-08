@@ -7,8 +7,10 @@ const { fileURLToPath, pathToFileURL } = require('node:url');
 
 // Release CI only. Keep this policy in the pinned check set and update it with direct test imports.
 const publicEntries = new Set([
+  'base/activation-state.js',
   'base/installation-release.js',
   'base/install-platform.js',
+  'base/install-production.js',
   'base/install-root.js',
   'base/install-transaction.js',
   'base/launcher.js',
