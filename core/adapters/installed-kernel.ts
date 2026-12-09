@@ -651,14 +651,17 @@ async function createInstalled(options: Options) {
             requestId?: string;
             firstRequest?: { url: string; method: string };
             formRequest?: FormRequest;
-            submission?: FormRequest & { number: number };
+            submission?: FormRequest;
+            submissionNumber?: number;
             committed: boolean;
             matching: boolean;
             deadline?: number;
             confirmed: boolean;
+            transferred: boolean;
             settle?: (matched: boolean) => void;
           };
           let navigation: Navigation | undefined;
+          let nextForm: Navigation | undefined;
           let refusedRequestId: string | undefined;
           const noteRefusedOrigin = (requestId: string) => {
             if (closed || generation !== token) return;
@@ -694,6 +697,18 @@ async function createInstalled(options: Options) {
             sourceOrigin: url.origin,
             loginOrigin,
             onLoginSubmission: (evidence) => observeSubmission(evidence),
+            onLoginDocumentReady: () => {
+              if (navigation) transfer(navigation);
+            },
+            acceptsLateLoginSubmission: (sourceLoaderId) =>
+              navigation?.from === sourceLoaderId &&
+              sourceCurrent() &&
+              manualLogin &&
+              navigation.matching &&
+              (navigation.transferred ||
+                (navigation.deadline !== undefined &&
+                  performance.now() < navigation.deadline &&
+                  sameRequest(navigation.formRequest, navigation.firstRequest))),
           });
           check();
           completeStage(stageStartedAt);
@@ -706,13 +721,23 @@ async function createInstalled(options: Options) {
             clearTimeout(timer);
             timer = undefined;
           };
+          const settleObservation = (attempt: Navigation, matched: boolean) => {
+            attempt.settle?.(matched);
+            attempt.settle = undefined;
+          };
+          const rejectEvidence = (attempt: Navigation) => {
+            attempt.matching = false;
+            if (attempt.transferred) localCollector.finishLoginNavigation(undefined);
+            settleObservation(attempt, false);
+          };
           const discardNavigation = () => {
             clearDeadline();
-            navigation?.settle?.(false);
+            if (navigation) rejectEvidence(navigation);
             navigation = undefined;
           };
           clearSourceNavigation = () => {
             discardNavigation();
+            nextForm = undefined;
             refusedRequestId = undefined;
           };
           sourceNavigationPending = () =>
@@ -723,6 +748,7 @@ async function createInstalled(options: Options) {
             committed: false,
             matching: true,
             confirmed: false,
+            transferred: false,
           });
           // After commit the same timer can only end a pending observation.
           const startDeadline = (attempt: Navigation) => {
@@ -741,7 +767,8 @@ async function createInstalled(options: Options) {
               (navigation.loaderId !== undefined && navigation.loaderId !== loaderId)
             ) {
               discardNavigation();
-              navigation = newNavigation();
+              navigation = nextForm ?? newNavigation();
+              nextForm = undefined;
             }
             navigation.loaderId = loaderId;
             startDeadline(navigation);
@@ -761,9 +788,9 @@ async function createInstalled(options: Options) {
             request: Navigation['firstRequest'],
           ) => !!form && form.url === request?.url && form.method === request.method;
           const matchesSubmission = (attempt: Navigation) => {
-            const { submission, firstRequest, formRequest } = attempt;
+            const { submission, firstRequest, formRequest, submissionNumber } = attempt;
             if (
-              !attempt.matching ||
+              submissionNumber === undefined ||
               !submission ||
               !firstRequest ||
               !sameRequest(formRequest, firstRequest) ||
@@ -771,30 +798,45 @@ async function createInstalled(options: Options) {
             )
               return false;
             if (submission.method === 'POST')
-              return submission.url === firstRequest.url && { submission, firstRequest };
+              return (
+                submission.url === firstRequest.url && {
+                  submission,
+                  firstRequest,
+                  submissionNumber,
+                }
+              );
             const action = new URL(submission.url);
             const destination = new URL(firstRequest.url);
             return (
               action.origin === destination.origin &&
-              action.pathname === destination.pathname && { submission, firstRequest }
+              action.pathname === destination.pathname && {
+                submission,
+                firstRequest,
+                submissionNumber,
+              }
             );
           };
           const reconcile = (attempt: Navigation) => {
             if (
               attempt.confirmed ||
+              !attempt.matching ||
               attempt.deadline === undefined ||
               performance.now() >= attempt.deadline
             )
               return;
             const match = matchesSubmission(attempt);
-            if (!match) return;
-            const { firstRequest, submission } = match;
+            if (!match) {
+              if (attempt.submission && attempt.firstRequest && attempt.formRequest)
+                rejectEvidence(attempt);
+              return;
+            }
+            const { firstRequest, submission, submissionNumber } = match;
             if (
               !localCollector.takeLoginNavigation(
                 firstRequest.url,
                 submission.method,
                 attempt.from,
-                submission.number,
+                submissionNumber,
               )
             )
               return;
@@ -802,47 +844,74 @@ async function createInstalled(options: Options) {
             if (attempt.committed) transfer(attempt);
           };
           const transfer = (attempt: Navigation) => {
-            if (!manualLogin || !attempt.confirmed || !attempt.matching) return;
-            localCollector.finishLoginNavigation(attempt.loaderId);
+            const { loaderId, deadline } = attempt;
+            if (
+              !sourceCurrent() ||
+              !manualLogin ||
+              !attempt.committed ||
+              !attempt.confirmed ||
+              !attempt.matching ||
+              attempt.transferred ||
+              !loaderId ||
+              loaderId !== currentLoader ||
+              deadline === undefined ||
+              performance.now() >= deadline ||
+              !localCollector.loginDocumentReady(loaderId)
+            )
+              return;
+            localCollector.finishLoginNavigation(loaderId);
+            attempt.transferred = true;
             clearDeadline();
-            attempt.settle?.(true);
-            attempt.settle = undefined;
+            settleObservation(attempt, true);
             attempt.firstRequest = undefined;
             attempt.formRequest = undefined;
             attempt.submission = undefined;
           };
+          const formAttempt = (part: 'formRequest' | 'submissionNumber') => {
+            if (nextForm && !nextForm[part]) return nextForm;
+            if (!nextForm && navigation && !navigation.committed && !navigation[part])
+              return navigation;
+            if (navigation) rejectEvidence(navigation);
+            // A second form can be observed while the first loader is still unwinding.
+            // Keep its evidence separate from the first request ID and deadline.
+            if (navigation?.loaderId !== undefined) return (nextForm = newNavigation());
+            discardNavigation();
+            nextForm = undefined;
+            return (navigation = newNavigation());
+          };
           function observeSubmission(evidence: LoginSubmission) {
             if (!sourceCurrent() || !manualLogin) return;
-            if (
-              evidence.type === 'login-submit' &&
-              evidence.sourceLoaderId === currentLoader &&
-              (!navigation || navigation.committed)
-            ) {
-              discardNavigation();
-              navigation = newNavigation();
+            const { sourceLoaderId, number } = evidence;
+            const matchingSubmission = (attempt: Navigation | undefined) =>
+              attempt?.from === sourceLoaderId && attempt.submissionNumber === number;
+            if (evidence.type === 'login-cancel') {
+              if (matchingSubmission(nextForm)) nextForm = undefined;
+              if (navigation && matchingSubmission(navigation)) {
+                rejectEvidence(navigation);
+                if (!navigation.deadline || navigation.committed) discardNavigation();
+              }
+              return;
             }
-            const attempt = navigation;
+            if (evidence.type === 'login-navigation') {
+              if (navigation && matchingSubmission(navigation)) reconcile(navigation);
+              return;
+            }
+            const attempt =
+              sourceLoaderId === currentLoader ? formAttempt('submissionNumber') : navigation;
+            // Delivery from the old document may trail its already matched browser commit.
             if (
               !attempt ||
-              evidence.sourceLoaderId !== attempt.from ||
-              (attempt.committed && attempt.confirmed)
+              sourceLoaderId !== attempt.from ||
+              (sourceLoaderId !== currentLoader &&
+                (!attempt.committed ||
+                  attempt.submissionNumber !== undefined ||
+                  !sameRequest(attempt.formRequest, attempt.firstRequest)))
             )
               return;
-            if (evidence.type === 'login-submit') {
-              if (attempt.submission) {
-                attempt.matching = false;
-                attempt.settle?.(false);
-              } else attempt.submission = evidence;
-            } else if (
-              evidence.type === 'login-cancel' &&
-              evidence.number === attempt.submission?.number
-            ) {
-              attempt.matching = false;
-              attempt.settle?.(false);
-              if (!attempt.deadline || attempt.committed) discardNavigation();
-              return;
-            }
-            reconcile(attempt);
+            attempt.submission = { url: evidence.url, method: evidence.method };
+            attempt.submissionNumber = number;
+            if (evidence.type === 'login-unconfirmed') rejectEvidence(attempt);
+            else reconcile(attempt);
           }
           navigationCdp.on('Page.frameRequestedNavigation', (event) => {
             if (event.frameId !== frameId || !sourceCurrent()) return;
@@ -854,16 +923,13 @@ async function createInstalled(options: Options) {
                   : undefined;
             const requested = address(event.url);
             if (!method || !manualLogin || event.disposition !== 'currentTab' || !requested) {
+              nextForm = undefined;
               if (navigation && !navigation.deadline) discardNavigation();
               return;
             }
-            if (!navigation || navigation.committed) {
-              discardNavigation();
-              navigation = newNavigation();
-            }
-            if (navigation.formRequest) navigation.matching = false;
-            else navigation.formRequest = { url: requested, method };
-            reconcile(navigation);
+            const attempt = formAttempt('formRequest');
+            attempt.formRequest = { url: requested, method };
+            reconcile(attempt);
           });
           navigationCdp.on('Page.frameStartedNavigating', (event) => {
             if (
@@ -878,7 +944,7 @@ async function createInstalled(options: Options) {
               event.navigationType !== 'differentDocument' ||
               (attempt.formRequest && attempt.formRequest.url !== address(event.url))
             )
-              attempt.matching = false;
+              rejectEvidence(attempt);
           });
           navigationCdp.on('Network.requestWillBeSent', (event) => {
             if (event.type !== 'Document' || event.frameId !== frameId || !sourceCurrent()) return;
@@ -888,7 +954,8 @@ async function createInstalled(options: Options) {
               allowsSourceDocument(destination, url.origin, true, loginPolicy);
             if (
               navigation?.loaderId !== event.loaderId &&
-              (event.redirectResponse || (navigation?.loaderId && !navigation.committed))
+              (event.redirectResponse ||
+                (navigation?.loaderId && !navigation.committed && !nextForm))
             )
               return;
             if (event.loaderId === currentLoader) return;
@@ -898,28 +965,31 @@ async function createInstalled(options: Options) {
                 url: address(event.request.url),
                 method: event.request.method,
               };
-              if (event.redirectResponse) attempt.matching = false;
-            } else if (attempt.requestId !== event.requestId || !event.redirectResponse)
-              attempt.matching = false;
-            attempt.requestId = event.requestId;
+              attempt.requestId = event.requestId;
+            } else if (attempt.requestId !== event.requestId || !event.redirectResponse) {
+              rejectEvidence(attempt);
+              return;
+            }
             if (!allowed || refusedRequestId === event.requestId)
               sourceLoadFailed('unexpected-origin');
             else reconcile(attempt);
           });
           navigationCdp.on('Page.documentOpened', ({ frame }) => {
             if (frame.id !== frameId || !sourceCurrent()) return;
-            if (sourceNavigationPending() && navigation) navigation.matching = false;
+            nextForm = undefined;
+            if (sourceNavigationPending() && navigation) rejectEvidence(navigation);
             else discardNavigation();
           });
           navigationCdp.on('Page.frameNavigated', ({ frame }) => {
             if (frame.id !== frameId || frame.parentId || !sourceCurrent()) return;
             currentLoader = frame.loaderId;
+            nextForm = undefined;
             localCollector.finishLoginNavigation(undefined);
             const attempt = navigation;
             const origin = httpsRequestOrigin(frame.url);
             if (!attempt) return;
             if (!origin || !allowsSourceDocument(origin, url.origin, true, loginPolicy)) {
-              attempt.matching = false;
+              rejectEvidence(attempt);
               return;
             }
             if (attempt.loaderId !== frame.loaderId || attempt.deadline === undefined) {
@@ -934,7 +1004,11 @@ async function createInstalled(options: Options) {
             if (origin === url.origin && attempt.matching) {
               if (attempt.confirmed) transfer(attempt);
               else reconcile(attempt);
-              if (attempt.confirmed || attempt.submission || attempt.formRequest) return;
+              if (
+                attempt.matching &&
+                (attempt.confirmed || sameRequest(attempt.formRequest, attempt.firstRequest))
+              )
+                return;
             }
             discardNavigation();
           });
@@ -965,6 +1039,7 @@ async function createInstalled(options: Options) {
           navigationCdp.on('Network.loadingFailed', (event) => {
             if (
               navigation?.requestId !== event.requestId ||
+              event.type !== 'Document' ||
               navigation.committed ||
               !sourceCurrent()
             )
@@ -979,25 +1054,54 @@ async function createInstalled(options: Options) {
           });
           await navigationCdp.send('Network.enable');
           check();
-          finishLogin = () => {
-            if (sourceNavigationPending()) return Promise.resolve('login-pending');
+          finishLogin = async () => {
+            if (sourceNavigationPending()) return 'login-pending';
             const attempt = navigation;
-            // Capture eligibility at this POST, before any asynchronous observation.
-            const canWait = attempt?.committed && !!matchesSubmission(attempt);
             const startedAt = performance.now();
+            let expectedLoader: string | undefined;
+            if (
+              attempt?.committed &&
+              attempt.matching &&
+              attempt.loaderId === currentLoader &&
+              (attempt.transferred || sameRequest(attempt.formRequest, attempt.firstRequest))
+            ) {
+              // Only this already committed form can benefit from delayed CDP delivery.
+              if (!attempt.transferred) {
+                if (attempt.deadline === undefined || performance.now() >= attempt.deadline)
+                  return 'login-pending';
+                const matched = await new Promise<boolean>((resolve) => {
+                  attempt.settle = resolve;
+                });
+                if (!matched) return 'login-pending';
+              }
+              if (!sourceCurrent() || navigation !== attempt || !attempt.matching)
+                return 'login-pending';
+              expectedLoader = attempt.loaderId;
+            }
+            const checkLoginDocument = () => {
+              check();
+              if (
+                sourceNavigationPending() ||
+                (expectedLoader !== undefined &&
+                  (currentLoader !== expectedLoader ||
+                    navigation !== attempt ||
+                    !attempt?.matching))
+              )
+                throw new Error('session-unavailable');
+            };
             let policyMismatch = false;
             return localCollector
               .finishLoginObservation(
                 async (document) => {
-                  check();
-                  if (sourceNavigationPending()) throw new Error('session-unavailable');
+                  checkLoginDocument();
                   manualLogin = false;
                   const { frameTree } = await network.send('Page.getFrameTree');
                   const frame = frameTree?.frame;
                   if (
                     frame?.id !== document.frameId ||
                     frame.loaderId !== document.loaderId ||
-                    frame.url !== document.url
+                    frame.url !== document.url ||
+                    httpsRequestOrigin(frame.url) !== url.origin
                   ) {
                     policyMismatch = true;
                     throw new Error('session-unavailable');
@@ -1007,8 +1111,7 @@ async function createInstalled(options: Options) {
                     policyMismatch = true;
                     throw new Error('session-unavailable');
                   }
-                  check();
-                  if (sourceNavigationPending()) throw new Error('session-unavailable');
+                  checkLoginDocument();
                 },
                 (code) => {
                   recordFailure(code);
@@ -1029,30 +1132,7 @@ async function createInstalled(options: Options) {
                         : {}),
                     });
                 },
-                async (loaderId) => {
-                  if (
-                    !canWait ||
-                    navigation !== attempt ||
-                    !sourceCurrent() ||
-                    !attempt.matching ||
-                    attempt.loaderId !== loaderId ||
-                    currentLoader !== loaderId
-                  )
-                    return false;
-                  if (attempt.confirmed) return true;
-                  if (attempt.deadline === undefined || performance.now() >= attempt.deadline)
-                    return false;
-                  const matched = await new Promise<boolean>((resolve) => {
-                    attempt.settle = resolve;
-                  });
-                  return (
-                    matched &&
-                    sourceCurrent() &&
-                    navigation === attempt &&
-                    currentLoader === loaderId &&
-                    attempt.matching
-                  );
-                },
+                expectedLoader,
               )
               .catch(() => {
                 if (!closed && generation === token)
@@ -1127,8 +1207,9 @@ async function createInstalled(options: Options) {
             if (method !== 'GET') write('non-get-request', method, request.url());
           }) as (value: never) => void);
           stageStartedAt = startStage('source-navigation');
-          navigation = newNavigation();
-          startDeadline(navigation);
+          const openingAttempt = newNavigation();
+          navigation = openingAttempt;
+          startDeadline(openingAttempt);
           try {
             const failedNavigation = new Promise<never>((_, reject) => {
               rejectOpening = () => reject(new Error('source-navigation-failed'));
@@ -1141,17 +1222,31 @@ async function createInstalled(options: Options) {
                   if (status !== undefined && status >= 400 && status < 600)
                     sourceLoadFailed('http-error');
                 },
-                (error: unknown) => {
-                  if (!sourceCurrent() || openingFailure !== 'internal') throw error;
-                  if (error instanceof Error && error.name === 'TimeoutError')
+                async (error: unknown) => {
+                  if (!sourceCurrent() || openingFailure !== 'internal')
+                    throw new Error('source-navigation-failed');
+                  // Playwright's Page.navigate error is a fallback if Network.loadingFailed
+                  // did not report the correlated request failure.
+                  const failure =
+                    error instanceof Error
+                      ? /^page\.goto: (net::ERR_[A-Z0-9_]+) at ([^\r\n]+)(?:\r?\n|$)/.exec(
+                          error.message,
+                        )
+                      : null;
+                  if (error instanceof Error && error.name === 'TimeoutError') {
                     sourceLoadFailed('timeout');
-                  else if (
-                    error instanceof Error &&
-                    [...tlsFailures].some((code) => error.message.includes(code))
-                  )
-                    sourceLoadFailed('tls-error');
-                  else if (timer === undefined) sourceLoadFailed('request-failed');
-                  else openingFallback = 'request-failed';
+                  } else {
+                    if (failure?.[2] === url.href && tlsFailures.has(failure[1])) {
+                      await new Promise<void>((resolve) => setImmediate(resolve));
+                      if (!sourceCurrent()) throw new Error('source-navigation-failed');
+                      if (navigation === openingAttempt && !openingAttempt.committed)
+                        sourceLoadFailed('tls-error');
+                    }
+                    if (openingFailure === 'internal' && sourceCurrent()) {
+                      if (timer === undefined) sourceLoadFailed('request-failed');
+                      else openingFallback = 'request-failed';
+                    }
+                  }
                   return failedNavigation;
                 },
               ),
