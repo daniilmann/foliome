@@ -29,7 +29,9 @@ const digest = (content: string | Buffer) => createHash('sha256').update(content
 const originalPlanner = 'cc6bcdd5252602c79d5f6ecdc070ccb7a77ee471d71f9b9604e14875c2994476';
 const checkedInPlanner = digest(readFileSync(join(__dirname, '../../..', plannerPath)));
 const finalPlanner =
-  checkedInPlanner === originalPlanner ? digest('synthetic final planner') : checkedInPlanner;
+  checkedInPlanner === originalPlanner
+    ? '2bbe5ac75c6e979905310e0e46a2989d5ba052eca24f2a46b9505c9d7c5357c8'
+    : checkedInPlanner;
 const workflow = { id: 11, runId: 22, attempt: 1 };
 const unchangedRuntime = {
   node: digest('synthetic Node'),
