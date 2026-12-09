@@ -5,20 +5,17 @@ const { test }: typeof import('node:test') = require('node:test');
 const {
   boot,
   digest,
-  final,
   foreign,
   interrupted,
   oldPlanner,
-  original,
-  originalBase,
   planner,
-  prepared,
   put,
   root,
-  rootStand,
+  releaseStand,
   workerPath,
 } =
   require('../stand/support/worker-release-root.ts') as import('../stand/support/worker-release-root.ts').RootStandSupport;
+const { originalBase, original, prepared, final, rootStand } = releaseStand();
 type Stand = import('../stand/support/worker-release-root.ts').Stand;
 type Planner = import('../stand/support/worker-release-root.ts').Planner;
 type TestContext = import('node:test').TestContext;
@@ -247,6 +244,7 @@ test('rejects changed origin receipt archive plan or worker bytes replaced after
     assert.deepEqual(expected, correctPlan);
     assert.deepEqual(await readArtifacts(), verifiedArtifacts);
     result.unchanged();
+    t.diagnostic('checkpoint=installed-worker-readback-refused-and-compensated');
   });
 });
 

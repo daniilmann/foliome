@@ -21,6 +21,7 @@ const evidenceIds = [
   'native-pre-tag',
   'prepare-publication',
   'prepare-installation',
+  'prepare-owner-acceptance',
   'target-publication',
   'target-installation',
   'target-predecessor-native',
@@ -29,6 +30,7 @@ const evidenceIds = [
   'native-worker',
   'native-receipt',
   'live-acceptance',
+  'target-owner-acceptance',
 ];
 
 function verify(condition) {
@@ -43,17 +45,29 @@ function object(value, keys) {
 
 function readArguments(argv) {
   const keys = ['baseline-base', 'baseline-app', 'prepare', 'target', 'inputs'];
-  verify(argv.length === keys.length * 2);
+  const officialKeys = ['official-runner', 'official-change', 'official-branch'];
+  verify([keys.length * 2, (keys.length + officialKeys.length) * 2].includes(argv.length));
   const flags = new Map();
   for (let i = 0; i < argv.length; i += 2) {
     const flag = argv[i].slice(2);
-    verify(argv[i] === '--' + flag && keys.includes(flag) && !flags.has(flag));
+    verify(
+      argv[i] === '--' + flag && [...keys, ...officialKeys].includes(flag) && !flags.has(flag),
+    );
     flags.set(flag, argv[i + 1]);
   }
   const commits = Object.fromEntries(roles.map((role, i) => [role, flags.get(keys[i])]));
   verify(Object.values(commits).every((value) => sha.test(value)));
   verify(new Set(Object.values(commits)).size === roles.length);
-  return { commits, file: flags.get('inputs') };
+  verify(flags.has('inputs'));
+  let official;
+  if (officialKeys.some((key) => flags.has(key))) {
+    const [runner, change, branch] = officialKeys.map((key) => flags.get(key));
+    verify(typeof runner === 'string' && runner.startsWith('/') && normalize(runner) === runner);
+    verify(typeof change === 'string' && /^[a-z0-9][a-z0-9-]{0,127}$/.test(change));
+    verify(typeof branch === 'string' && /^codex\/[a-z0-9][a-z0-9/_-]{0,100}$/.test(branch));
+    official = { runner, change, branch };
+  }
+  return { commits, file: flags.get('inputs'), official };
 }
 
 function parseInput(source) {

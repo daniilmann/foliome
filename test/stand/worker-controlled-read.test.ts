@@ -74,13 +74,21 @@ async function nativeCase(t: TestContext, shape: 'tools' | 'additional_tools' | 
       );
       const receipts = await worker.check();
       const rows = reads(fixture.paths.database);
-      await until(() => source.isClosed(), 'archive worker exit closes its source');
-      refused(await (await fixture.connect()).call('snapshot'), 'session-unavailable');
+      async function revoked() {
+        await until(() => source.isClosed(), 'archive worker exit closes its source');
+        refused(await (await fixture.connect()).call('snapshot'), 'session-unavailable');
+        t.diagnostic(`checkpoint=archive-worker-revoked shape=${shape}`);
+      }
       if (shape === 'legacy') {
         assert.equal(rows.length, 0, 'legacy control must have no read effect');
         assert.equal(savedSnapshots(fixture.paths.database).length, 0);
         assert.deepEqual(fixture.events, []);
+        await incomplete(fixture.paths.data, 'exit-before-call');
+        await incompleteWindow(fixture.ownerPage);
+        noRaw(await fixture.ownerPage.locator('body').innerText());
+        await revoked();
         t.diagnostic('checkpoint=legacy-host-refusal');
+        await worker.stop();
         return;
       }
       const wire = receipts[2].wire;
@@ -124,6 +132,9 @@ async function nativeCase(t: TestContext, shape: 'tools' | 'additional_tools' | 
           cells.at(-1) === 'ok'
         );
       }, 'trusted UI row for the archive verdict');
+      noRaw([rows, savedSnapshots(fixture.paths.database)]);
+      noRaw(await matching.innerText());
+      t.diagnostic(`checkpoint=archive-worker-sqlite-ui shape=${shape}`);
       await until(
         () =>
           fixture.ownerPage
@@ -131,7 +142,9 @@ async function nativeCase(t: TestContext, shape: 'tools' | 'additional_tools' | 
             .isVisible(),
         'archive worker exit revokes source',
       );
+      await revoked();
       t.diagnostic(`checkpoint=archive-mcp-receipt-projection-revocation shape=${shape}`);
+      await worker.stop();
     },
   );
 }

@@ -5,21 +5,18 @@ const { DatabaseSync }: typeof import('node:sqlite') = require('node:sqlite');
 const {
   baselineManifest,
   digest,
-  final,
   foreign,
   interrupted,
   oldPlanner,
-  original,
-  originalBase,
   planner,
-  prepared,
   put,
   root,
-  rootStand,
+  releaseStand,
   setting,
   workerPath,
 } =
   require('./support/worker-release-root.ts') as import('./support/worker-release-root.ts').RootStandSupport;
+const { originalBase, original, prepared, final, rootStand } = releaseStand();
 type TestContext = import('node:test').TestContext;
 type Stand = import('./support/worker-release-root.ts').Stand;
 type DatabaseSync = import('node:sqlite').DatabaseSync;
@@ -99,7 +96,14 @@ test('updates the exact predecessor pair without changing the old planner', asyn
 });
 
 test('installs and repeats each candidate on clean synthetic state', async (t) => {
-  for (const sha of [prepared, final]) {
+  const selection = process.env.FOLIOME_GATE_TRANSITION_FIXTURE
+    ? process.env.FOLIOME_GATE_INSTALL_STEP
+    : undefined;
+  for (const [role, sha] of [
+    ['prepare', prepared],
+    ['target', final],
+  ] as const) {
+    if (selection && selection !== role) continue;
     await t.test(sha === prepared ? 'prepared' : 'final', async (t) => {
       const f = await rootStand(t);
       await f.initializer(sha);
@@ -217,12 +221,14 @@ test('generates and verifies the installed worker bytes before commit including 
           assert.equal(changes, 1);
           assert.equal(restorations, 1);
           assert.equal(refused?.message, 'boundary-refused');
+          t.diagnostic('checkpoint=installed-worker-readback-refused-and-compensated');
           assert.equal(decisions, 0);
         } else {
           await f.install(final);
           assert.equal(writes, 1);
           assert.equal(decisions, 1);
           await pair(f, final, prepared, target.files[planner]);
+          t.diagnostic('checkpoint=installed-worker-readback-and-decision');
         }
       },
     );
@@ -489,7 +495,11 @@ test('retries only the exact pending pair and repeats committed state safely', a
 });
 
 test('recovers both rollbacks without migrating or changing their installed base and data', async (t) => {
+  const selection = process.env.FOLIOME_GATE_TRANSITION_FIXTURE
+    ? process.env.FOLIOME_GATE_INSTALL_STEP
+    : undefined;
   for (const step of steps) {
+    if (selection && selection !== (step.label === 'preparation' ? 'prepare' : 'target')) continue;
     for (const phase of ['normal', 'before', 'after'] as const) {
       await t.test(step.label + ' ' + phase, async (t) => {
         const f = await rootStand(t);

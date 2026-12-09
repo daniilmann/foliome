@@ -40,11 +40,22 @@ async function verifyNativeArchives(
   const { tmpdir } = require('node:os') as typeof import('node:os');
   const native: typeof import('node:child_process') = require('node:child_process');
   const { statSync } = require('node:fs') as typeof import('node:fs');
+  try {
+    native.execFileSync('/usr/bin/codesign', ['--verify', '--strict', '/usr/bin/true'], {
+      env: { PATH: '/usr/bin:/bin', HOME: '/dev/null', LC_ALL: 'C' },
+      stdio: 'ignore',
+      timeout: 15_000,
+    });
+    await fs.access('/usr/sbin/spctl', require('node:fs').constants.X_OK);
+  } catch {
+    assert.fail('BLOCKED: publisher signing tools or local trust service unavailable');
+  }
   const policy = require('../../../base/installation-release.js').releasePolicy('0.0.0');
   const origin = require('../../../base/release-origin.js');
   const observation = require('../../../base/release-observation.js');
   const dir = await fs.realpath(await fs.mkdtemp(join(tmpdir(), 'signed-worker-release-')));
   t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const exportDirectory = process.env.FOLIOME_RELEASE_GATE_EXPORT;
   const repo = join(__dirname, '../../..');
   const statePath = process.env.FOLIOME_RELEASE_GATE_STATE;
   const state = statePath ? JSON.parse(await fs.readFile(statePath, 'utf8')) : undefined;
@@ -118,47 +129,87 @@ async function verifyNativeArchives(
       await fs.chmod(dest, 0o700);
     },
   );
-  t.mock.method(
-    origin,
-    'readReleaseOrigin',
-    async ({
-      verifyBase,
-      sha,
-      now,
-    }: {
-      verifyBase(observed: object): boolean;
-      sha: string;
-      now: string;
-    }) => {
-      assert.equal(sha, original);
-      assert.ok(
-        verifyBase({
-          manifest: baselineManifest,
-          manifestBytes,
-          codexBytes: codex,
-          pfHelperBytes: pf,
-          run,
-          tag: { name: 'v' + baselineManifest.version, sha },
-          candidateRun: {
-            head_sha: sha,
+  const readOrigin = origin.readReleaseOrigin;
+  const tag = 'v' + baselineManifest.version;
+  const api = 'https://api.github.com/repos/' + policy.repository;
+  const head = {
+    head_sha: original,
+    head_branch: tag,
+    status: 'completed',
+    conclusion: 'success',
+    run_attempt: run.run_attempt,
+  };
+  const jobs = [
+    'typescript',
+    'eslint',
+    'prettier',
+    'unit',
+    'stand',
+    'protective',
+    'signatures',
+    'advisory',
+    'migration',
+    'pf-helper',
+  ].map((name) => ({ ...head, name, run_id: run.id }));
+  const responses = new Map([
+    [
+      api + '/git/ref/tags/' + tag,
+      {
+        ref: 'refs/tags/' + tag,
+        object: { type: 'commit', sha: original },
+      },
+    ],
+    [
+      api + '/contents/release/manifest.json?ref=' + original,
+      {
+        encoding: 'base64',
+        content: manifestBytes.toString('base64'),
+      },
+    ],
+    [
+      api +
+        '/actions/workflows/release.yml/runs?event=push&head_sha=' +
+        original +
+        '&per_page=100&page=1',
+      {
+        total_count: 1,
+        workflow_runs: [
+          {
+            ...head,
+            ...run,
             event: 'push',
-            head_branch: 'v' + baselineManifest.version,
+            path: '.github/workflows/release.yml',
             head_repository: { full_name: policy.repository },
-            workflow_id: run.workflow_id,
-            conclusion: 'success',
+            repository: { full_name: policy.repository },
+            pull_requests: [],
           },
-          registry: {
-            metadata: packageMeta,
-            publishedAt: registry.time[version],
-            now,
-            publishedAgeDays: Math.floor(
-              (Date.parse(now) - Date.parse(registry.time[version])) / 86_400_000,
-            ),
-          },
-        }),
-      );
-      return { ok: true };
-    },
+        ],
+      },
+    ],
+    [
+      api +
+        '/actions/runs/' +
+        run.id +
+        '/attempts/' +
+        run.run_attempt +
+        '/jobs?per_page=100&page=1',
+      {
+        total_count: jobs.length,
+        jobs,
+      },
+    ],
+    ['https://registry.npmjs.org/playwright-core', registry],
+  ]);
+  t.mock.method(origin, 'readReleaseOrigin', async (input: object) =>
+    readOrigin({
+      ...input,
+      transport: async (url: string, limit: number) => {
+        assert.ok(responses.has(url), 'unexpected synthetic origin request');
+        const body = Buffer.from(JSON.stringify(responses.get(url)));
+        assert.ok(body.length <= limit);
+        return { status: 200, headers: {}, body };
+      },
+    }),
   );
   const pipelinePath = require.resolve('../../../base/release-pipeline.js');
   const saved = require.cache[pipelinePath];
@@ -183,6 +234,8 @@ async function verifyNativeArchives(
   const deliver = new Map([
     ['node', node],
     ['playwrightCore', pw],
+    ['codex', codex],
+    ['pfHelper', pf],
   ]);
   const staged = await stageReleaseFromOrigin(
     { commit: original },
@@ -211,7 +264,7 @@ async function verifyNativeArchives(
     ['codex', 'codex-aarch64-apple-darwin'],
   ]) {
     const packed = join(staged.stagingDir, '.release-artifacts', name);
-    const executable = join(dir, name);
+    const executable = join(exportDirectory ?? dir, name);
     const handle = await fs.open(executable, 'wx', 0o600);
     try {
       native.execFileSync('/usr/bin/tar', ['-xOzf', packed, '--', member], {
@@ -254,6 +307,16 @@ async function verifyNativeArchives(
       t.diagnostic(
         'checkpoint=arm64-' + name + '-executable sha256=' + staged.runtime[name] + ' size=' + size,
       );
+  }
+  if (exportDirectory) {
+    assert.ok(state, 'BLOCKED: exact publisher state is required');
+    const stagingDir = join(exportDirectory, 'release');
+    await fs.rename(staged.stagingDir, stagingDir);
+    await fs.writeFile(
+      join(exportDirectory, 'stage.json'),
+      JSON.stringify({ ...staged, stagingDir, state }),
+      { flag: 'wx', mode: 0o600 },
+    );
   }
 }
 

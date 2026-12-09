@@ -14,13 +14,14 @@ const {
   readFile,
   realpath,
   rm,
+  unlink,
   writeFile,
   chmod,
   copyFile,
 }: typeof import('node:fs/promises') = require('node:fs/promises');
 const { createServer }: typeof import('node:http') = require('node:http');
 const { tmpdir }: typeof import('node:os') = require('node:os');
-const { isAbsolute, join, resolve }: typeof import('node:path') = require('node:path');
+const { basename, isAbsolute, join, resolve }: typeof import('node:path') = require('node:path');
 const {
   bounded,
   content,
@@ -261,6 +262,28 @@ type Segment = {
 };
 type Body = { model?: string; tools?: Segment[]; input?: Segment[] };
 type Shape = 'tools' | 'additional_tools' | 'legacy';
+
+function missingHost(output: unknown): boolean {
+  // The returned call output can be a text value or Responses input text parts.
+  const parts: unknown[] = Array.isArray(output) ? output : [output];
+  return parts.some((part) => {
+    let message: unknown = part;
+    if (
+      part &&
+      typeof part === 'object' &&
+      'type' in part &&
+      ['text', 'input_text'].includes(String(part.type)) &&
+      'text' in part
+    )
+      message = part.text;
+    return (
+      typeof message === 'string' &&
+      /host executable (?:was )?not found|code.?mode[ _-]host.{0,160}(?:not found|unavailable|missing|no such file|could not (?:find|locate))|(?:not found|unavailable|missing).{0,160}code.?mode[ _-]host/i.test(
+        message,
+      )
+    );
+  });
+}
 const names = ['current_task', 'snapshot', 'readText'] as const;
 // In the bundled Codex 0.167.0 catalog, gpt-5.5 disables Responses Lite.
 // Select it only for the loopback fixture that exercises top-level tools.
@@ -306,7 +329,7 @@ function responses(shape: Shape, observed: Wire[]) {
   let emits = 0;
   let legacyFailure = false;
   let hostSelected = false;
-  let fault = '';
+  let fault: { stage: string; product: boolean } | undefined;
   let requests = 0;
   const catalog = new Map<string, Segment>();
   const server = createServer(async (req, res) => {
@@ -353,13 +376,8 @@ function responses(shape: Shape, observed: Wire[]) {
         assert.ok((output && output.output !== undefined) || (selected.search && output));
         if (shape === 'legacy') {
           stage = 'Code Mode host failure returned to provider';
-          const report = JSON.stringify(output);
-          const signatures = {
-            'missing executable': /host executable (?:was )?not found/i,
-            'missing Code Mode host':
-              /code.?mode[ _-]host.{0,160}(?:not found|unavailable|missing|no such file|could not (?:find|locate))|(?:not found|unavailable|missing).{0,160}code.?mode[ _-]host/i,
-          };
-          legacyFailure = Object.values(signatures).some((pattern) => pattern.test(report));
+          assert.equal(output?.type, 'custom_tool_call_output');
+          legacyFailure = missingHost(output.output);
           assert.ok(legacyFailure);
         } else if (selected.name) {
           stage = 'HTTP call identifier tied to MCP request and reply';
@@ -458,8 +476,11 @@ function responses(shape: Shape, observed: Wire[]) {
       res.end(
         events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(''),
       );
-    } catch {
-      fault ||= stage;
+    } catch (error) {
+      fault ??= {
+        stage,
+        product: error instanceof assert.AssertionError || error instanceof SyntaxError,
+      };
       res.writeHead(500).end();
     }
   });
@@ -504,13 +525,10 @@ function execute(t: TestContext, paths: Inputs, shape: Shape, socket: string, ob
     try {
       await (await starting.catch(() => undefined))?.stop();
     } finally {
-      try {
-        await closeServer();
-      } finally {
-        const dir = await directory.catch(() => undefined);
-        if (dir) await rm(dir, { recursive: true, force: true });
-      }
+      await closeServer();
     }
+    const dir = await directory.catch(() => undefined);
+    if (dir) await rm(dir, { recursive: true, force: true });
   });
   return starting;
 }
@@ -571,14 +589,66 @@ async function launch(
   invocation = replacePath(invocation, plannedWork, work);
   invocation = replacePath(invocation, plannedClient, clientPath);
   invocation = replacePath(invocation, plannedCodex, command);
-  const model = shape === 'tools' ? ` -c 'model="${topToolsModel}"'` : '';
+  const model = shape === 'tools' ? ['-c', `model="${topToolsModel}"`] : [];
+  const providerArgs = ['-c', 'model_provider="fixture"', '-c', provider, ...model];
+  const quote = (arg: string) => "'" + arg.replaceAll("'", "'\\''") + "'";
   invocation = invocation.replace(
     `'${command}' exec`,
-    `'${command}' -c 'model_provider="fixture"' -c '${provider}'${model} exec`,
+    [command, ...providerArgs, 'exec'].map(quote).join(' '),
+  );
+  const server =
+    `mcp_servers={ foliome = { command = "${clientPath}", enabled_tools = ["current_task","snapshot","readText"], required = true` +
+    (shape === 'legacy' ? '' : ', omit_tools_from=["code_mode","deferred"]') +
+    ' } }';
+  const expectedArgs = [
+    ...providerArgs,
+    'exec',
+    '--disable',
+    'apps',
+    '--disable',
+    'shell_tool',
+    '--disable',
+    'unified_exec',
+    '--disable',
+    'skill_search',
+    '--strict-config',
+    '--ignore-user-config',
+    '--ignore-rules',
+    '--sandbox',
+    'read-only',
+    '--ephemeral',
+    '--skip-git-repo-check',
+    '-c',
+    server,
+    '-c',
+    'approval_policy="never"',
+    '-c',
+    'web_search="disabled"',
+    'Use only current_task, snapshot, and readText. Call current_task first and follow the protected task it returns.',
+  ];
+  const semanticArgv = expectedArgs.map((arg) =>
+    arg === provider
+      ? arg.replace(':' + port + '"', ':0"')
+      : arg.replaceAll(clientPath, plannedClient),
+  );
+  const argvSha256 = createHash('sha256').update(JSON.stringify(semanticArgv)).digest('hex');
+  const argvCheck = join(dir, 'check-argv');
+  await writeFile(
+    argvCheck,
+    [
+      '#!/bin/sh',
+      'set -eu',
+      `[ "$(/bin/pwd -P)" = ${quote(work)} ]`,
+      `[ "$(/usr/bin/stat -f '%Lp' .)" = 700 ]`,
+      `[ "$#" -eq ${expectedArgs.length} ]`,
+      ...expectedArgs.flatMap((arg) => [`[ "$1" = ${quote(arg)} ]`, 'shift']),
+    ].join('\n') + '\n',
+    { mode: 0o700 },
   );
   await writeFile(
     command,
-    `#!/bin/sh\nset -eu\n` + `printf '%s\\n' "$#" > '${argvCount}'\nexec '${codex}' "$@"\n`,
+    `#!/bin/sh\nset -eu\n` +
+      `'${argvCheck}' "$@"\nprintf '%s\\n' "$#" > '${argvCount}'\nexec '${codex}' "$@"\n`,
     { mode: 0o700 },
   );
   await writeFile(clientPath, `#!/bin/sh\n${matchClient[1]}'${socket}'\n`, { mode: 0o700 });
@@ -595,54 +665,92 @@ async function launch(
     ['#!/bin/sh', 'set -eu', 'umask 077', ...guard, invocation].join('\n'),
     { mode: 0o700 },
   );
+  const binaryHash = createHash('sha256');
+  for await (const chunk of createReadStream(codex)) binaryHash.update(chunk);
+  const binarySha256 = binaryHash.digest('hex');
   signal.throwIfAborted();
   // Keep the archived CLI and its stdio MCP child in a fixture-owned process group.
-  const child = spawn('/bin/sh', [launcher], {
-    cwd: dir,
-    env: cleanEnv,
-    stdio: 'ignore',
-    detached: true,
-  });
+  // Leave the lease in the gate's private directory until that group is gone.
+  const leases = process.env.FOLIOME_GATE_WORKER_LEASES;
+  const lease = leases ? join(leases, basename(dir)) : undefined;
+  if (lease) await writeFile(lease, '', { flag: 'wx', mode: 0o600 });
+  let child: import('node:child_process').ChildProcess;
+  try {
+    child = spawn('/bin/sh', [launcher], {
+      cwd: dir,
+      env: cleanEnv,
+      stdio: 'ignore',
+      detached: true,
+    });
+  } catch (error) {
+    if (lease) await unlink(lease);
+    throw error;
+  }
   const exited = once(child, 'close').then(
     ([code]) => (typeof code === 'number' ? code : null),
     () => null,
   );
   const finished = exited.then(async (code) => {
     await closeServer();
+    if (code !== null) diagnostic(`checkpoint=archive-worker-exit shape=${shape} code=${code}`);
     const count = await readFile(argvCount, 'utf8').catch(() => undefined);
     if (count && /^[1-9]\d?\n$/.test(count)) {
       diagnostic(
-        'checkpoint=archive-worker-argv sha=' +
+        'checkpoint=archive-worker-argv shape=' +
+          shape +
+          ' sha=' +
           tree.sha +
           ' worker=' +
           createHash('sha256').update(worker).digest('hex') +
-          ' count=' +
+          ' binary=' +
+          binarySha256 +
+          ' argv=' +
+          argvSha256 +
+          ' cwd=700 count=' +
           count.trim(),
       );
     }
     return code;
   });
-  function signalGroup(signal: 0 | 'SIGTERM') {
-    if (child.pid === undefined) return false;
+  let groupReleased = false;
+  function signalGroup(signal: 0 | 'SIGTERM' | 'SIGKILL') {
+    if (child.pid === undefined || groupReleased) return false;
     try {
       process.kill(-child.pid, signal);
       return true;
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ESRCH') return false;
+      if ((error as NodeJS.ErrnoException).code === 'ESRCH') {
+        groupReleased = true;
+        return false;
+      }
       throw error;
     }
   }
   const groupClosed = () => until(() => !signalGroup(0), 'archive worker process group released');
   let stopping: Promise<void> | undefined;
   async function stop() {
-    signalGroup('SIGTERM');
+    if (signalGroup(0)) signalGroup('SIGTERM');
     await closeServer();
-    await bounded(finished, 'archive worker stopped', 8_000);
-    await groupClosed();
+    const settle = () =>
+      Promise.all([bounded(finished, 'archive worker stopped', 8_000), groupClosed()]);
+    try {
+      await settle();
+    } catch (error) {
+      if (!signalGroup(0)) throw error;
+      signalGroup('SIGKILL');
+      await settle();
+    }
+    if (lease) await unlink(lease);
+    diagnostic(`checkpoint=archive-worker-process-group-released shape=${shape}`);
   }
   function check(exit: number | null) {
+    assert.ok(exit !== null, 'BLOCKED: archived CLI was interrupted');
     const result = fixture.verdict();
-    assert.ok(!result.fault, `BLOCKED: ${result.fault || 'Responses fixture'}`);
+    if (result.fault)
+      assert.fail(
+        (result.fault.product ? 'archived CLI response mismatch: ' : 'BLOCKED: ') +
+          result.fault.stage,
+      );
     assert.ok(result.requests > 0, 'BLOCKED: stock CLI did not reach local Responses');
     assert.ok(
       observed.some(
@@ -658,7 +766,7 @@ async function launch(
     const calls = observed.filter((row) => row.request.method === 'tools/call');
     if (shape === 'legacy') {
       assert.ok(
-        result.hostSelected && result.legacyFailure && calls.length === 0,
+        exit === 0 && result.hostSelected && result.legacyFailure && calls.length === 0,
         'legacy control must reach Code Mode and return the missing-host failure',
       );
     } else {
@@ -691,8 +799,6 @@ async function launch(
           ? 'checkpoint=archived-cli-hostless-rejection'
           : `checkpoint=archived-cli-three-correlated-receipts shape=${shape}`,
       );
-      await groupClosed();
-      diagnostic('checkpoint=archive-worker-process-group-released');
       return receipts;
     },
   };

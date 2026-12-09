@@ -5,7 +5,8 @@ const { createHash }: typeof import('node:crypto') = require('node:crypto');
 const { EventEmitter }: typeof import('node:events') = require('node:events');
 const fs: typeof import('node:fs/promises') = require('node:fs/promises');
 const { tmpdir }: typeof import('node:os') = require('node:os');
-const { dirname, join, resolve }: typeof import('node:path') = require('node:path');
+const { dirname, isAbsolute, join, resolve }: typeof import('node:path') = require('node:path');
+const { constants, readFileSync }: typeof import('node:fs') = require('node:fs');
 const { DatabaseSync }: typeof import('node:sqlite') = require('node:sqlite');
 const { deserialize }: typeof import('node:v8') = require('node:v8');
 const { PassThrough, Writable }: typeof import('node:stream') = require('node:stream');
@@ -16,13 +17,14 @@ type ExecOptions = import('node:child_process').ExecFileSyncOptions;
 type SpawnOptions = import('node:child_process').SpawnOptions;
 
 const exec = child.execFileSync;
+const nodeProgram = process.execPath;
 const root = '/Library/Application Support/Foliome';
 const workerPath = join(root, 'executor/root/launch');
 const planner = 'base/system-install-layout.js';
 const originalBase = '65ee175bf8843234ff1eded46d7bada244d48835';
 const original = 'c8f7a2674a6abcba01dea13912c0b9bc70c05493';
-const prepared = '2'.repeat(40);
-const final = '3'.repeat(40);
+const syntheticPrepare = '2'.repeat(40);
+const syntheticTarget = '3'.repeat(40);
 const foreign = '4'.repeat(40);
 const boot = '00000000-0000-0000-0000-000000000001';
 const admin = join(root, '.install');
@@ -233,7 +235,116 @@ const aliases: Record<string, string> = {
   'core/domain/release.ts': 'base/release-policy.ts',
   'core/domain/installed-config.ts': 'base/installed-config.ts',
 };
-async function rootStand(t: TestContext, realOwner = false) {
+type RuntimeDigests = { node: string; codex: string; pfHelper: string };
+type ReleaseRole = 'baselineBase' | 'baselineApp' | 'prepare' | 'target';
+const releaseRoles: ReleaseRole[] = ['baselineBase', 'baselineApp', 'prepare', 'target'];
+type ExactStage = {
+  ok: true;
+  sha: string;
+  parent?: string;
+  version: string;
+  stagingDir: string;
+  tree: { path: string; mode: string; blobSha: string; sha256: string }[];
+  runtime: RuntimeDigests;
+  workflow: Handoff['workflow'];
+  pfHelperSha256: string;
+  pinnedCheckBlobs: Record<string, string>;
+  archive: {
+    sha256: string;
+    integrity: string;
+    files: Record<string, { mode: string; sha256: string }>;
+  };
+  state: { sha: string; tree: string; manifestSha256: string };
+};
+type ExactRelease = ExactStage & {
+  checkout: string;
+  verified: string;
+  manifest: typeof baselineManifest;
+};
+type Exact = Record<ReleaseRole, ExactRelease>;
+
+function releaseStand() {
+  const config = process.env.FOLIOME_GATE_TRANSITION_FIXTURE;
+  if (!config) {
+    if (process.env.FOLIOME_REQUIRE_EXACT_TRANSITION === '1')
+      throw Error('BLOCKED: exact transition fixture absent');
+    return {
+      originalBase,
+      original,
+      prepared: syntheticPrepare,
+      final: syntheticTarget,
+      rootStand,
+    };
+  }
+  const input = JSON.parse(readFileSync(config, 'utf8')) as Record<
+    ReleaseRole,
+    {
+      sha: string;
+      tree: string;
+      checkout: string;
+      verified: string;
+    }
+  >;
+  const exact = Object.fromEntries(
+    releaseRoles.map((role) => {
+      const { sha, tree, checkout, verified } = input[role];
+      assert.ok(
+        /^[a-f0-9]{40}$/.test(sha) &&
+          /^[a-f0-9]{40}$/.test(tree) &&
+          isAbsolute(checkout) &&
+          isAbsolute(verified),
+        'BLOCKED: invalid exact transition role',
+      );
+      const stage = JSON.parse(readFileSync(join(verified, 'stage.json'), 'utf8')) as ExactStage;
+      const manifestBytes = readFileSync(join(stage.stagingDir, 'release/manifest.json'));
+      const manifest = JSON.parse(manifestBytes.toString('utf8')) as typeof baselineManifest;
+      const rev = exec('/usr/bin/git', ['-C', checkout, 'rev-parse', 'HEAD', 'HEAD^{tree}'], {
+        encoding: 'utf8',
+      });
+      assert.ok(
+        stage.ok &&
+          stage.sha === sha &&
+          stage.state.sha === sha &&
+          stage.state.tree === tree &&
+          stage.stagingDir === join(verified, 'release') &&
+          stage.state.manifestSha256 === digest(manifestBytes) &&
+          stage.version === manifest.version &&
+          rev === sha + '\n' + tree + '\n',
+        'BLOCKED: exact transition stage binding',
+      );
+      return [role, { ...stage, checkout, verified, manifest }];
+    }),
+  ) as Exact;
+  assert.ok(
+    exact.baselineBase.sha === originalBase &&
+      exact.baselineApp.sha === original &&
+      new Set(releaseRoles.map((role) => exact[role].sha)).size === releaseRoles.length &&
+      exact.target.parent === exact.prepare.sha &&
+      exact.prepare.workflow.runId !== exact.target.workflow.runId &&
+      releaseRoles.every((role) => exact[role].workflow.id === exact.baselineBase.workflow.id),
+    'BLOCKED: inconsistent exact transition roles',
+  );
+  return {
+    originalBase,
+    original,
+    prepared: exact.prepare.sha,
+    final: exact.target.sha,
+    rootStand: (t: TestContext, realOwner = false) => rootStand(t, realOwner, exact),
+  };
+}
+
+const payloads = new Map<string, Buffer>();
+async function verifiedBytes(file: string, hash: string) {
+  let bytes = payloads.get(hash);
+  if (!bytes) {
+    bytes = await originals.readFile(file);
+    assert.ok(digest(bytes) === hash, 'BLOCKED: verified runtime bytes changed');
+    payloads.set(hash, bytes);
+  }
+  return bytes;
+}
+
+async function rootStand(t: TestContext, realOwner = false, exact?: Exact) {
   const directory = await originals.realpath(
     await originals.mkdtemp(join(tmpdir(), 'worker-release-')),
   );
@@ -251,7 +362,27 @@ async function rootStand(t: TestContext, realOwner = false) {
   const dbPath = join(data, 'core.db');
   const stagePath = (sha: string) => join(data, 'install-staging', sha);
   const updates = join(data, 'updates');
-  const archive = archives;
+  const prepared = exact?.prepare.sha ?? syntheticPrepare;
+  const final = exact?.target.sha ?? syntheticTarget;
+  const stagesBySha = new Map(
+    releaseRoles.flatMap((role) => (exact ? [[exact[role].sha, exact[role]] as const] : [])),
+  );
+  const fixturePins = exact?.baselineBase.pinnedCheckBlobs ?? pins;
+  const exactFile = (role: ExactRelease, file: string) => join(role.stagingDir, file);
+  const binaries = async (sha: string) => {
+    const role = stagesBySha.get(sha);
+    if (!role) return { node: nodeBytes, codex: codexBytes, pfHelper: archives.pfHelper };
+    const [node, codex, pfHelper] = await Promise.all([
+      verifiedBytes(join(role.verified, 'node'), role.runtime.node),
+      verifiedBytes(join(role.verified, 'codex'), role.runtime.codex),
+      verifiedBytes(exactFile(role, '.release-artifacts/pfHelper'), role.runtime.pfHelper),
+    ]);
+    return { node, codex, pfHelper };
+  };
+  if (exact) {
+    await Promise.all(releaseRoles.map((role) => binaries(exact[role].sha)));
+    t.diagnostic('checkpoint=verified-installation-fixture');
+  }
   const system = join(directory, 'system');
   const physical = (file: string) => {
     assert.equal(file, resolve(file));
@@ -274,19 +405,47 @@ async function rootStand(t: TestContext, realOwner = false) {
         return false;
       },
     );
-  const planInput = (sha: string) => ({
-    sha,
-    owner,
-    agent,
-    keys,
-    runtime: { node: baselineManifest.node.version, codex: baselineManifest.codex.version },
-  });
+  const planInput = (sha: string) => {
+    const manifest = stagesBySha.get(sha)?.manifest ?? baselineManifest;
+    return {
+      sha,
+      owner,
+      agent,
+      keys,
+      runtime: { node: manifest.node.version, codex: manifest.codex.version },
+    };
+  };
   const expectedPlan = (sha: string, direct: boolean) => {
-    const result = planInstalledSystemInstall(planInput(sha));
+    const input = planInput(sha);
+    const tree = exact && (direct ? exact.target : exact.prepare);
+    const result = tree
+      ? (JSON.parse(
+          exec(
+            nodeProgram,
+            [
+              '--require',
+              './scripts/checks/check-set.cjs',
+              '-e',
+              'process.stdout.write(JSON.stringify(require("./base/system-install-layout.js").planInstalledSystemInstall(JSON.parse(process.argv[1]))))',
+              JSON.stringify(input),
+            ],
+            {
+              cwd: tree.checkout,
+              encoding: 'utf8',
+              env: { PATH: '/usr/bin:/bin' },
+              timeout: 15_000,
+            },
+          ),
+        ) as ReturnType<Planner>)
+      : planInstalledSystemInstall(input);
     assert.ok(result.ok);
     const plan = result.plan;
     const worker = plan.files.find((file) => file.path === workerPath);
     assert.ok(worker);
+    if (tree) {
+      assert.equal(worker.content.includes(setting), direct);
+      return { plan, worker };
+    }
     const legacy = worker.content.replace(setting, '');
     const expected = legacy.replace(
       'required = true } }',
@@ -296,20 +455,44 @@ async function rootStand(t: TestContext, realOwner = false) {
     return { plan, worker: { ...worker, content: expected } };
   };
   const version = (sha: string) =>
-    ({
+    stagesBySha.get(sha)?.version ??
+    {
       [original]: '1.0.25',
       [prepared]: '1.0.26',
       [final]: '1.0.27',
       [foreign]: '1.0.28',
-    })[sha]!;
-  const workflow = (sha: string) => ({
-    id: 11,
-    runId: 20 + Number(version(sha).split('.')[2]),
-    attempt: 1,
-  });
+    }[sha]!;
+  const workflow = (sha: string) =>
+    stagesBySha.get(sha)?.workflow ?? {
+      id: exact?.baselineBase.workflow.id ?? 11,
+      runId: 20 + Number(version(sha).split('.')[2]),
+      attempt: 1,
+    };
   const stages = new Map<string, Awaited<ReturnType<typeof stage>>>();
   async function stage(sha: string) {
     const stagingDir = stagePath(sha);
+    const verified = stagesBySha.get(sha);
+    if (verified) {
+      await originals.cp(verified.stagingDir, stagingDir, {
+        recursive: true,
+        mode: constants.COPYFILE_FICLONE,
+      });
+      for (const [name, key] of Object.entries(keys))
+        if (name !== 'host') await put(join(stagingDir, '.install-keys', name + '.pub'), key);
+      const files = Object.fromEntries(
+        await Promise.all(
+          [...trusted, ...Object.keys(aliases), 'release/manifest.json'].map(
+            async (name) => [name, await originals.readFile(join(stagingDir, name))] as const,
+          ),
+        ),
+      );
+      const candidatePins = verified.pinnedCheckBlobs;
+      const changed =
+        Object.keys(candidatePins).length !== Object.keys(fixturePins).length ||
+        Object.entries(candidatePins).some(([path, blob]) => fixturePins[path] !== blob);
+      return { ...verified, stagingDir, files, checks: changed ? 'changed' : 'pinned' };
+    }
+    const archive = archives;
     const pre = sha === original;
     const manifest = {
       ...baselineManifest,
@@ -414,11 +597,7 @@ async function rootStand(t: TestContext, realOwner = false) {
     }
   }
   const acl = new Map<string, string[]>();
-  const runtime = {
-    node: digest(nodeBytes),
-    codex: digest(codexBytes),
-    pfHelper: digest(archive.pfHelper),
-  };
+  const runtime = (sha: string) => stages.get(sha)!.runtime;
   const rules = { enabled: true, rules: 'synthetic anchor', tables: {} };
   let failSettlement = false;
   let seeInitial: (() => Promise<void>) | undefined;
@@ -455,7 +634,7 @@ async function rootStand(t: TestContext, realOwner = false) {
   async function seedProof(sha: string, previous: string, acceptedInitial = proofSha) {
     const selected = stages.get(sha)!;
     let files = Object.fromEntries(selected.tree.map((entry) => [entry.path, entry.sha256]));
-    if (realOwner) {
+    if (realOwner || exact) {
       const {
         materializeRelease,
         releaseReceipt,
@@ -474,10 +653,10 @@ async function rootStand(t: TestContext, realOwner = false) {
     await put(
       join(updates, sha + '.json'),
       JSON.stringify({
-        checks: 'pinned',
+        checks: selected.checks,
         workflow: selected.workflow,
         initialSha: acceptedInitial,
-        runtime: { ...runtime, planner: files[planner] },
+        runtime: { ...runtime(sha), planner: files[planner] },
         receipt: receiptDigest(files),
         previous,
       }),
@@ -487,17 +666,18 @@ async function rootStand(t: TestContext, realOwner = false) {
     installed: string,
     candidate: typeof original | typeof prepared | typeof final,
   ) {
-    const selected = stages.get(candidate)!;
+    const selected = stages.get(installed) ?? stages.get(candidate)!;
+    const installedBinaries = await binaries(installed);
     for (const name of [...trusted, ...Object.keys(aliases)])
       await put(
         physical(join(root, aliases[name] ?? name)),
         installed === originalBase ? historical(originalBase, name) : selected.files[name],
         name === 'base/launch' ? 0o755 : 0o644,
       );
-    await put(physical(node), nodeBytes, 0o755);
-    await put(physical(join(root, 'base/bin/foliome-pf-arm64')), archive.pfHelper, 0o755);
+    await put(physical(node), installedBinaries.node, 0o755);
+    await put(physical(join(root, 'base/bin/foliome-pf-arm64')), installedBinaries.pfHelper, 0o755);
     for (const dir of ['base', 'base/bin']) await originals.chmod(physical(join(root, dir)), 0o755);
-    await put(physical(join(root, 'base/node.sha256')), digest(nodeBytes) + '\n');
+    await put(physical(join(root, 'base/node.sha256')), digest(installedBinaries.node) + '\n');
     // Base provenance is supplied independently of the active owner application.
     await put(join(directory, 'base-origin'), installed);
   }
@@ -512,7 +692,8 @@ async function rootStand(t: TestContext, realOwner = false) {
     physical('/private/etc/ssh'),
   ])
     await originals.mkdir(dir, { recursive: true, mode: 0o700 });
-  for (const sha of [original, prepared, final, foreign]) stages.set(sha, await stage(sha));
+  for (const sha of [original, prepared, final, foreign, ...(exact ? [originalBase] : [])])
+    stages.set(sha, await stage(sha));
   await put(physical(join(admin, 'install.lease.sqlite')), '');
   for (const dir of ['/private/etc/ssh', '/private/etc/pf.anchors', '/Library/LaunchDaemons'])
     await originals.chmod(physical(dir), 0o755);
@@ -787,11 +968,16 @@ async function rootStand(t: TestContext, realOwner = false) {
     assert.equal(args[0], 'lo0-status');
     return { code: 0, stdout: 'filter\n' };
   });
-  t.mock.method(origin, 'stageReleaseFromOrigin', async ({ commit }: { commit: string }) => {
-    observedTarget = commit;
-    assert.ok(stages.has(commit));
-    return stages.get(commit);
-  });
+  t.mock.method(
+    origin,
+    'stageReleaseFromOrigin',
+    async ({ commit }: { commit: string }, { mode }: { mode: string }) => {
+      observedTarget = commit;
+      assert.ok(stages.has(commit));
+      const selected = stages.get(commit)!;
+      return exact && mode === 'initial' ? { ...selected, checks: 'pinned' } : selected;
+    },
+  );
   t.mock.method(
     platform,
     'run',
@@ -882,7 +1068,11 @@ async function rootStand(t: TestContext, realOwner = false) {
     assert.ok(['/usr/bin/tar', '/usr/bin/codesign', '/usr/sbin/spctl'].includes(tool));
     if (tool === '/usr/bin/tar') return exec(tool, args, options);
     const bytes = require('node:fs').readFileSync(physical(args.at(-1)!)) as Buffer;
-    assert.ok(bytes.equals(nodeBytes) || bytes.equals(codexBytes));
+    assert.ok(
+      exact
+        ? payloads.get(digest(bytes))?.equals(bytes)
+        : bytes.equals(nodeBytes) || bytes.equals(codexBytes),
+    );
     return Buffer.alloc(0);
   });
   const spawn = child.spawn;
@@ -1072,10 +1262,15 @@ async function rootStand(t: TestContext, realOwner = false) {
         await put(file.path, file.content, file.mode);
       }
     }
-    await put(physical(join(root, 'executor/share', baseSha, 'codex')), codexBytes, 0o755);
+    const installedBinaries = await binaries(baseSha);
     await put(
-      physical(join(admin, 'pf-reference/helper-' + runtime.pfHelper)),
-      archive.pfHelper,
+      physical(join(root, 'executor/share', baseSha, 'codex')),
+      installedBinaries.codex,
+      0o755,
+    );
+    await put(
+      physical(join(admin, 'pf-reference/helper-' + digest(installedBinaries.pfHelper))),
+      installedBinaries.pfHelper,
       0o500,
     );
     seedDb({ current, previous });
@@ -1087,8 +1282,8 @@ async function rootStand(t: TestContext, realOwner = false) {
     const info = {
       sha: baseSha,
       initialSha: proofSha,
-      initialWorkflow: workflow(original),
-      pinnedCheckBlobs: pins,
+      initialWorkflow: workflow(exact ? originalBase : original),
+      pinnedCheckBlobs: fixturePins,
       keySetSha256: keySetSha256(keys),
       version: baseSha === originalBase ? '1.0.24' : source.version,
       ownerUid: owner.uid,
@@ -1096,7 +1291,10 @@ async function rootStand(t: TestContext, realOwner = false) {
       executorGuid: agent.guid,
       pfRules: rules.rules,
       pfDigest: digest(pfContent),
-      runtime: { ...runtime, planner: digest(await read(join(root, planner))) },
+      runtime: {
+        ...runtime(exact ? baseSha : current),
+        planner: digest(await read(join(root, planner))),
+      },
       ...(baseSha !== originalBase &&
         !inherited && {
           workerDigest: digest(model.worker.content),
@@ -1303,17 +1501,18 @@ const support = {
   baselineManifest,
   boot,
   digest,
-  final,
+  final: syntheticTarget,
   foreign,
   interrupted,
   oldPlanner,
   original,
   originalBase,
   planner,
-  prepared,
+  prepared: syntheticPrepare,
   put,
   root,
   rootStand,
+  releaseStand,
   setting,
   workerPath,
 };

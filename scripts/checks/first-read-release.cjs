@@ -65,7 +65,7 @@ async function commitTree(repository, env, signal, commit) {
     tree,
     parents,
     files: new Map(entries.map(({ file, ...entry }) => [file, entry])),
-    observation: pass('exact-commit', { commit, tree }),
+    observation: pass('exact-commit', { commit, tree, parents }),
   };
 }
 
@@ -289,6 +289,25 @@ async function stageArchives(directory, artifacts, release, signal) {
   return { observation: pass('artifact-bytes-verified', metadata), paths };
 }
 
+async function verifyHarness(directory, target) {
+  if (!target?.files) return blocked('commit-missing');
+  const files = (await fs.readdir(join(directory, 'scripts/checks')))
+    .filter((name) => /^first-read-[a-z-]+\.(?:cjs|ts)$/.test(name))
+    .sort();
+  const blobs = {};
+  for (const name of files) {
+    const file = 'scripts/checks/' + name;
+    const bytes = await fs.readFile(join(directory, file));
+    const blob = createHash('sha1')
+      .update('blob ' + bytes.length + '\0')
+      .update(bytes)
+      .digest('hex');
+    if (target.files.get(file)?.blob !== blob) return fail('gate-source-mismatch');
+    blobs[name] = blob;
+  }
+  return pass('gate-source-verified', { blobs });
+}
+
 async function checkout(repository, env, signal, directory, commit, tree) {
   if (!tree?.files) return blocked('commit-missing');
   const cloned = await git(
@@ -318,6 +337,7 @@ module.exports = {
   relationships,
   provenance,
   stageArchives,
+  verifyHarness,
   checkout,
   pass,
   fail,

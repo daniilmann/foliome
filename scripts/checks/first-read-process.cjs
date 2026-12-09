@@ -40,6 +40,7 @@ function execute(program, args, { cwd, env, signal, capture = false }) {
       reason ??= why;
       if (!child.pid) return;
       try {
+        process.kill(-child.pid, 0);
         process.kill(-child.pid, 'SIGKILL');
       } catch (error) {
         if (error.code !== 'ESRCH') reason = 'process-unavailable';

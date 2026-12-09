@@ -13,13 +13,15 @@ const {
   relationships,
   provenance,
   stageArchives,
+  verifyHarness,
   checkout,
   pass,
   fail,
   blocked,
 } = require('./first-read-release.cjs');
 const { comparePreparation, comparePlans, readBack } = require('./first-read-plan.cjs');
-const { runDocumentsCheck } = require('./first-read-documents.cjs');
+const { officialIds, runOfficialChecks, runDocumentsCheck } = require('./first-read-documents.cjs');
+const { exactTransitionCases, expectedEvents } = require('./first-read-expectations.ts');
 
 const repository = resolve(__dirname, '../..');
 const runner = join(__dirname, 'first-read-events.cjs');
@@ -28,31 +30,6 @@ const groups = ['static', 'installation-rollback', 'browser-policy', 'cli-mcp', 
 const baselinePair = ['baselineBase', 'baselineApp'];
 const candidates = ['prepare', 'target'];
 const nativeTest = cases.find(([id]) => id === '5.5');
-const exactTransitionCases = new Set([
-  '5.6',
-  '5.7',
-  '5.8',
-  '5.9',
-  '5.10',
-  '5.11',
-  '5.12',
-  '5.13',
-  '5.14',
-  '5.15',
-  '5.16',
-]);
-const checkpointsRequired = {
-  6.3: {
-    'archive-mcp-receipt-projection-revocation shape=tools': 1,
-    'archive-mcp-receipt-projection-revocation shape=additional_tools': 1,
-  },
-  6.4: { 'legacy-host-refusal': 1 },
-  6.6: { 'selected-mcp-reply-received': 5 },
-  6.7: { 'archive-built-in-receipt-and-separate-mcp-inventory': 1 },
-  6.11: { 'specified-browser-navigation-failure': 3 },
-  7.2: { 'correlated-receipt-and-revocation': 1 },
-  5.5: { 'arm64-node-executable': 1, 'arm64-codex-executable': 1 },
-};
 
 function check(id, group, expected, timeoutMs, run, metadata) {
   return { id, group, phase, required: true, timeoutMs, expected, run, ...metadata };
@@ -88,8 +65,8 @@ async function runCheck({ run, ...row }) {
     ...(observed.metadata && { observation: observed.metadata }),
   };
   return observed.actual === row.expected
-    ? { ...result, state: 'PASS' }
-    : { ...result, state: 'FAIL', reason: 'unexpected-outcome' };
+    ? { ...result, state: 'PASS', reason: 'expected-outcome-observed' }
+    : { ...result, state: 'FAIL', reason: observed.reason ?? 'unexpected-outcome' };
 }
 
 function outcome(rows) {
@@ -101,19 +78,17 @@ function outcome(rows) {
 
 function summary(rows, commits) {
   const phases = ['pre-tag', 'publication', 'installation', 'technical-go', 'live-acceptance'];
+  const required = rows.filter((row) => row.required);
+  const technical = required.filter((row) => row.phase === phase && !row.condition);
   return {
-    exitCode: rows.some((row) => row.phase === phase && row.required && row.state !== 'PASS')
-      ? 1
-      : 0,
+    exitCode: required.some((row) => row.phase === phase && row.state !== 'PASS') ? 1 : 0,
     commits,
+    technical: outcome(technical),
     groups: Object.fromEntries(
-      groups.map((group) => [
-        group,
-        outcome(rows.filter((row) => row.group === group && row.phase === phase)),
-      ]),
+      groups.map((group) => [group, outcome(technical.filter((row) => row.group === group))]),
     ),
     phases: Object.fromEntries(
-      phases.map((name) => [name, outcome(rows.filter((row) => row.phase === name))]),
+      phases.map((name) => [name, outcome(required.filter((row) => row.phase === name))]),
     ),
     rows,
   };
@@ -153,11 +128,79 @@ function classifyProcess(result) {
       : fail('command-failed');
 }
 
-async function testCase(cwd, [id, , file, name], env, signal, extra = {}, timeoutMs = 180_000) {
+async function runSuite(cwd, script, env, signal) {
+  const pkg = JSON.parse(await fs.readFile(join(cwd, 'package.json'), 'utf8'));
+  const match =
+    /^node --require \.\/scripts\/checks\/check-set\.cjs --test --test-concurrency=1 ([a-z/.*-]+\.test\.ts)$/.exec(
+      pkg.scripts?.[script] ?? '',
+    );
+  if (!match) return blocked('test-command-unavailable');
+  const files = [];
+  for await (const file of fs.glob(match[1], { cwd })) files.push(file);
+  if (!files.length) return blocked('test-files-missing');
+  const result = await execute(process.execPath, [runner], {
+    cwd,
+    signal,
+    capture: true,
+    env: { ...env, FOLIOME_GATE_FULL_SUITE: '1', FOLIOME_GATE_FILES: JSON.stringify(files.sort()) },
+  });
+  if (result.reason) return blocked(result.reason);
+  if (result.code === null) return blocked('test-process-interrupted');
+  let metadata;
+  try {
+    metadata = JSON.parse(result.output);
+  } catch {
+    return blocked('runner-report-missing');
+  }
+  if (metadata.failed) return { actual: 'test-failed', reason: 'assertion-mismatch', metadata };
+  if (metadata.blocked || !metadata.passed || result.code !== 0)
+    return { reason: metadata.reasons?.[0] ?? 'test-process-unavailable', metadata };
+  return pass('completed', metadata);
+}
+
+function observedBranch(branch, events, extra) {
+  if (branch.count > 1) return { ...branch, state: 'BLOCKED', reason: 'duplicate-test-event' };
+  if (branch.count !== 1 || branch.state !== 'PASS') return branch;
+  for (const event of events) {
+    if (event.kind === 'checkpoint' && !branch.checkpoints.includes(event.value))
+      return { ...branch, state: 'BLOCKED', reason: 'checkpoint-missing' };
+    if (
+      event.kind === 'exit' &&
+      (branch.exits.length !== 1 ||
+        !branch.exits.some(({ shape, code }) => shape === event.shape && code === event.code))
+    )
+      return { ...branch, state: 'BLOCKED', reason: 'runtime-exit-missing' };
+    if (
+      event.kind === 'runtime' &&
+      (branch.runtime.length !== 1 ||
+        !branch.runtime.some(
+          ({ shape, sha, argvCount }) =>
+            shape === event.shape &&
+            sha === extra.FOLIOME_GATE_ARTIFACT_SHA &&
+            argvCount === (shape === 'tools' ? 29 : 27),
+        ))
+    )
+      return { ...branch, state: 'BLOCKED', reason: 'runtime-invocation-unverified' };
+  }
+  return branch;
+}
+
+async function testCase(
+  cwd,
+  [id, , file, name],
+  env,
+  signal,
+  extra = {},
+  timeoutMs = 180_000,
+  selected,
+) {
   const absolute = join(cwd, file);
   if (!(await fileExists(absolute))) return blocked('test-file-missing');
   if (!(await fileExists(join(cwd, 'scripts/checks/check-set.cjs'))))
     return blocked('check-set-missing');
+  const expected = expectedEvents(id);
+  if (selected)
+    expected.subcases = expected.subcases.filter(({ name }) => name.startsWith(selected));
   const result = await execute(process.execPath, [runner], {
     cwd,
     signal,
@@ -167,37 +210,33 @@ async function testCase(cwd, [id, , file, name], env, signal, extra = {}, timeou
       ...extra,
       FOLIOME_GATE_FILE: absolute,
       FOLIOME_GATE_TEST: name,
+      FOLIOME_GATE_EXPECTATIONS: JSON.stringify(expected),
       FOLIOME_GATE_TEST_TIMEOUT: String(timeoutMs - 10_000),
     },
   });
   if (result.reason) return blocked(result.reason);
+  if (result.code === null) return blocked('test-process-interrupted');
   let observations;
   try {
     observations = JSON.parse(result.output);
   } catch {
     return blocked('runner-report-missing');
   }
-  if (observations.roots !== 1) return blocked('exact-test-not-executed');
-  // A leaf assertion indicating a real mismatch takes precedence over unavailable siblings.
-  if (observations.failed > 0) return { actual: 'test-failed', metadata: observations };
-  const missingCheckpoint = Object.entries(checkpointsRequired[id] ?? {}).some(
-    ([checkpoint, count]) => (observations.checkpoints[checkpoint] ?? 0) < count,
+  const root = observedBranch(observations.root, expected.root, extra);
+  const subcases = observations.subcases.map((branch, index) =>
+    observedBranch(branch, expected.subcases[index].events, extra),
   );
-  const expectedArgv = { 6.3: 2, 6.4: 1, 6.7: 1 }[id];
-  const missingArgv =
-    expectedArgv &&
-    (observations.runtime?.length !== expectedArgv ||
-      observations.runtime.some(({ sha }) => sha !== extra.FOLIOME_GATE_ARTIFACT_SHA));
-  if (
-    observations.blocked > 0 ||
-    observations.skipped > 0 ||
-    missingCheckpoint ||
-    missingArgv ||
-    !observations.passed ||
-    result.code !== 0
-  )
-    return { reason: 'oracle-not-reached', metadata: observations };
-  return pass('test-observed', observations);
+  const metadata = { root, subcases };
+  const failed = [root, ...subcases, observations.auxiliaryFailure]
+    .filter(Boolean)
+    .find(({ state }) => state === 'FAIL');
+  if (failed) return { actual: 'test-failed', reason: failed.reason, metadata };
+  const unobserved = [...subcases, observations.auxiliaryFailure, root]
+    .filter(Boolean)
+    .find(({ count, state }) => (count !== undefined && count !== 1) || state !== 'PASS');
+  if (unobserved) return { reason: unobserved.reason, metadata };
+  if (result.code !== 0) return { reason: 'test-process-unavailable', metadata };
+  return pass('test-observed', metadata);
 }
 
 async function writeFixture(directory, name, value) {
@@ -208,12 +247,11 @@ async function writeFixture(directory, name, value) {
 
 function externalRows(commits, evidence) {
   const external = [
-    ['change', 'static', phase, 'target', baselinePair],
-    ['public', 'static', phase, 'target', baselinePair],
     ['initial-installation', 'installation-rollback', phase, 'prepare', baselinePair],
     ['native-pre-tag', 'installation-rollback', phase, 'prepare', baselinePair],
     ['prepare-publication', 'static', 'publication', 'prepare', baselinePair],
     ['prepare-installation', 'installation-rollback', 'installation', 'prepare', baselinePair],
+    ['prepare-owner-acceptance', 'installation-rollback', 'installation', 'prepare', baselinePair],
     [
       'target-predecessor-native',
       'installation-rollback',
@@ -240,6 +278,13 @@ function externalRows(commits, evidence) {
     ['native-worker', 'cli-mcp', 'technical-go', 'target', ['target', 'target']],
     ['native-receipt', 'read-revocation', 'technical-go', 'target', ['target', 'target']],
     ['live-acceptance', 'read-revocation', 'live-acceptance', 'target', ['target', 'target']],
+    [
+      'target-owner-acceptance',
+      'read-revocation',
+      'live-acceptance',
+      'target',
+      ['target', 'target'],
+    ],
   ];
   return external.map(([id, group, stage, role, [base, app]]) => {
     const sha = commits[role];
@@ -251,6 +296,7 @@ function externalRows(commits, evidence) {
       group,
       phase: stage,
       required: true,
+      condition: 'external',
       timeoutMs: 0,
       expected: 'external-observation',
       sha,
@@ -270,7 +316,7 @@ function externalRows(commits, evidence) {
   });
 }
 
-async function productionChecks(commits, inputs, directory) {
+async function productionChecks(commits, inputs, directory, official) {
   const rows = [];
   const env = environment(directory);
   const npm = await findNpm();
@@ -281,9 +327,31 @@ async function productionChecks(commits, inputs, directory) {
   const dependencies = {};
   const states = {};
   const publisherFixtures = {};
+  const verifiedStages = {};
   const defer = (items) => Promise.all(items.map(runCheck));
   const spec = (id, group, expected, timeout, fn, role) =>
     check(id, group, expected, timeout, fn, role && { sha: commits[role] });
+
+  let officialResults;
+  const officialChecks = defer(
+    officialIds.map((id) => {
+      const role = id === 'public-prepare' ? 'prepare' : 'target';
+      return spec(
+        id,
+        'static',
+        'canonical-check-completed',
+        300_000,
+        async (signal) => {
+          officialResults ??= runOfficialChecks(official, commits, directory, signal);
+          const observation = (await officialResults)[id];
+          return observation.actual === 'canonical-check-refused'
+            ? { ...observation, reason: 'canonical-check-refused' }
+            : observation;
+        },
+        role,
+      );
+    }),
+  );
 
   rows.push(
     ...(await defer(
@@ -313,10 +381,21 @@ async function productionChecks(commits, inputs, directory) {
       ]),
     )),
   );
+  let pairVerified = false;
   rows.push(
     ...(await defer([
-      spec('release-pair', 'static', 'release-pair-verified', 10_000, async () =>
-        relationships(commits, trees, packages),
+      spec('release-pair', 'static', 'release-pair-verified', 10_000, async () => {
+        const observed = relationships(commits, trees, packages);
+        pairVerified = observed.actual === 'release-pair-verified';
+        return observed;
+      }),
+      spec(
+        'gate-source',
+        'static',
+        'gate-source-verified',
+        10_000,
+        () => verifyHarness(repository, trees.target),
+        'target',
       ),
       ...roles.flatMap((role) => [
         spec(
@@ -353,7 +432,7 @@ async function productionChecks(commits, inputs, directory) {
           role,
         ),
       ]),
-      ...['baselineBase', ...candidates].map((role) =>
+      ...roles.map((role) =>
         spec(
           'checkout-' + role,
           'static',
@@ -394,8 +473,11 @@ async function productionChecks(commits, inputs, directory) {
   );
 
   for (const role of roles) {
-    if (states[role] && archives[role]?.paths)
+    if (states[role] && archives[role]?.paths) {
+      verifiedStages[role] = join(directory, 'verified-' + role);
+      await fs.mkdir(verifiedStages[role], { mode: 0o700 });
       publisherFixtures[role] = {
+        FOLIOME_RELEASE_GATE_EXPORT: verifiedStages[role],
         FOLIOME_REQUIRE_NATIVE_RELEASE: '1',
         FOLIOME_RELEASE_FIXTURES: await writeFixture(
           directory,
@@ -408,6 +490,7 @@ async function productionChecks(commits, inputs, directory) {
           states[role],
         ),
       };
+    }
   }
   rows.push(
     ...(await defer(
@@ -507,25 +590,28 @@ async function productionChecks(commits, inputs, directory) {
       'target',
     ),
   ];
-  for (const mode of ['change', 'public']) {
-    batch.push(
-      spec(
-        mode + '-local',
-        'static',
-        'documents-check-verified',
-        120_000,
-        (signal) =>
-          runDocumentsCheck(
-            mode,
-            inputs.documents,
-            directories.target,
-            commits.target,
-            directory,
-            signal,
-          ),
-        'target',
-      ),
-    );
+  if (inputs.documents) {
+    for (const mode of ['change', 'public']) {
+      batch.push({
+        ...spec(
+          mode + '-local',
+          'static',
+          'local-diagnostic-completed',
+          120_000,
+          (signal) =>
+            runDocumentsCheck(
+              mode,
+              inputs.documents,
+              directories.target,
+              commits.target,
+              directory,
+              signal,
+            ),
+          'target',
+        ),
+        required: false,
+      });
+    }
   }
 
   for (const role of candidates) {
@@ -546,6 +632,7 @@ async function productionChecks(commits, inputs, directory) {
           limit,
           async (signal) => {
             if (!dependencies[role]) return blocked('candidate-dependencies-unavailable');
+            if (script.startsWith('test')) return runSuite(directories[role], script, env, signal);
             return classifyProcess(
               await execute(npm, ['run', script], {
                 cwd: directories[role],
@@ -577,15 +664,18 @@ async function productionChecks(commits, inputs, directory) {
 
   const workerFixture = {};
   if (directories.target) {
+    const leases = join(directory, 'worker-groups');
+    await fs.mkdir(leases, { mode: 0o700 });
     for (const role of ['baselineApp', 'target']) {
       const paths = archives[role]?.paths;
       if (!paths) continue;
       workerFixture[role] = {
+        FOLIOME_GATE_WORKER_LEASES: leases,
         FOLIOME_REQUIRE_NATIVE_WORKER: '1',
         FOLIOME_GATE_ARTIFACT_SHA: commits[role],
         FOLIOME_WORKER_FIXTURES: await writeFixture(directory, 'worker-' + role + '.json', {
           current: { tree: directories.target, sha: commits.target },
-          previous: { tree: directories.target, sha: commits.baselineApp },
+          previous: { tree: directories.baselineApp, sha: commits.baselineApp },
           nodeArchive: paths.nodeArchive,
           codexArchive: paths.codexArchive,
         }),
@@ -593,37 +683,83 @@ async function productionChecks(commits, inputs, directory) {
     }
   }
 
-  for (const role of roles.filter((name) => name !== 'baselineApp')) {
-    batch.push(
-      spec(
-        'publisher-' + role,
-        'static',
-        'test-observed',
-        210_000,
-        async (signal) => {
-          if (!dependencies.target || !publisherFixtures[role])
-            return blocked('publisher-fixtures-unavailable');
-          return testCase(
-            directories.target,
-            nativeTest,
-            env,
-            signal,
-            publisherFixtures[role],
+  const publisherChecks = (async () => {
+    const results = [];
+    for (const role of roles) {
+      const verifier = candidates.includes(role) ? role : 'target';
+      results.push(
+        await runCheck(
+          check(
+            role === 'baselineApp' ? '5.5' : 'publisher-' + role,
+            role === 'baselineApp' ? 'installation-rollback' : 'static',
+            'test-observed',
             210_000,
-          );
-        },
-        role,
+            async (signal) => {
+              if (!directories[verifier] || !dependencies[verifier])
+                return blocked('candidate-dependencies-unavailable');
+              if (!publisherFixtures[role]) return blocked('publisher-fixtures-unavailable');
+              return testCase(
+                directories[verifier],
+                nativeTest,
+                env,
+                signal,
+                publisherFixtures[role],
+                210_000,
+              );
+            },
+            {
+              sha: commits[role],
+              verifierSha: commits[verifier],
+              file: nativeTest[2],
+              test: nativeTest[3],
+            },
+          ),
+        ),
+      );
+    }
+    return results;
+  })();
+  const transitionFixture = (async () => {
+    if (!pairVerified || roles.some((role) => !directories[role] || !verifiedStages[role])) return;
+    if ((await publisherChecks).some(({ state }) => state !== 'PASS')) return;
+    const staged = await Promise.all(
+      roles.map((role) => fileExists(join(verifiedStages[role], 'stage.json'))),
+    );
+    if (!staged.every(Boolean)) return;
+    return writeFixture(
+      directory,
+      'transition-fixture.json',
+      Object.fromEntries(
+        roles.map((role) => [
+          role,
+          {
+            sha: commits[role],
+            tree: trees[role].tree,
+            checkout: directories[role],
+            verified: verifiedStages[role],
+          },
+        ]),
       ),
     );
-  }
+  })();
 
   for (const row of cases) {
     const [id, group, file, name] = row;
-    const nativeRole = { 5.5: 'baselineApp', 6.3: 'target', 6.4: 'baselineApp', 6.7: 'target' }[id];
+    if (id === '5.5') continue;
+    const nativeRole = { 6.3: 'target', 6.4: 'baselineApp', 6.7: 'target' }[id];
+    const byInstalledStep = id === '5.6' || id === '5.13';
+    const exact = exactTransitionCases.has(id);
+    const verifier = exact && id !== '5.16' ? 'prepare' : 'target';
     const timeoutMs =
-      id === '5.5' || group === 'cli-mcp' || file.includes('worker-tool-boundary')
-        ? 225_000
-        : 180_000;
+      group === 'cli-mcp' || file.includes('worker-tool-boundary') ? 225_000 : 180_000;
+    const run = async (role, signal, extra, selected) => {
+      const cwd = directories[role];
+      if (!cwd) return blocked('checkout-unavailable');
+      if (!trees[role].files.has(file) || !(await fileExists(join(cwd, file))))
+        return blocked('test-file-missing');
+      if (!dependencies[role]) return blocked('candidate-dependencies-unavailable');
+      return testCase(cwd, row, env, signal, extra, timeoutMs, selected);
+    };
     batch.push(
       check(
         id,
@@ -631,38 +767,54 @@ async function productionChecks(commits, inputs, directory) {
         'test-observed',
         timeoutMs,
         async (signal) => {
-          const cwd = directories.target;
-          if (!cwd) return blocked('checkout-unavailable');
-          // Check the tracked path before checking dependencies or invoking Node.
-          if (!trees.target.files.has(file) || !(await fileExists(join(cwd, file))))
-            return blocked('test-file-missing');
-          if (!dependencies.target) return blocked('candidate-dependencies-unavailable');
-          const extra =
-            id === '5.5'
-              ? publisherFixtures.baselineApp
-              : nativeRole
-                ? workerFixture[nativeRole]
-                : {};
-          if (!extra) {
-            // The strict launcher still reports the missing branch while any independent subtests run.
-            const options =
-              id === '5.5'
-                ? { FOLIOME_REQUIRE_NATIVE_RELEASE: '1' }
-                : { FOLIOME_REQUIRE_NATIVE_WORKER: '1' };
-            return testCase(cwd, row, env, signal, options, timeoutMs);
-          }
-          const observed = await testCase(cwd, row, env, signal, extra, timeoutMs);
-          // Existing B1 fixtures may use synthetic SHAs; preserve their failures without
-          // applying a standalone success to the exact predecessor pair.
-          if (exactTransitionCases.has(id) && observed.actual === 'test-observed') {
-            return { reason: 'exact-transition-observation-missing', metadata: observed.metadata };
-          }
-          return observed;
+          if (!exact)
+            return run(
+              verifier,
+              signal,
+              nativeRole
+                ? (workerFixture[nativeRole] ?? { FOLIOME_REQUIRE_NATIVE_WORKER: '1' })
+                : {},
+            );
+          const fixture = await transitionFixture;
+          if (!fixture) return blocked('verified-transition-fixture-unavailable');
+          const extra = {
+            FOLIOME_GATE_TRANSITION_FIXTURE: fixture,
+            FOLIOME_REQUIRE_EXACT_TRANSITION: '1',
+          };
+          if (!byInstalledStep) return run(verifier, signal, extra);
+
+          const observed = await Promise.all(
+            candidates.map(async (role) => {
+              const selected =
+                id === '5.6'
+                  ? role === 'prepare'
+                    ? 'prepared'
+                    : 'final'
+                  : role === 'prepare'
+                    ? 'preparation '
+                    : 'final ';
+              const result = await run(
+                role,
+                signal,
+                { ...extra, FOLIOME_GATE_INSTALL_STEP: role },
+                selected,
+              );
+              return { sha: commits[role], ...result };
+            }),
+          );
+          const metadata = { executions: observed };
+          const failed = observed.find(({ actual }) => actual === 'test-failed');
+          if (failed) return { actual: failed.actual, reason: failed.reason, metadata };
+          const missing = observed.find(({ actual }) => !actual);
+          return missing ? { reason: missing.reason, metadata } : pass('test-observed', metadata);
         },
         {
           file,
           test: name,
           sha: commits.target,
+          ...(byInstalledStep
+            ? { verifierShas: candidates.map((role) => commits[role]) }
+            : { verifierSha: commits[verifier] }),
           ...(nativeRole && { artifactSha: commits[nativeRole] }),
         },
       ),
@@ -673,7 +825,9 @@ async function productionChecks(commits, inputs, directory) {
     groups.map(async (group) => {
       const results = [];
       for (const [index, item] of batch.entries()) {
-        if (item.group === group) results.push([index, await runCheck(item)]);
+        if (item.group !== group) continue;
+        if (exactTransitionCases.has(item.id)) await transitionFixture;
+        results.push([index, await runCheck(item)]);
       }
       return results;
     }),
@@ -684,31 +838,61 @@ async function productionChecks(commits, inputs, directory) {
       .sort(([left], [right]) => left - right)
       .map(([, row]) => row),
   );
-  rows.push(...externalRows(commits, inputs.evidence));
+  rows.push(
+    ...(await officialChecks),
+    ...(await publisherChecks),
+    ...externalRows(commits, inputs.evidence),
+  );
   return rows;
 }
 
 async function runFirstReadGate(argv, ports) {
   let commits;
   let inputs;
+  let official;
   try {
     const parsed = readArguments(argv);
     commits = parsed.commits;
+    official = parsed.official;
     inputs = await readInputs(parsed.file);
   } catch {
     return { exitCode: 2, rows: [], reason: 'invalid-input' };
   }
 
   if (ports) return summary(await Promise.all(ports.checks().map(runCheck)), commits);
-  const directory = await fs.realpath(await fs.mkdtemp(join(tmpdir(), 'foliome-g-')));
+  // The installation and socket stands nest paths under TMPDIR. Keep their
+  // Darwin Unix socket paths under the platform's 103 byte limit.
+  const scratch = process.platform === 'darwin' ? '/private/tmp' : tmpdir();
+  const directory = await fs.realpath(await fs.mkdtemp(join(scratch, 'foliome-g-')));
+  const groupsReleased = async () => {
+    try {
+      return (await fs.readdir(join(directory, 'worker-groups'))).length === 0;
+    } catch (error) {
+      if (error.code !== 'ENOENT') return false;
+      return true;
+    }
+  };
   try {
-    return summary(await productionChecks(commits, inputs, directory), commits);
+    const rows = await productionChecks(commits, inputs, directory, official);
+    if (!(await groupsReleased())) {
+      rows.push({
+        id: 'worker-fixture-cleanup',
+        group: 'cli-mcp',
+        phase,
+        required: true,
+        timeoutMs: 0,
+        expected: 'test-owned-process-groups-released',
+        state: 'BLOCKED',
+        reason: 'process-group-not-confirmed-released',
+      });
+    }
+    return summary(rows, commits);
   } finally {
-    await fs.rm(directory, { recursive: true, force: true });
+    if (await groupsReleased()) await fs.rm(directory, { recursive: true, force: true });
   }
 }
 
-module.exports = { runFirstReadGate };
+module.exports = { runFirstReadGate, testCase };
 
 if (require.main === module) {
   runFirstReadGate(process.argv.slice(2)).then(

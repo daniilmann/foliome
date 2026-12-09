@@ -110,4 +110,81 @@ test('reports all independent rows and blocks a missing required observation', a
       else assert.equal(exitCode, 0);
     });
   }
+  await t.test('production reporter binds evidence to its branch', reporterContract);
 });
+
+async function reporterContract(t: import('node:test').TestContext) {
+  const dir = await fs.realpath(await fs.mkdtemp(join(tmpdir(), 'first-read-events-')));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const file = 'test/stand/observation.test.ts';
+  const checkSet = 'scripts/checks/check-set.cjs';
+  const fixtureRoot = join(__dirname, '../../..');
+  for (const directory of ['test/stand', 'scripts/checks'])
+    await fs.mkdir(join(dir, directory), { recursive: true });
+  for (const path of [checkSet, 'package-lock.json'])
+    await fs.copyFile(join(fixtureRoot, path), join(dir, path));
+
+  type Branch = { name: string; state: string; reason: string };
+  type Observed = {
+    actual?: string;
+    reason?: string;
+    metadata: { subcases: Branch[] };
+  };
+  const entrypoint = join(__dirname, '../first-read-gate.cjs');
+  const { testCase } = require(entrypoint) as {
+    testCase(
+      cwd: string,
+      row: string[],
+      env: NodeJS.ProcessEnv,
+      signal: AbortSignal,
+    ): Promise<Observed>;
+  };
+  const { environment } = require('../first-read-process.cjs') as {
+    environment(home: string): NodeJS.ProcessEnv;
+  };
+  const row = ['6.11', 'browser-policy', file, 'selected'];
+  const event = "t.diagnostic('checkpoint=specified-browser-navigation-failure');";
+  const complete = `await t.test('navigation deadline', (t) => { ${event} ${event} });`;
+  const absent = "await t.test('HTTP 503', () => {});";
+  const fixtureError =
+    "await t.test('TLS handshake error', () => { throw Error('private fixture detail'); });";
+  const productFailure =
+    "await t.test('TLS handshake error', () => assert.strictEqual('private actual', 'expected'));";
+  const tls = `await t.test('TLS handshake error', (t) => { ${event} });`;
+  const http = `await t.test('HTTP 503', (t) => { ${event} });`;
+  for (const [body, branch, expectedState, reason] of [
+    [complete + absent + tls, 'HTTP 503', 'BLOCKED', 'checkpoint-missing'],
+    [complete + tls, 'HTTP 503', 'BLOCKED', 'subcase-not-executed'],
+    [complete + http + fixtureError, 'TLS handshake error', 'BLOCKED', 'fixture-execution-error'],
+    [complete + http + productFailure, 'TLS handshake error', 'FAIL', 'assertion-mismatch'],
+    [complete + http + tls, 'TLS handshake error', 'PASS', 'test-completed'],
+  ] as const) {
+    await fs.writeFile(
+      join(dir, file),
+      `
+      const { test } = require('node:test');
+      const assert = require('node:assert/strict');
+      test('unrelated', () => { throw Error('unrelated test ran'); });
+      test('selected', async (t) => { ${body} });
+    `,
+    );
+    const result = await testCase(dir, row, environment(dir), t.signal);
+    assert.deepEqual(
+      result.metadata.subcases.find(({ name }) => name === branch),
+      {
+        ...result.metadata.subcases.find(({ name }) => name === branch),
+        state: expectedState,
+        reason,
+      },
+    );
+    assert.equal(
+      result.actual,
+      expectedState === 'FAIL'
+        ? 'test-failed'
+        : expectedState === 'PASS'
+          ? 'test-observed'
+          : undefined,
+    );
+    assert.ok(!JSON.stringify(result).includes('private'));
+  }
+}
