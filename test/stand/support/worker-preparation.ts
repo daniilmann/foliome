@@ -296,7 +296,7 @@ function createSupport() {
     const navigationStatuses: number[] = [];
     const wire: Wire[] = [];
     const events: string[] = [];
-    let releaseStalledNavigation = () => {};
+    let releaseStalledNavigation = async () => {};
     let runtime!: ReturnType<typeof main.createPreparationRuntime>;
     let tick = Date.now();
     const realRuntime = main.createPreparationRuntime;
@@ -563,7 +563,7 @@ function createSupport() {
         await runtime.closeSource();
       },
       async close() {
-        releaseStalledNavigation();
+        await releaseStalledNavigation();
         for (const client of clients) client.close();
         await kernel.close();
       },
@@ -623,10 +623,14 @@ function createSupport() {
       });
     };
     cdp.send = fixtureSend as CDPSession['send'];
-    return () => {
-      for (const requestId of stalled)
-        void send('Fetch.failRequest', { requestId, errorReason: 'Aborted' }).catch(() => {});
+    return async () => {
+      const requests = [...stalled];
       stalled.clear();
+      await Promise.all(
+        requests.map((requestId) =>
+          send('Fetch.failRequest', { requestId, errorReason: 'Aborted' }).catch(() => {}),
+        ),
+      );
     };
   }
 

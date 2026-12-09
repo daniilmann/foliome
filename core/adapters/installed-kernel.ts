@@ -25,7 +25,7 @@ const { createTextSnapshotStore } =
 const { createAdmittedChannel } =
   require('./channel/admission.ts') as typeof import('./channel/admission.ts');
 const { startExecutor } = require('./executor/start.ts') as typeof import('./executor/start.ts');
-const { prepareDomCollector: prepare } =
+const { prepareDomCollector: prepare, navigationDeadlineMs } =
   require('./browser/collect-dom.ts') as typeof import('./browser/collect-dom.ts');
 const { protectSourceNetwork } =
   require('./browser/source-network.ts') as typeof import('./browser/source-network.ts');
@@ -97,8 +97,6 @@ function elapsed(startedAt: number) {
   return { elapsedMs: Math.floor(performance.now() - startedAt) };
 }
 
-// Match the browser's default navigation budget for navigations without a goto caller.
-const navigationDeadlineMs = 30_000;
 const navigationFailures = {
   'http-error': 'source-http-error',
   'tls-error': 'source-tls-error',

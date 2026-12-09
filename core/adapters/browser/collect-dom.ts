@@ -663,6 +663,8 @@ const documentObservation = `(() => {
     viewport: { x: scrollX, y: scrollY, width: innerWidth, height: innerHeight } };
 })()`;
 const bindingName = '__foliomeLoginObservation';
+// Match the browser's default navigation budget for navigations without a goto caller.
+const navigationDeadline = 30_000;
 // Only this adapter-owned script can call the binding in the named isolated world.
 function observationScript(origin: string, loginOrigin?: string): string {
   return String.raw`(() => {
@@ -738,6 +740,7 @@ function observationScript(origin: string, loginOrigin?: string): string {
     }
     function observeNavigation(event) {
       if (stopped || !valid || !event.isTrusted || window !== top || !submission) return;
+      if (event.destination.sameDocument) return;
       const candidate = submission;
       submission = undefined;
       const { submit, action, focus, form, url, method, number } = candidate;
@@ -751,7 +754,8 @@ function observationScript(origin: string, loginOrigin?: string): string {
       const sourceForm = navigationSource instanceof HTMLFormElement ? navigationSource : navigationSource?.form;
       if (submit.eventPhase !== 0 || submit.defaultPrevented || action.defaultPrevented ||
           focus?.defaultPrevented || sourceForm && sourceForm !== form ||
-          event.destination.sameDocument || !['push', 'replace'].includes(event.navigationType) ||
+          event.timeStamp - submit.timeStamp >= ${navigationDeadline} ||
+          !['push', 'replace'].includes(event.navigationType) ||
           !corresponds) {
         report({ type: 'login-cancel', url, method, number });
         return;
@@ -875,15 +879,14 @@ function observationScript(origin: string, loginOrigin?: string): string {
               const destination = formDestination(target, event.submitter);
               if (destination) {
                 const facts = { ...destination, number: ++submissionNumber };
-                const candidate = { submit: event, action: gesture.event, focus: gesture.focus,
+                submission = { submit: event, action: gesture.event, focus: gesture.focus,
                   form: target, ...facts };
-                submission = candidate;
                 report({ type: 'login-submit', ...facts });
                 setTimeout(() => {
-                  if (submission !== candidate) return;
+                  if (submission?.number !== facts.number) return;
                   submission = undefined;
-                  report({ type: 'login-cancel', ...facts });
-                }, 0);
+                  if (!stopped && valid) report({ type: 'login-cancel', ...facts });
+                }, ${navigationDeadline});
               }
             }
           }
@@ -929,6 +932,7 @@ function observationScript(origin: string, loginOrigin?: string): string {
     const timer = setInterval(scan, 100);
     function stop() {
       stopped = true;
+      submission = undefined;
       previous = new WeakMap();
       clearInterval(timer);
       observer.disconnect();
@@ -2988,5 +2992,10 @@ async function prepare(
 }
 
 export declare const prepareDomCollector: typeof prepare;
-declare const exports: { prepareDomCollector: typeof prepare };
+export declare const navigationDeadlineMs: typeof navigationDeadline;
+declare const exports: {
+  prepareDomCollector: typeof prepare;
+  navigationDeadlineMs: typeof navigationDeadline;
+};
 exports.prepareDomCollector = prepare;
+exports.navigationDeadlineMs = navigationDeadline;
