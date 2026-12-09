@@ -1584,7 +1584,7 @@ if (require.main === module) {
       const code = ownerCode(error);
       const title =
         code === 'restore-failed'
-          ? 'Требуется восстановление системных файлов'
+          ? 'Результат восстановления пока не подтверждён'
           : code === 'previous-unavailable'
             ? 'Предыдущая версия недоступна'
             : 'Запуск системы не завершён';
