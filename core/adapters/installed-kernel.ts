@@ -3,7 +3,7 @@ import type { PreparationFailure } from './preparation-failure.ts';
 import type { Socket } from 'node:net';
 import type { CDPSession, Response } from 'playwright-core';
 import type { createPreparationRuntime } from '../main.ts';
-import type { prepareDomCollector } from './browser/collect-dom.ts';
+import type { LoginSubmission, prepareDomCollector } from './browser/collect-dom.ts';
 import type { attachOwnerWindow } from './ui/owner-window.ts';
 const { parseInstalledSourceUrl } =
   require('../domain/installed-config.ts') as typeof import('../domain/installed-config.ts');
@@ -646,15 +646,21 @@ async function createInstalled(options: Options) {
           check();
           const network: Parameters<typeof protectSourceNetwork>[0] =
             await sourceContext.newCDPSession(page);
-          let navigation:
-            | {
-                loaderId: string;
-                requestId?: string;
-                committed: boolean;
-                handoff: boolean;
-                loginIntent?: { url: string; method: 'GET' | 'POST' };
-              }
-            | undefined;
+          type FormRequest = { url: string; method: 'GET' | 'POST' };
+          type Navigation = {
+            from: string;
+            loaderId?: string;
+            requestId?: string;
+            firstRequest?: { url: string; method: string };
+            formRequest?: FormRequest;
+            submission?: FormRequest & { number: number };
+            committed: boolean;
+            matching: boolean;
+            deadline?: number;
+            confirmed: boolean;
+            settle?: (matched: boolean) => void;
+          };
+          let navigation: Navigation | undefined;
           let refusedRequestId: string | undefined;
           const noteRefusedOrigin = (requestId: string) => {
             if (closed || generation !== token) return;
@@ -689,39 +695,157 @@ async function createInstalled(options: Options) {
             sourceHost: url.hostname,
             sourceOrigin: url.origin,
             loginOrigin,
+            onLoginSubmission: (evidence) => observeSubmission(evidence),
           });
           check();
           completeStage(stageStartedAt);
           const localCollector = collector;
           const { frameTree } = await navigationCdp.send('Page.getFrameTree');
           const frameId = frameTree.frame.id;
+          let currentLoader = frameTree.frame.loaderId;
           let timer: ReturnType<typeof setTimeout> | undefined;
-          let loginIntent: NonNullable<typeof navigation>['loginIntent'];
           const clearDeadline = () => {
             clearTimeout(timer);
             timer = undefined;
           };
-          clearSourceNavigation = () => {
+          const discardNavigation = () => {
             clearDeadline();
+            navigation?.settle?.(false);
             navigation = undefined;
-            loginIntent = undefined;
+          };
+          clearSourceNavigation = () => {
+            discardNavigation();
             refusedRequestId = undefined;
           };
-          sourceNavigationPending = () => timer !== undefined;
+          sourceNavigationPending = () =>
+            navigation?.deadline !== undefined && !navigation.committed;
           const sourceCurrent = () => !closed && generation === token;
-          const startDeadline = () => {
-            clearDeadline();
-            timer = setTimeout(
-              () => sourceLoadFailed(openingFallback ?? 'timeout'),
-              navigationDeadlineMs,
+          const newNavigation = (): Navigation => ({
+            from: currentLoader,
+            committed: false,
+            matching: true,
+            confirmed: false,
+          });
+          // After commit the same timer can only end a pending observation.
+          const startDeadline = (attempt: Navigation) => {
+            if (attempt.deadline !== undefined) return;
+            attempt.deadline = performance.now() + navigationDeadlineMs;
+            timer = setTimeout(() => {
+              if (navigation !== attempt || !sourceCurrent()) return;
+              if (!attempt.committed) sourceLoadFailed(openingFallback ?? 'timeout');
+              else discardNavigation();
+            }, navigationDeadlineMs);
+          };
+          const beginNavigation = (loaderId: string): Navigation => {
+            if (
+              !navigation ||
+              navigation.committed ||
+              (navigation.loaderId !== undefined && navigation.loaderId !== loaderId)
+            ) {
+              discardNavigation();
+              navigation = newNavigation();
+            }
+            navigation.loaderId = loaderId;
+            startDeadline(navigation);
+            return navigation;
+          };
+          const address = (raw: string) => {
+            try {
+              const parsed = new URL(raw);
+              parsed.hash = '';
+              return parsed.href;
+            } catch {
+              return '';
+            }
+          };
+          const sameRequest = (
+            form: FormRequest | undefined,
+            request: Navigation['firstRequest'],
+          ) => !!form && form.url === request?.url && form.method === request.method;
+          const matchesSubmission = (attempt: Navigation) => {
+            const { submission, firstRequest, formRequest } = attempt;
+            if (
+              !attempt.matching ||
+              !submission ||
+              !firstRequest ||
+              !sameRequest(formRequest, firstRequest) ||
+              submission.method !== firstRequest.method
+            )
+              return false;
+            if (submission.method === 'POST')
+              return submission.url === firstRequest.url && { submission, firstRequest };
+            const action = new URL(submission.url);
+            const destination = new URL(firstRequest.url);
+            return (
+              action.origin === destination.origin &&
+              action.pathname === destination.pathname && { submission, firstRequest }
             );
           };
-          const beginNavigation = (loaderId: string): NonNullable<typeof navigation> => {
-            const started = { loaderId, committed: false, handoff: false };
-            navigation = started;
-            startDeadline();
-            return started;
+          const reconcile = (attempt: Navigation) => {
+            if (
+              attempt.confirmed ||
+              attempt.deadline === undefined ||
+              performance.now() >= attempt.deadline
+            )
+              return;
+            const match = matchesSubmission(attempt);
+            if (!match) return;
+            const { firstRequest, submission } = match;
+            if (
+              !localCollector.takeLoginNavigation(
+                firstRequest.url,
+                submission.method,
+                attempt.from,
+                submission.number,
+              )
+            )
+              return;
+            attempt.confirmed = true;
+            if (attempt.committed) transfer(attempt);
           };
+          const transfer = (attempt: Navigation) => {
+            if (!manualLogin || !attempt.confirmed || !attempt.matching) return;
+            localCollector.finishLoginNavigation(attempt.loaderId);
+            clearDeadline();
+            attempt.settle?.(true);
+            attempt.settle = undefined;
+            attempt.firstRequest = undefined;
+            attempt.formRequest = undefined;
+            attempt.submission = undefined;
+          };
+          function observeSubmission(evidence: LoginSubmission) {
+            if (!sourceCurrent() || !manualLogin) return;
+            if (
+              evidence.type === 'login-submit' &&
+              evidence.sourceLoaderId === currentLoader &&
+              (!navigation || navigation.committed)
+            ) {
+              discardNavigation();
+              navigation = newNavigation();
+            }
+            const attempt = navigation;
+            if (
+              !attempt ||
+              evidence.sourceLoaderId !== attempt.from ||
+              (attempt.committed && attempt.confirmed)
+            )
+              return;
+            if (evidence.type === 'login-submit') {
+              if (attempt.submission) {
+                attempt.matching = false;
+                attempt.settle?.(false);
+              } else attempt.submission = evidence;
+            } else if (
+              evidence.type === 'login-cancel' &&
+              evidence.number === attempt.submission?.number
+            ) {
+              attempt.matching = false;
+              attempt.settle?.(false);
+              if (!attempt.deadline || attempt.committed) discardNavigation();
+              return;
+            }
+            reconcile(attempt);
+          }
           navigationCdp.on('Page.frameRequestedNavigation', (event) => {
             if (event.frameId !== frameId || !sourceCurrent()) return;
             const method =
@@ -730,33 +854,33 @@ async function createInstalled(options: Options) {
                 : event.reason === 'formSubmissionPost'
                   ? 'POST'
                   : undefined;
-            const origin = httpsRequestOrigin(event.url);
-            loginIntent =
-              localCollector.takeLoginNavigation(method ? origin : undefined) &&
-              method &&
-              manualLogin &&
-              event.disposition === 'currentTab'
-                ? { url: event.url, method }
-                : undefined;
+            const requested = address(event.url);
+            if (!method || !manualLogin || event.disposition !== 'currentTab' || !requested) {
+              if (navigation && !navigation.deadline) discardNavigation();
+              return;
+            }
+            if (!navigation || navigation.committed) {
+              discardNavigation();
+              navigation = newNavigation();
+            }
+            if (navigation.formRequest) navigation.matching = false;
+            else navigation.formRequest = { url: requested, method };
+            reconcile(navigation);
           });
           navigationCdp.on('Page.frameStartedNavigating', (event) => {
-            if (event.frameId !== frameId || !sourceCurrent()) return;
             if (
-              event.navigationType !== 'sameDocument' &&
-              event.navigationType !== 'historySameDocument'
-            ) {
-              const started =
-                navigation?.loaderId === event.loaderId
-                  ? navigation
-                  : beginNavigation(event.loaderId);
-              if (event.navigationType !== 'differentDocument') {
-                started.loginIntent = undefined;
-                started.handoff = false;
-              } else if (loginIntent?.url === event.url) {
-                started.loginIntent = loginIntent;
-              }
-            }
-            loginIntent = undefined;
+              event.frameId !== frameId ||
+              !sourceCurrent() ||
+              event.navigationType === 'sameDocument' ||
+              event.navigationType === 'historySameDocument'
+            )
+              return;
+            const attempt = beginNavigation(event.loaderId);
+            if (
+              event.navigationType !== 'differentDocument' ||
+              (attempt.formRequest && attempt.formRequest.url !== address(event.url))
+            )
+              attempt.matching = false;
           });
           navigationCdp.on('Network.requestWillBeSent', (event) => {
             if (event.type !== 'Document' || event.frameId !== frameId || !sourceCurrent()) return;
@@ -766,50 +890,55 @@ async function createInstalled(options: Options) {
               allowsSourceDocument(destination, url.origin, true, loginPolicy);
             if (
               navigation?.loaderId !== event.loaderId &&
-              (event.redirectResponse || (navigation && !navigation.committed))
+              (event.redirectResponse || (navigation?.loaderId && !navigation.committed))
             )
               return;
-            const current =
-              navigation?.loaderId === event.loaderId
-                ? navigation
-                : beginNavigation(event.loaderId);
-            if (!current.requestId) {
-              const intent = current.loginIntent ?? loginIntent;
-              loginIntent = undefined;
-              current.loginIntent = undefined;
-              current.handoff =
-                intent?.url === event.request.url &&
-                intent.method === event.request.method &&
-                !event.redirectResponse;
-              current.requestId = event.requestId;
-            } else if (current.requestId !== event.requestId || !event.redirectResponse) {
-              current.handoff = false;
-              current.requestId = event.requestId;
-            }
+            if (event.loaderId === currentLoader) return;
+            const attempt = beginNavigation(event.loaderId);
+            if (!attempt.requestId) {
+              attempt.firstRequest = {
+                url: address(event.request.url),
+                method: event.request.method,
+              };
+              if (event.redirectResponse) attempt.matching = false;
+            } else if (attempt.requestId !== event.requestId || !event.redirectResponse)
+              attempt.matching = false;
+            attempt.requestId = event.requestId;
             if (!allowed || refusedRequestId === event.requestId)
               sourceLoadFailed('unexpected-origin');
+            else reconcile(attempt);
+          });
+          navigationCdp.on('Page.documentOpened', ({ frame }) => {
+            if (frame.id !== frameId || !sourceCurrent()) return;
+            if (sourceNavigationPending() && navigation) navigation.matching = false;
+            else discardNavigation();
           });
           navigationCdp.on('Page.frameNavigated', ({ frame }) => {
             if (frame.id !== frameId || frame.parentId || !sourceCurrent()) return;
+            currentLoader = frame.loaderId;
+            localCollector.finishLoginNavigation(undefined);
+            const attempt = navigation;
             const origin = httpsRequestOrigin(frame.url);
-            if (
-              navigation?.loaderId === frame.loaderId &&
-              origin &&
-              allowsSourceDocument(origin, url.origin, true, loginPolicy)
-            ) {
-              navigation.committed = true;
-              clearDeadline();
+            if (!attempt) return;
+            if (!origin || !allowsSourceDocument(origin, url.origin, true, loginPolicy)) {
+              attempt.matching = false;
+              return;
             }
-            localCollector.finishLoginNavigation(
-              manualLogin &&
-                origin === url.origin &&
-                navigation?.committed &&
-                navigation.loaderId === frame.loaderId &&
-                navigation.handoff
-                ? frame.loaderId
-                : undefined,
-            );
-            loginIntent = undefined;
+            if (attempt.loaderId !== frame.loaderId || attempt.deadline === undefined) {
+              discardNavigation();
+              return;
+            }
+            if (performance.now() >= attempt.deadline) {
+              sourceLoadFailed(openingFallback ?? 'timeout');
+              return;
+            }
+            attempt.committed = true;
+            if (origin === url.origin && attempt.matching) {
+              if (attempt.confirmed) transfer(attempt);
+              else reconcile(attempt);
+              if (attempt.confirmed || attempt.submission || attempt.formRequest) return;
+            }
+            discardNavigation();
           });
           navigationCdp.on('Network.responseReceived', (event) => {
             if (
@@ -848,11 +977,15 @@ async function createInstalled(options: Options) {
             else if (code === 'net::ERR_TIMED_OUT' || code === 'net::ERR_CONNECTION_TIMED_OUT')
               sourceLoadFailed('timeout');
             else if (code !== 'net::ERR_ABORTED') sourceLoadFailed('request-failed');
+            else if (!openingNavigation) discardNavigation();
           });
           await navigationCdp.send('Network.enable');
           check();
           finishLogin = () => {
             if (sourceNavigationPending()) return Promise.resolve('login-pending');
+            const attempt = navigation;
+            // Capture eligibility at this POST, before any asynchronous observation.
+            const canWait = attempt?.committed && !!matchesSubmission(attempt);
             const startedAt = performance.now();
             let policyMismatch = false;
             return localCollector
@@ -897,6 +1030,30 @@ async function createInstalled(options: Options) {
                           }
                         : {}),
                     });
+                },
+                async (loaderId) => {
+                  if (
+                    !canWait ||
+                    navigation !== attempt ||
+                    !sourceCurrent() ||
+                    !attempt.matching ||
+                    attempt.loaderId !== loaderId ||
+                    currentLoader !== loaderId
+                  )
+                    return false;
+                  if (attempt.confirmed) return true;
+                  if (attempt.deadline === undefined || performance.now() >= attempt.deadline)
+                    return false;
+                  const matched = await new Promise<boolean>((resolve) => {
+                    attempt.settle = resolve;
+                  });
+                  return (
+                    matched &&
+                    sourceCurrent() &&
+                    navigation === attempt &&
+                    currentLoader === loaderId &&
+                    attempt.matching
+                  );
                 },
               )
               .catch(() => {
@@ -972,7 +1129,8 @@ async function createInstalled(options: Options) {
             if (method !== 'GET') write('non-get-request', method, request.url());
           }) as (value: never) => void);
           stageStartedAt = startStage('source-navigation');
-          startDeadline();
+          navigation = newNavigation();
+          startDeadline(navigation);
           try {
             const failedNavigation = new Promise<never>((_, reject) => {
               rejectOpening = () => reject(new Error('source-navigation-failed'));
@@ -985,15 +1143,17 @@ async function createInstalled(options: Options) {
                   if (status !== undefined && status >= 400 && status < 600)
                     sourceLoadFailed('http-error');
                 },
-                async (error: unknown) => {
+                (error: unknown) => {
                   if (!sourceCurrent() || openingFailure !== 'internal') throw error;
-                  const timeout = error instanceof Error && error.name === 'TimeoutError';
-                  openingFallback = timeout ? 'timeout' : 'request-failed';
-                  if (timeout || timer === undefined) {
-                    // Give any already queued browser observation precedence over the fallback.
-                    await navigationCdp.send('Page.getFrameTree').catch(() => {});
-                    sourceLoadFailed(openingFallback);
-                  }
+                  if (error instanceof Error && error.name === 'TimeoutError')
+                    sourceLoadFailed('timeout');
+                  else if (
+                    error instanceof Error &&
+                    [...tlsFailures].some((code) => error.message.includes(code))
+                  )
+                    sourceLoadFailed('tls-error');
+                  else if (timer === undefined) sourceLoadFailed('request-failed');
+                  else openingFallback = 'request-failed';
                   return failedNavigation;
                 },
               ),
