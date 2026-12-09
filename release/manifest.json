@@ -1,6 +1,6 @@
 {
   "schema": "foliome-release/1",
-  "version": "1.0.25",
+  "version": "1.0.26",
   "node": {
     "version": "26.13.1",
     "sha256": "aec2514ea1ceb2ba52455e9ec65986f6749a06dd759e5db2a72e6889668c9735"
@@ -17,8 +17,8 @@
   "securityFix": null,
   "securityNarrowing": null,
   "rootChange": false,
-  "baseChange": false,
-  "notesRu": "После подтверждения входа Codex может использовать инструменты чтения Foliome. Установите обновление кнопкой «Принять».",
+  "baseChange": true,
+  "notesRu": "Повторная сверка показывает результат той же попытки установки, обновления или возврата.",
   "pfHelper": {
     "sha256": "92424f0867862ac05cdafa59245a62e069b721b62dc923ba15e887e9b6d39a48"
   }

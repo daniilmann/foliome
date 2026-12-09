@@ -1,5 +1,5 @@
-# Foliome 1.0.25
+# Foliome 1.0.26
 
-Codex Exec 0.167.0 can discover and call the three preparation tools (`current_task`, `snapshot`, and `readText`) under the existing Codex approval settings. The tools advertise that they are read-only. Discovery accepts standard MCP progress metadata, and tool calls also accept the transport metadata sent by Codex Exec. Foliome validates and discards that metadata at the channel and applies its existing authorization checks to each call.
+After a fresh installation, the Terminal command can look up the result using its attempt ID. After an interrupted update or rollback, the launcher can reread the confirmed result of the same attempt. An update canceled at the password prompt can be retried from its current verified card.
 
-This release installs as a regular app update on the v1.0.24 trusted base.
+The trusted base retains the existing worker command on this first step. Accept the update from the v1.0.25 app on the v1.0.24 base. The installation checks still apply. Lookup of a prior attempt requires a saved result for that attempt.
