@@ -988,10 +988,23 @@ async function recordHandoff(paths, updates, handoff, code) {
     await atomicRecord(path.join(updates, 'result.json'), {
       code: visibleCode(code),
       sha: marker.current,
+      ...(handoff.kind === 'update' && code === 'admin-canceled' ? { retrySha: handoff.sha } : {}),
     });
   }
   await fs.rm(path.join(updates, 'handoff.json'), { force: true });
   await syncDirectory(updates);
+}
+
+function releaseCardWithRetry(card, result, currentSha) {
+  if (
+    card.kind === 'update' &&
+    card.sha !== currentSha &&
+    result?.code === 'admin-canceled' &&
+    result.sha === currentSha &&
+    result.retrySha === card.sha
+  )
+    return { ...card, retry: true };
+  return card;
 }
 
 async function preflightSelection(home, handoff, runtimeNode, currentFiles, targetFiles) {
@@ -1282,7 +1295,10 @@ async function superviseOwner(paths, previousOnly, recovery) {
         const offer = await ownOffer(paths, updates, authority, active, kind, rejected);
         if (offer && !exited && !applying) {
           offers.set(offer.card.sha, offer);
-          send({ type: 'release-card', card: offer.card });
+          send({
+            type: 'release-card',
+            card: releaseCardWithRetry(offer.card, result, paths.state.current),
+          });
         }
       } catch (error) {
         if (!result && error.message !== 'ci-awaiting') {
@@ -1537,9 +1553,14 @@ async function recoverApprovedRelease({ from, sha, version, readArchive, checkBo
 // This presentation is partial: initial installation and separately admitted retry
 // have their own confirmation paths and are not represented by this observation.
 async function readRecoveryOutcome(attempt, ports = {}) {
-  const { recoveryConfirmation, readRecoveryDisplayReceipt } = require('./install-production.js');
-  const { currentConfirmation = recoveryConfirmation, readReceipt = readRecoveryDisplayReceipt } =
-    ports;
+  const {
+    readRecoveryDisplayConfirmation,
+    readRecoveryDisplayReceipt,
+  } = require('./install-production.js');
+  const {
+    currentConfirmation = (handoff) => readRecoveryDisplayConfirmation(handoff, attempt.uid),
+    readReceipt = readRecoveryDisplayReceipt,
+  } = ports;
   try {
     const pending = await currentConfirmation(attempt.handoff);
     if (pending === attempt.confirmation) return 'pending';
@@ -1607,6 +1628,7 @@ module.exports = {
   preflightSelection,
   presentRecoveryOutcome,
   readRecoveryOutcome,
+  releaseCardWithRetry,
   releaseProof,
   savedCurrentMetadata,
   verifyInventory,

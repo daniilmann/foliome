@@ -913,6 +913,31 @@ async function recoveryConfirmation(handoff) {
   return transitionConfirmation(handoff, fence?.nonce ?? null);
 }
 
+async function readRecoveryDisplayConfirmation(
+  handoff,
+  ownerUid,
+  { readFence = readTransitionFence } = {},
+) {
+  try {
+    const fence = await readFence();
+    if (fence === undefined) return undefined;
+    if (
+      !fence ||
+      fence.boot ||
+      !isOwnerUid(ownerUid) ||
+      fence.ownerUid !== ownerUid ||
+      !isDigest(fence.nonce) ||
+      !isDigest(fence.sourceReceipt) ||
+      (fence.sourceWorker !== undefined && !isDigest(fence.sourceWorker)) ||
+      !sameRecoveryHandoff(fence.handoff, handoff)
+    )
+      return null;
+    return transitionConfirmation(handoff, fence.nonce);
+  } catch {
+    return null;
+  }
+}
+
 async function readPending() {
   if (!(await stat(pendingFile))) return null;
   try {
@@ -2479,6 +2504,7 @@ module.exports = {
   installApprovedSystem,
   restoreBootBoundary,
   recoveryConfirmation,
+  readRecoveryDisplayConfirmation,
   createRecoveryDisplayReceipt,
   matchRecoveryDisplayReceipt,
   readRecoveryDisplayReceipt,

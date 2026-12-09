@@ -163,7 +163,12 @@ async function attach({
   function renderRelease({ card, nonce }: { card: ReleaseCard; nonce: string }): string {
     const text = escapeAttribute;
     const warning = card.checks === 'changed' || card.boundary;
-    const action = card.kind === 'previous' ? 'Вернуть предыдущую' : 'Принять';
+    const action =
+      card.kind === 'previous'
+        ? 'Вернуть предыдущую'
+        : card.retry
+          ? 'Повторить установку'
+          : 'Принять';
     const consent = warning ? ' name="consent" value="yes"' : '';
     const label = warning ? `${action} и подтвердить изменения` : action;
     const warnings = [

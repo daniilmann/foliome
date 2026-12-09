@@ -291,11 +291,12 @@ export type ReleaseCard = Readonly<{
   node: readonly [string, string];
   codex: readonly [string, string];
   playwright: readonly [string, string];
+  retry?: true;
 }>;
 
 const ownerUpdateCodes = {
   'admin-timeout': 'Время ожидания пароля истекло. Можно повторить.',
-  'admin-canceled': 'Ввод пароля отменён. Можно повторить.',
+  'admin-canceled': 'Ввод пароля отменён. Изменения не применены.',
   network: 'Сбой сети. Можно повторить.',
   'network-timeout': 'Сеть не ответила вовремя. Можно повторить.',
   'self-check-timeout': 'Самопроверка не завершилась вовремя. Можно повторить.',
@@ -362,7 +363,20 @@ function readCard(value: unknown): ReleaseCard | null {
     !playwright
   )
     return null;
-  return { kind, sha, from, to, checks, boundary, password, notes, node, codex, playwright };
+  return {
+    kind,
+    sha,
+    from,
+    to,
+    checks,
+    boundary,
+    password,
+    notes,
+    node,
+    codex,
+    playwright,
+    ...(kind === 'update' && card.retry === true ? { retry: true as const } : {}),
+  };
 }
 
 function connectOwnerUpdates(
