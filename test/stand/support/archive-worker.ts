@@ -39,7 +39,12 @@ const fixtureOwner = '/fixture/owner';
 const fixtureAgent = '/fixture/agent';
 const cleanEnv = { PATH: '/usr/bin:/bin:/usr/sbin:/sbin' };
 
-function runFile(command: string, args: string[], cwd?: string) {
+function runFile(
+  command: string,
+  args: string[],
+  cwd?: string,
+  reason = 'archive, tree, or planned executable verification failed',
+) {
   try {
     return execFileSync(command, args, {
       cwd,
@@ -48,7 +53,7 @@ function runFile(command: string, args: string[], cwd?: string) {
       timeout: 15000,
     });
   } catch {
-    assert.fail('BLOCKED: archive, tree, or planned executable verification failed');
+    assert.fail('BLOCKED: ' + reason);
   }
 }
 
@@ -210,14 +215,8 @@ async function plannedWorker(dir: string, paths: Inputs, prior: boolean, signal:
     await chmod(binary, 0o700);
     runFile('/usr/bin/codesign', ['--verify', '--strict', binary]);
   }
-  assert.ok(
-    runFile(node, ['--version'], dir).toString().trim() === 'v' + manifest.node.version,
-    'BLOCKED: wrong archived Node version',
-  );
-  assert.ok(
-    runFile(codex, ['--version'], dir).toString().trim() === 'codex-cli ' + manifest.codex.version,
-    'BLOCKED: wrong archived Codex version',
-  );
+  verifyVersion('node', node, manifest.node.version, dir);
+  verifyVersion('codex', codex, manifest.codex.version, dir);
   const planner = join(dir, 'planner.cjs');
   await writeFile(planner, blob(tree, 'base/system-install-layout.js'), { mode: 0o600 });
   const input = {
@@ -246,10 +245,23 @@ async function plannedWorker(dir: string, paths: Inputs, prior: boolean, signal:
   );
   return {
     codex,
+    codexVersion: manifest.codex.version,
     tree,
     worker: plannedFile(result.plan.files, 'launch'),
     client: plannedFile(result.plan.files, 'channel-client'),
   };
+}
+
+function verifyVersion(kind: 'node' | 'codex', binary: string, expected: string, cwd: string) {
+  const unavailable = 'archived ' + kind + ' version unavailable';
+  const output = runFile(binary, ['--version'], cwd, unavailable).toString('utf8').trim();
+  const prefix = kind === 'node' ? 'v' : 'codex-cli ';
+  const actual = output.slice(prefix.length);
+  assert.ok(
+    output.startsWith(prefix) && /^\d+\.\d+\.\d+(?:-[\w.-]+)?(?:\+[\w.-]+)?$/.test(actual),
+    'BLOCKED: ' + unavailable,
+  );
+  assert.ok(actual === expected, 'archived ' + kind + ' version mismatch');
 }
 
 type Segment = {
@@ -285,9 +297,8 @@ function missingHost(output: unknown): boolean {
   });
 }
 const names = ['current_task', 'snapshot', 'readText'] as const;
-// In the bundled Codex 0.167.0 catalog, gpt-5.5 disables Responses Lite.
-// Select it only for the loopback fixture that exercises top-level tools.
-const topToolsModel = 'gpt-5.5';
+const expectedDefaultModel = 'gpt-6.1-sol';
+const outputTypes = ['function_call_output', 'custom_tool_call_output', 'tool_search_output'];
 
 function inventory(body: Body) {
   const flatten = (tool: Segment): Segment[] =>
@@ -330,6 +341,7 @@ function responses(shape: Shape, observed: Wire[]) {
   let legacyFailure = false;
   let hostSelected = false;
   let fault: { stage: string; product: boolean } | undefined;
+  let searchReceipts = 0;
   let requests = 0;
   const catalog = new Map<string, Segment>();
   const server = createServer(async (req, res) => {
@@ -351,7 +363,7 @@ function responses(shape: Shape, observed: Wire[]) {
       const { all, top, added } = inventory(body);
       if (shape !== 'legacy') {
         stage = 'model and direct Foliome inventory on the expected Responses shape';
-        assert.ok(body.model === (shape === 'tools' ? topToolsModel : 'gpt-6.1-sol'));
+        assert.ok(body.model === expectedDefaultModel);
         const [branch, other] = shape === 'tools' ? [top, added] : [added, top];
         assert.ok(!other.some(foliomeName));
         const declared = branch.flatMap((tool) => {
@@ -365,20 +377,25 @@ function responses(shape: Shape, observed: Wire[]) {
         }
       }
       if (selected) {
-        stage = 'matching HTTP function output for prior call';
-        const output = body.input.find(
-          (item) =>
-            item.call_id === selected?.id &&
-            ['function_call_output', 'custom_tool_call_output', 'tool_search_output'].includes(
-              item.type,
-            ),
+        stage = 'typed HTTP output for prior call';
+        const expectedType = selected.search
+          ? 'tool_search_output'
+          : shape === 'legacy'
+            ? 'custom_tool_call_output'
+            : 'function_call_output';
+        const outputs = body.input.filter(
+          (item) => item.call_id === selected?.id && outputTypes.includes(item.type),
         );
+        const [output] = outputs;
+        assert.ok(outputs.length === 1 && output.type === expectedType);
         assert.ok((output && output.output !== undefined) || (selected.search && output));
         if (shape === 'legacy') {
           stage = 'Code Mode host failure returned to provider';
           assert.equal(output?.type, 'custom_tool_call_output');
           legacyFailure = missingHost(output.output);
           assert.ok(legacyFailure);
+        } else if (selected.search) {
+          searchReceipts++;
         } else if (selected.name) {
           stage = 'HTTP call identifier tied to MCP request and reply';
           const correlated = observed.filter(
@@ -488,7 +505,7 @@ function responses(shape: Shape, observed: Wire[]) {
     server,
     receipts,
     verdict() {
-      return { legacyFailure, hostSelected, requests, fault };
+      return { legacyFailure, hostSelected, requests, fault, searchReceipts };
     },
   };
 }
@@ -544,7 +561,7 @@ async function launch(
   closeServer: () => Promise<void> | undefined,
   diagnostic: (message: string) => void,
 ) {
-  const { codex, tree, worker, client } = await plannedWorker(
+  const { codex, codexVersion, tree, worker, client } = await plannedWorker(
     dir,
     paths,
     shape === 'legacy',
@@ -589,8 +606,26 @@ async function launch(
   invocation = replacePath(invocation, plannedWork, work);
   invocation = replacePath(invocation, plannedClient, clientPath);
   invocation = replacePath(invocation, plannedCodex, command);
-  const model = shape === 'tools' ? ['-c', `model="${topToolsModel}"`] : [];
-  const providerArgs = ['-c', 'model_provider="fixture"', '-c', provider, ...model];
+  const providerArgs = ['-c', 'model_provider="fixture"', '-c', provider];
+  let catalog: { path: string; sha256: string } | undefined;
+  if (shape === 'tools') {
+    const catalogPath = join(dir, 'catalog.json');
+    const bundled = json<{ models: { slug: string; use_responses_lite?: boolean }[] }>(
+      runFile(codex, ['debug', 'models', '--bundled'], dir).toString('utf8'),
+      'explicitly bundled catalog',
+    );
+    const automatic = bundled.models.filter(({ slug }) => slug === expectedDefaultModel);
+    assert.ok(automatic.length === 1 && automatic[0].use_responses_lite === true);
+    automatic[0].use_responses_lite = false;
+    await writeFile(catalogPath, JSON.stringify(bundled), { mode: 0o600, flag: 'wx' });
+    catalog = {
+      path: catalogPath,
+      sha256: createHash('sha256')
+        .update(await readFile(catalogPath))
+        .digest('hex'),
+    };
+    providerArgs.push('-c', `model_catalog_json="${catalogPath}"`);
+  }
   const quote = (arg: string) => "'" + arg.replaceAll("'", "'\\''") + "'";
   invocation = invocation.replace(
     `'${command}' exec`,
@@ -626,11 +661,12 @@ async function launch(
     'web_search="disabled"',
     'Use only current_task, snapshot, and readText. Call current_task first and follow the protected task it returns.',
   ];
-  const semanticArgv = expectedArgs.map((arg) =>
-    arg === provider
-      ? arg.replace(':' + port + '"', ':0"')
-      : arg.replaceAll(clientPath, plannedClient),
-  );
+  const semanticArgv = expectedArgs.map((arg) => {
+    if (arg === provider) return arg.replace(':' + port + '"', ':0"');
+    if (catalog && arg === `model_catalog_json="${catalog.path}"`)
+      return `model_catalog_json="sha256:${catalog.sha256}"`;
+    return arg.replaceAll(clientPath, plannedClient);
+  });
   const argvSha256 = createHash('sha256').update(JSON.stringify(semanticArgv)).digest('hex');
   const argvCheck = join(dir, 'check-argv');
   await writeFile(
@@ -794,6 +830,14 @@ async function launch(
     async check() {
       const exit = await bounded(finished, 'archive worker final outcome', 45_000);
       const receipts = check(exit);
+      if (catalog)
+        diagnostic(
+          `checkpoint=archive-model-catalog version=${codexVersion} mode=tools use_responses_lite=false sha256=${catalog.sha256}`,
+        );
+      if (shape !== 'legacy')
+        diagnostic(
+          `checkpoint=archive-responses-output shape=${shape} type=function_call_output count=${receipts.length} search=${fixture.verdict().searchReceipts}`,
+        );
       diagnostic(
         shape === 'legacy'
           ? 'checkpoint=archived-cli-hostless-rejection'
@@ -806,4 +850,9 @@ async function launch(
 
 export declare const nativeInputs: typeof fixtures;
 export declare const startArchiveWorker: typeof execute;
-module.exports = { nativeInputs: fixtures, startArchiveWorker: execute };
+export declare const archiveResponses: typeof responses;
+module.exports = {
+  nativeInputs: fixtures,
+  startArchiveWorker: execute,
+  archiveResponses: responses,
+};

@@ -533,7 +533,11 @@ test('recovers both rollbacks without migrating or changing their installed base
         assert.equal(f.observe().commits, 1);
         await f.install(step.from);
         await pair(f, step.from, null, savedBase);
+        assert.deepEqual(await f.read('/private/etc/ssh/authorized_keys/dev'), devKey);
+        assert.deepEqual(await f.read(join(root, 'base/install-production.js')), tools);
         assert.deepEqual(f.dataState(), baselineData);
+        assert.equal(f.observe().commits, 1);
+        t.diagnostic('checkpoint=rollback-exact-repeat-preserved-base-and-data');
         await f.handoff(step.to);
         await assert.rejects(
           f.install(step.to),

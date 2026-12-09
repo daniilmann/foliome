@@ -2,7 +2,9 @@ const assert: typeof import('node:assert/strict') = require('node:assert/strict'
 const { test }: typeof import('node:test') = require('node:test');
 const { spawn }: typeof import('node:child_process') = require('node:child_process');
 const { once }: typeof import('node:events') = require('node:events');
+const { Readable }: typeof import('node:stream') = require('node:stream');
 const {
+  archiveResponses,
   nativeInputs,
   startArchiveWorker,
 }: typeof import('./support/archive-worker.ts') = require('./support/archive-worker.ts');
@@ -91,6 +93,31 @@ async function nativeCase(t: TestContext, shape: 'tools' | 'additional_tools' | 
         await worker.stop();
         return;
       }
+      const initialization = allWire.findIndex(
+        ({ request, reply }) =>
+          request.method === 'initialize' &&
+          request.id !== undefined &&
+          reply?.id === request.id &&
+          reply.jsonrpc === '2.0' &&
+          !reply.error &&
+          !reply.result?.isError &&
+          !!reply.result?.protocolVersion,
+      );
+      const discovery = allWire.findIndex(
+        ({ request, reply }, index) =>
+          index > initialization &&
+          request.method === 'tools/list' &&
+          request.id !== undefined &&
+          reply?.id === request.id &&
+          reply.jsonrpc === '2.0' &&
+          !reply.error &&
+          !reply.result?.isError &&
+          JSON.stringify(reply.result?.tools?.map(({ name }) => name).sort()) ===
+            JSON.stringify(['current_task', 'readText', 'snapshot']),
+      );
+      const firstCall = allWire.findIndex(({ request }) => request.method === 'tools/call');
+      assert.ok(initialization >= 0 && discovery > initialization && discovery < firstCall);
+      t.diagnostic('checkpoint=archive-mcp-discovery shape=' + shape);
       const wire = receipts[2].wire;
       const initial = receipts[1].wire.reply?.result?.content?.[0]?.text;
       const args = select(initial);
@@ -162,6 +189,55 @@ test('reproduces the original hostless code mode failure', matrix, async (t) => 
   await t.test('stock legacy Code Mode without host', { timeout: 90_000 }, (t) =>
     nativeCase(t, 'legacy'),
   );
+});
+
+test('requires the direct Responses output wrapper even with matching MCP content', async () => {
+  const content = 'Synthetic task receipt';
+  const wire: Wire[] = [
+    {
+      request: {
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/call',
+        params: { name: 'current_task', _meta: { callId: 'fixture_call_1' } },
+      },
+      reply: { jsonrpc: '2.0', id: 1, result: { content: [{ type: 'text', text: content }] } },
+    },
+  ];
+  const tools = ['current_task', 'snapshot', 'readText'].map((name) => ({
+    type: 'function',
+    name: 'mcp__foliome__' + name,
+  }));
+  for (const type of ['function_call_output', 'custom_tool_call_output', 'tool_search_output']) {
+    const fixture = archiveResponses('tools', wire);
+    const request = (input: object[]) =>
+      new Promise<number>((resolve) => {
+        const body = JSON.stringify({ model: 'gpt-6.1-sol', tools, input });
+        const req = Object.assign(Readable.from([body]), { method: 'POST', url: '/responses' });
+        let status: number;
+        const res = {
+          writeHead(code: number) {
+            status = code;
+            return this;
+          },
+          end() {
+            resolve(status ?? 500);
+          },
+        };
+        assert.ok(fixture.server.emit('request', req, res));
+      });
+    assert.equal(await request([]), 200);
+    const valid = type === 'function_call_output';
+    assert.equal(
+      await request([{ type, call_id: 'fixture_call_1', output: content }]),
+      valid ? 200 : 500,
+    );
+    assert.equal(fixture.receipts.length, valid ? 1 : 0);
+    assert.deepEqual(
+      fixture.verdict().fault,
+      valid ? undefined : { stage: 'typed HTTP output for prior call', product: true },
+    );
+  }
 });
 
 async function incomplete(file: string, reason: 'exit-before-call' | 'exit-before-read') {

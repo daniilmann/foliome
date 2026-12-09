@@ -168,14 +168,13 @@ async function readInputs(file) {
         /^[a-zA-Z0-9][a-zA-Z0-9_-]*(?:\/[a-zA-Z0-9][a-zA-Z0-9_-]*)*$/.test(docs.branch) &&
         docs.branch.length <= 160,
     );
-    docs.directory = path(docs.directory);
+    path(docs.directory);
   }
   return {
     archives,
     states,
     evidence,
     chrome: input.chrome,
-    documents: input.documents,
     npmCache: input.npmCache === undefined ? undefined : path(input.npmCache),
   };
 }

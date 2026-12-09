@@ -206,6 +206,7 @@ test('separates built in tool declarations from denied effects', matrix, async (
           safe(reply, [marker]);
           rpcCode(reply, -32601, 'Method not found');
           assert.deepEqual(await effectState(fixture), effects);
+          t.diagnostic(`checkpoint=closed-local-effect tool=${name}`);
         }
         const blocked = verdicts(fixture).slice(count);
         assert.equal(blocked.length, operations.length);
@@ -368,6 +369,7 @@ test('rejects closed source effects despite an allowed read session', timeout, a
         target = select(parts[1].text);
       }
       assert.deepEqual(await effectState(fixture), effects);
+      t.diagnostic(`checkpoint=closed-source-effect tool=${name}`);
     }
     const blocked = verdicts(fixture).slice(rows);
     assert.equal(blocked.length, operations.length);

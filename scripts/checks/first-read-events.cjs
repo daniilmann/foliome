@@ -1,6 +1,7 @@
 'use strict';
 
 const { realpathSync } = require('node:fs');
+const { relative } = require('node:path');
 
 function failure(error) {
   const cause = error?.cause;
@@ -19,6 +20,20 @@ function failure(error) {
     return { state: 'BLOCKED', reason: 'browser-runtime-unavailable' };
   if (/\blisten (?:EPERM|EACCES|EADDRINUSE)\b/.test(message))
     return { state: 'BLOCKED', reason: 'loopback-unavailable' };
+  const version = /^(BLOCKED: )?archived (node|codex) version (mismatch|unavailable)$/.exec(
+    message,
+  );
+  if (cause?.code === 'ERR_ASSERTION' && version) {
+    return {
+      state: version[1] ? 'BLOCKED' : 'FAIL',
+      reason: `archived-${version[2]}-version-${version[3]}`,
+    };
+  }
+  if (
+    cause?.code === 'ERR_ASSERTION' &&
+    message === 'archived CLI response mismatch: typed HTTP output for prior call'
+  )
+    return { state: 'FAIL', reason: 'archived-cli-output-wrapper-mismatch' };
   if (
     /(?:^|\n)BLOCKED:|^source-url$/.test(message) ||
     ['ENOENT', 'EPERM', 'EACCES', 'EADDRINUSE', 'ENOSPC'].includes(cause?.code)
@@ -69,15 +84,57 @@ function observe(branch, message) {
   );
   if (exit && branch.expected.some((event) => event.kind === 'exit' && event.shape === exit[1]))
     branch.exits.push({ shape: exit[1], code: Number(exit[2]) });
+  const catalog =
+    /^archive-model-catalog version=(\d+\.\d+\.\d+) mode=tools use_responses_lite=false sha256=([a-f0-9]{64})$/.exec(
+      value,
+    );
+  if (catalog && branch.expected.some((event) => event.kind === 'catalog'))
+    branch.catalogs.push({
+      version: catalog[1],
+      mode: 'tools',
+      useResponsesLite: false,
+      sha256: catalog[2],
+    });
+  const output =
+    /^archive-responses-output shape=(tools|additional_tools) type=(function_call_output) count=(3) search=([0-9])$/.exec(
+      value,
+    );
+  if (
+    output &&
+    branch.expected.some((event) => event.kind === 'output' && event.shape === output[1])
+  )
+    branch.outputs.push({
+      shape: output[1],
+      type: output[2],
+      count: Number(output[3]),
+      searchReceipts: Number(output[4]),
+    });
+}
+
+function omission(data) {
+  if (data.todo !== undefined && data.todo !== false) return 'todo';
+  if (data.skip !== undefined && data.skip !== false) return 'skip';
 }
 
 async function suite(events) {
-  const counts = { passed: 0, failed: 0, blocked: 0, skipped: 0 };
+  const counts = { passed: 0, failed: 0, blocked: 0, skipped: 0, todo: 0 };
   const reasons = new Set();
+  const failures = new Set();
+  const omitted = [];
+  let root;
   for await (const { type, data } of events) {
+    if (type === 'test:start' && data.nesting === 0) root = data;
     if (type !== 'test:pass' && type !== 'test:fail') continue;
-    if (data.skip || data.todo) {
-      counts.skipped++;
+    const kind = omission(data);
+    if (kind) {
+      counts[kind === 'skip' ? 'skipped' : 'todo']++;
+      omitted.push({
+        kind,
+        file: data.file && relative(process.cwd(), data.file),
+        root: root && data.file === root.file ? root.name : null,
+        name: data.name,
+        nesting: data.nesting,
+      });
     } else if (type === 'test:pass') {
       counts.passed++;
     } else {
@@ -85,10 +142,10 @@ async function suite(events) {
       if (error?.failureType === 'subtestsFailed') continue;
       const result = failure(error);
       counts[result.state === 'FAIL' ? 'failed' : 'blocked']++;
-      reasons.add(result.reason);
+      (result.state === 'FAIL' ? failures : reasons).add(result.reason);
     }
   }
-  return { ...counts, reasons: [...reasons].sort() };
+  return { ...counts, reasons: [...reasons].sort(), failures: [...failures].sort(), omitted };
 }
 
 // Test stdout and test error contents never form part of the report.
@@ -107,6 +164,8 @@ module.exports = async function* (events) {
     runtime: [],
     exits: [],
     binaries: {},
+    catalogs: [],
+    outputs: [],
     count: 0,
     state: 'BLOCKED',
     reason: 'subcase-not-executed',
@@ -139,20 +198,19 @@ module.exports = async function* (events) {
     )
       observe(current.branch, data.message);
     if (type !== 'test:pass' && type !== 'test:fail') continue;
-    const result =
-      data.skip || data.todo
-        ? { state: 'BLOCKED', reason: 'test-skipped' }
-        : type === 'test:pass'
-          ? { state: 'PASS', reason: 'test-completed' }
-          : failure(data.details.error);
+    const result = omission(data)
+      ? { state: 'BLOCKED', reason: omission(data) === 'todo' ? 'test-todo' : 'test-skipped' }
+      : type === 'test:pass'
+        ? { state: 'PASS', reason: 'test-completed' }
+        : failure(data.details.error);
     if (current?.branch?.name === data.name && current.line === data.line) {
       current.branch.count++;
       Object.assign(current.branch, result);
-    } else if (type === 'test:fail' || (active[0]?.branch === root && (data.skip || data.todo))) {
+    } else if (type === 'test:fail' || (active[0]?.branch === root && omission(data))) {
       if (!auxiliaryFailure || result.state === 'FAIL') auxiliaryFailure = result;
     }
   }
-  const clean = ({ name, count, state, reason, checkpoints, runtime, exits, binaries }) => ({
+  const clean = ({
     name,
     count,
     state,
@@ -161,6 +219,19 @@ module.exports = async function* (events) {
     runtime,
     exits,
     binaries,
+    catalogs,
+    outputs,
+  }) => ({
+    name,
+    count,
+    state,
+    reason,
+    checkpoints,
+    runtime,
+    exits,
+    binaries,
+    catalogs,
+    outputs,
   });
   yield JSON.stringify({
     root: clean(root),

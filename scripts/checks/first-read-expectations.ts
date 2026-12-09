@@ -2,7 +2,9 @@ type Shape = 'tools' | 'additional_tools' | 'legacy';
 type Event =
   | { kind: 'checkpoint'; value: string }
   | { kind: 'exit'; shape: Shape; code: number }
-  | { kind: 'runtime'; shape: Shape };
+  | { kind: 'runtime'; shape: Shape }
+  | { kind: 'catalog' }
+  | { kind: 'output'; shape: Exclude<Shape, 'legacy'> };
 type Subcase = { name: string; events: Event[] };
 type Expectations = { root: Event[]; subcases: Subcase[] };
 
@@ -11,6 +13,8 @@ const phases = ['before', 'after'];
 const installationCases = new Set(Array.from({ length: 11 }, (_, i) => '5.' + (i + 6)));
 const checkpoint = (value: string): Event => ({ kind: 'checkpoint', value });
 const verified = checkpoint('verified-installation-fixture');
+const denied = (family: 'local' | 'source', tools: string[]) =>
+  tools.map((tool) => checkpoint(`closed-${family}-effect tool=${tool}`));
 const branch = (names: string[], events: Event[] = []): Subcase[] =>
   names.map((name) => ({ name, events }));
 const archive = (shape: Shape, name: string, extra: Event[]): Subcase => ({
@@ -25,7 +29,10 @@ const archive = (shape: Shape, name: string, extra: Event[]): Subcase => ({
 });
 const direct = (shape: Exclude<Shape, 'legacy'>, name: string) =>
   archive(shape, name, [
+    { kind: 'output', shape },
+    ...(shape === 'tools' ? [{ kind: 'catalog' } as const] : []),
     checkpoint('archived-cli-three-correlated-receipts shape=' + shape),
+    checkpoint('archive-mcp-discovery shape=' + shape),
     checkpoint('archive-worker-sqlite-ui shape=' + shape),
   ]);
 
@@ -35,6 +42,8 @@ const subcases: Record<string, Subcase[]> = {
     'an unreached required check alone gates the release',
     'all required observations reached',
     'production reporter binds evidence to its branch',
+    'required suite omissions need exact independent evidence',
+    'documents metadata grants no official execution and missing source stays blocked',
   ]),
   '5.5': [
     ...branch([
@@ -79,7 +88,7 @@ const subcases: Record<string, Subcase[]> = {
   ),
   '5.13': branch(
     installationSteps.flatMap((step) => ['normal', ...phases].map((phase) => step + ' ' + phase)),
-    [verified],
+    [verified, checkpoint('rollback-exact-repeat-preserved-base-and-data')],
   ),
   '5.14': [
     ...branch(
@@ -101,6 +110,16 @@ const subcases: Record<string, Subcase[]> = {
     [verified],
   ),
   '5.16': branch(['update', 'previous'], [verified]),
+  '5.17': [
+    ...branch(
+      ['matching installed bytes'],
+      [checkpoint('installed-worker-readback-before-decision')],
+    ),
+    ...branch(
+      ['different installed bytes'],
+      [checkpoint('installed-worker-replacement-refused-before-decision')],
+    ),
+  ],
   '6.3': [
     direct('tools', 'declarations in tools'),
     direct('additional_tools', 'declarations in input additional_tools including discovery'),
@@ -132,7 +151,10 @@ const subcases: Record<string, Subcase[]> = {
         checkpoint('archive-worker-process-group-released shape=additional_tools'),
       ],
     ),
-    ...branch(['local operation families stay outside the active MCP inventory']),
+    ...branch(
+      ['local operation families stay outside the active MCP inventory'],
+      denied('local', ['shell', 'read_file', 'write_file', 'fetch', 'list_connectors']),
+    ),
   ],
   '6.9': [
     ...branch(
@@ -207,6 +229,7 @@ const subcases: Record<string, Subcase[]> = {
 function expectations(id: string): Expectations {
   const root: Record<string, Event[]> = {
     '5.7': [verified],
+    '6.14': denied('source', ['click', 'fill', 'goto', 'download', 'enterSecret', 'evaluate']),
     '7.2': [checkpoint('correlated-receipt-and-revocation')],
     '7.10': [checkpoint('source-snapshot-stale-refusal-stdout-stderr-exit')],
   };

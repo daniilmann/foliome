@@ -380,6 +380,11 @@ test('rejects mismatched installed worker bytes before the decision with a valid
       assert.deepEqual(Buffer.from(worker(direct).content), expectedBytes);
       const pending = JSON.parse(await fs.readFile(join(directory, 'pending.json'), 'utf8'));
       assert.equal(pending.committed, !changed);
+      t.diagnostic(
+        changed
+          ? 'checkpoint=installed-worker-replacement-refused-before-decision'
+          : 'checkpoint=installed-worker-readback-before-decision',
+      );
     });
   }
 });

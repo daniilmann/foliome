@@ -20,7 +20,7 @@ const {
   blocked,
 } = require('./first-read-release.cjs');
 const { comparePreparation, comparePlans, readBack } = require('./first-read-plan.cjs');
-const { officialIds, runOfficialChecks, runDocumentsCheck } = require('./first-read-documents.cjs');
+const { officialIds, runOfficialChecks } = require('./first-read-documents.cjs');
 const { exactTransitionCases, expectedEvents } = require('./first-read-expectations.ts');
 
 const repository = resolve(__dirname, '../..');
@@ -30,6 +30,8 @@ const groups = ['static', 'installation-rollback', 'browser-policy', 'cli-mcp', 
 const baselinePair = ['baselineBase', 'baselineApp'];
 const candidates = ['prepare', 'target'];
 const nativeTest = cases.find(([id]) => id === '5.5');
+// These cases include a seeded baselineBase, while the stand loads the verifier's installer.
+const historicInstallerCases = new Set(['5.7', '5.9', '5.10', '5.11', '5.12', '5.15', '5.16']);
 
 function check(id, group, expected, timeoutMs, run, metadata) {
   return { id, group, phase, required: true, timeoutMs, expected, run, ...metadata };
@@ -128,7 +130,49 @@ function classifyProcess(result) {
       : fail('command-failed');
 }
 
-async function runSuite(cwd, script, env, signal) {
+function omissionKey({ file, root, name, nesting }) {
+  return JSON.stringify([file, root, name, nesting]);
+}
+
+function nativeSuiteEvidence(role, commits, archives, rows) {
+  const resolved = new Map();
+  for (const [id, artifactRole] of [
+    ['publisher-' + role, role],
+    ...(role === 'target'
+      ? [
+          ['6.3', 'target'],
+          ['6.4', 'baselineApp'],
+          ['6.7', 'target'],
+        ]
+      : []),
+  ]) {
+    const row = rows.find((row) => row.id === id);
+    const artifactSha = commits[artifactRole];
+    const staged = archives[artifactRole]?.observation;
+    if (
+      row?.state !== 'PASS' ||
+      row.verifierSha !== commits[role] ||
+      (row.artifactSha ?? row.sha) !== artifactSha ||
+      staged?.actual !== 'artifact-bytes-verified'
+    )
+      continue;
+    for (const branch of row.observation.subcases) {
+      if (branch.state !== 'PASS' || branch.count !== 1) continue;
+      const binarySha256 = branch.binaries.codex?.sha256 ?? branch.runtime[0]?.binarySha256;
+      if (!binarySha256) continue;
+      resolved.set(omissionKey({ file: row.file, root: row.test, name: branch.name, nesting: 1 }), {
+        row: id,
+        verifierSha: row.verifierSha,
+        artifactSha,
+        archiveSha256: staged.metadata.codexArchive.sha256,
+        binarySha256,
+      });
+    }
+  }
+  return resolved;
+}
+
+async function runSuite(cwd, script, env, signal, nativeEvidence = new Map()) {
   const pkg = JSON.parse(await fs.readFile(join(cwd, 'package.json'), 'utf8'));
   const match =
     /^node --require \.\/scripts\/checks\/check-set\.cjs --test --test-concurrency=1 ([a-z/.*-]+\.test\.ts)$/.exec(
@@ -152,7 +196,33 @@ async function runSuite(cwd, script, env, signal) {
   } catch {
     return blocked('runner-report-missing');
   }
-  if (metadata.failed) return { actual: 'test-failed', reason: 'assertion-mismatch', metadata };
+  if (metadata.failed) return { actual: 'test-failed', reason: metadata.failures[0], metadata };
+  const resolved = [];
+  const remaining = [];
+  for (const omission of metadata.omitted) {
+    const key = omissionKey(omission);
+    const exact = omission.kind === 'skip' && nativeEvidence.get(key);
+    if (exact) {
+      resolved.push({ ...omission, ...exact });
+      nativeEvidence.delete(key);
+    } else remaining.push(omission);
+  }
+  metadata.resolved = resolved;
+  if (remaining.length) {
+    let reason = 'required-test-skipped';
+    if (remaining.some(({ kind }) => kind === 'todo')) reason = 'required-test-todo';
+    else if (
+      process.platform !== 'darwin' &&
+      remaining.every(({ file }) =>
+        /^test\/stand\/system-(entrypoint|socket)\.test\.ts$/.test(file),
+      )
+    )
+      reason = 'darwin-test-unavailable';
+    return {
+      reason,
+      metadata,
+    };
+  }
   if (metadata.blocked || !metadata.passed || result.code !== 0)
     return { reason: metadata.reasons?.[0] ?? 'test-process-unavailable', metadata };
   return pass('completed', metadata);
@@ -181,8 +251,37 @@ function observedBranch(branch, events, extra) {
         ))
     )
       return { ...branch, state: 'BLOCKED', reason: 'runtime-invocation-unverified' };
+    if (
+      event.kind === 'catalog' &&
+      (branch.catalogs.length !== 1 ||
+        branch.catalogs[0].version !== extra.FOLIOME_GATE_CODEX_VERSION)
+    )
+      return { ...branch, state: 'BLOCKED', reason: 'model-catalog-unverified' };
+    if (
+      event.kind === 'output' &&
+      (branch.outputs.length !== 1 || branch.outputs[0].shape !== event.shape)
+    )
+      return { ...branch, state: 'BLOCKED', reason: 'typed-responses-receipt-missing' };
   }
   return branch;
+}
+
+function historicInstallerSource(commits, trees, verifier) {
+  const path = 'base/install-production.js';
+  const requiredBlob = trees.baselineBase?.files?.get(path)?.blob;
+  const verifierBlob = trees[verifier]?.files?.get(path)?.blob;
+  return {
+    reason:
+      requiredBlob && verifierBlob && requiredBlob !== verifierBlob
+        ? 'installer-source-blob-mismatch'
+        : 'installer-source-evidence-missing',
+    metadata: {
+      requiredBaseSha: commits.baselineBase,
+      verifierSha: commits[verifier],
+      requiredBlob,
+      verifierBlob,
+    },
+  };
 }
 
 async function testCase(
@@ -328,6 +427,7 @@ async function productionChecks(commits, inputs, directory, official) {
   const states = {};
   const publisherFixtures = {};
   const verifiedStages = {};
+  const publisherFixtureFailures = {};
   const defer = (items) => Promise.all(items.map(runCheck));
   const spec = (id, group, expected, timeout, fn, role) =>
     check(id, group, expected, timeout, fn, role && { sha: commits[role] });
@@ -474,22 +574,27 @@ async function productionChecks(commits, inputs, directory, official) {
 
   for (const role of roles) {
     if (states[role] && archives[role]?.paths) {
-      verifiedStages[role] = join(directory, 'verified-' + role);
-      await fs.mkdir(verifiedStages[role], { mode: 0o700 });
-      publisherFixtures[role] = {
-        FOLIOME_RELEASE_GATE_EXPORT: verifiedStages[role],
-        FOLIOME_REQUIRE_NATIVE_RELEASE: '1',
-        FOLIOME_RELEASE_FIXTURES: await writeFixture(
-          directory,
-          'archives-' + role + '.json',
-          archives[role].paths,
-        ),
-        FOLIOME_RELEASE_GATE_STATE: await writeFixture(
-          directory,
-          'state-' + role + '.json',
-          states[role],
-        ),
-      };
+      try {
+        const verified = join(directory, 'verified-' + role);
+        await fs.mkdir(verified, { mode: 0o700 });
+        publisherFixtures[role] = {
+          FOLIOME_RELEASE_GATE_EXPORT: verified,
+          FOLIOME_REQUIRE_NATIVE_RELEASE: '1',
+          FOLIOME_RELEASE_FIXTURES: await writeFixture(
+            directory,
+            'archives-' + role + '.json',
+            archives[role].paths,
+          ),
+          FOLIOME_RELEASE_GATE_STATE: await writeFixture(
+            directory,
+            'state-' + role + '.json',
+            states[role],
+          ),
+        };
+        verifiedStages[role] = verified;
+      } catch {
+        publisherFixtureFailures[role] = 'publisher-fixture-setup-unavailable';
+      }
     }
   }
   rows.push(
@@ -590,39 +695,12 @@ async function productionChecks(commits, inputs, directory, official) {
       'target',
     ),
   ];
-  if (inputs.documents) {
-    for (const mode of ['change', 'public']) {
-      batch.push({
-        ...spec(
-          mode + '-local',
-          'static',
-          'local-diagnostic-completed',
-          120_000,
-          (signal) =>
-            runDocumentsCheck(
-              mode,
-              inputs.documents,
-              directories.target,
-              commits.target,
-              directory,
-              signal,
-            ),
-          'target',
-        ),
-        required: false,
-      });
-    }
-  }
-
+  const suites = [];
   for (const role of candidates) {
     for (const [script, group, limit] of [
       ['typecheck', 'static', 60_000],
       ['lint', 'static', 90_000],
       ['format:check', 'static', 60_000],
-      ['test', 'static', 300_000],
-      ['test:stand', 'browser-policy', 720_000],
-      ['test:attacks', 'browser-policy', 300_000],
-      ['test:migration', 'installation-rollback', 120_000],
     ]) {
       batch.push(
         spec(
@@ -632,7 +710,6 @@ async function productionChecks(commits, inputs, directory, official) {
           limit,
           async (signal) => {
             if (!dependencies[role]) return blocked('candidate-dependencies-unavailable');
-            if (script.startsWith('test')) return runSuite(directories[role], script, env, signal);
             return classifyProcess(
               await execute(npm, ['run', script], {
                 cwd: directories[role],
@@ -645,6 +722,13 @@ async function productionChecks(commits, inputs, directory, official) {
         ),
       );
     }
+    for (const [script, group, timeout] of [
+      ['test', 'static', 300_000],
+      ['test:stand', 'browser-policy', 720_000],
+      ['test:attacks', 'browser-policy', 300_000],
+      ['test:migration', 'installation-rollback', 120_000],
+    ])
+      suites.push({ role, script, group, timeout });
     batch.push(
       spec(
         'diff-' + role,
@@ -663,16 +747,18 @@ async function productionChecks(commits, inputs, directory, official) {
   }
 
   const workerFixture = {};
-  if (directories.target) {
-    const leases = join(directory, 'worker-groups');
-    await fs.mkdir(leases, { mode: 0o700 });
-    for (const role of ['baselineApp', 'target']) {
-      const paths = archives[role]?.paths;
-      if (!paths) continue;
+  const workerFixtureFailures = {};
+  for (const role of ['baselineApp', 'target']) {
+    const paths = archives[role]?.paths;
+    if (!paths || !directories.target || !directories.baselineApp) continue;
+    try {
+      const leases = join(directory, 'worker-groups');
+      await fs.mkdir(leases, { mode: 0o700, recursive: true });
       workerFixture[role] = {
         FOLIOME_GATE_WORKER_LEASES: leases,
         FOLIOME_REQUIRE_NATIVE_WORKER: '1',
         FOLIOME_GATE_ARTIFACT_SHA: commits[role],
+        FOLIOME_GATE_CODEX_VERSION: packages[role]?.release?.codex.version,
         FOLIOME_WORKER_FIXTURES: await writeFixture(directory, 'worker-' + role + '.json', {
           current: { tree: directories.target, sha: commits.target },
           previous: { tree: directories.baselineApp, sha: commits.baselineApp },
@@ -680,6 +766,8 @@ async function productionChecks(commits, inputs, directory, official) {
           codexArchive: paths.codexArchive,
         }),
       };
+    } catch {
+      workerFixtureFailures[role] = 'worker-fixture-setup-unavailable';
     }
   }
 
@@ -697,7 +785,8 @@ async function productionChecks(commits, inputs, directory, official) {
             async (signal) => {
               if (!directories[verifier] || !dependencies[verifier])
                 return blocked('candidate-dependencies-unavailable');
-              if (!publisherFixtures[role]) return blocked('publisher-fixtures-unavailable');
+              if (!publisherFixtures[role])
+                return blocked(publisherFixtureFailures[role] ?? 'publisher-fixtures-unavailable');
               return testCase(
                 directories[verifier],
                 nativeTest,
@@ -720,13 +809,16 @@ async function productionChecks(commits, inputs, directory, official) {
     return results;
   })();
   const transitionFixture = (async () => {
-    if (!pairVerified || roles.some((role) => !directories[role] || !verifiedStages[role])) return;
-    if ((await publisherChecks).some(({ state }) => state !== 'PASS')) return;
+    if (!pairVerified) return blocked('release-pair-unverified');
+    if (roles.some((role) => !directories[role] || !verifiedStages[role]))
+      return blocked('transition-checkout-or-stage-unavailable');
+    if ((await publisherChecks).some(({ state }) => state !== 'PASS'))
+      return blocked('transition-publisher-unverified');
     const staged = await Promise.all(
       roles.map((role) => fileExists(join(verifiedStages[role], 'stage.json'))),
     );
-    if (!staged.every(Boolean)) return;
-    return writeFixture(
+    if (!staged.every(Boolean)) return blocked('transition-stage-receipt-missing');
+    const file = await writeFixture(
       directory,
       'transition-fixture.json',
       Object.fromEntries(
@@ -741,7 +833,8 @@ async function productionChecks(commits, inputs, directory, official) {
         ]),
       ),
     );
-  })();
+    return { file };
+  })().catch(() => blocked('transition-fixture-setup-unavailable'));
 
   for (const row of cases) {
     const [id, group, file, name] = row;
@@ -767,16 +860,17 @@ async function productionChecks(commits, inputs, directory, official) {
         'test-observed',
         timeoutMs,
         async (signal) => {
-          if (!exact)
-            return run(
-              verifier,
-              signal,
-              nativeRole
-                ? (workerFixture[nativeRole] ?? { FOLIOME_REQUIRE_NATIVE_WORKER: '1' })
-                : {},
-            );
-          const fixture = await transitionFixture;
-          if (!fixture) return blocked('verified-transition-fixture-unavailable');
+          if (!exact) {
+            if (nativeRole && !workerFixture[nativeRole] && id !== '6.7')
+              return blocked(
+                workerFixtureFailures[nativeRole] ?? 'native-worker-fixture-unavailable',
+              );
+            return run(verifier, signal, nativeRole ? (workerFixture[nativeRole] ?? {}) : {});
+          }
+          if (historicInstallerCases.has(id))
+            return historicInstallerSource(commits, trees, verifier);
+          const { file: fixture, reason } = await transitionFixture;
+          if (!fixture) return blocked(reason);
           const extra = {
             FOLIOME_GATE_TRANSITION_FIXTURE: fixture,
             FOLIOME_REQUIRE_EXACT_TRANSITION: '1',
@@ -826,7 +920,6 @@ async function productionChecks(commits, inputs, directory, official) {
       const results = [];
       for (const [index, item] of batch.entries()) {
         if (item.group !== group) continue;
-        if (exactTransitionCases.has(item.id)) await transitionFixture;
         results.push([index, await runCheck(item)]);
       }
       return results;
@@ -838,11 +931,36 @@ async function productionChecks(commits, inputs, directory, official) {
       .sort(([left], [right]) => left - right)
       .map(([, row]) => row),
   );
-  rows.push(
-    ...(await officialChecks),
-    ...(await publisherChecks),
-    ...externalRows(commits, inputs.evidence),
+  rows.push(...(await officialChecks), ...(await publisherChecks));
+  const suiteEvidence = Object.fromEntries(
+    candidates.map((role) => [role, nativeSuiteEvidence(role, commits, archives, rows)]),
   );
+  const suiteRows = await Promise.all(
+    groups.map(async (group) => {
+      const results = [];
+      for (const { role, script, group: suiteGroup, timeout } of suites) {
+        if (group !== suiteGroup) continue;
+        results.push(
+          await runCheck(
+            spec(
+              script + '-' + role,
+              group,
+              'completed',
+              timeout,
+              (signal) => {
+                if (!dependencies[role]) return blocked('candidate-dependencies-unavailable');
+                return runSuite(directories[role], script, env, signal, suiteEvidence[role]);
+              },
+              role,
+            ),
+          ),
+        );
+      }
+      return results;
+    }),
+  );
+  rows.push(...suiteRows.flat());
+  rows.push(...externalRows(commits, inputs.evidence));
   return rows;
 }
 
@@ -892,7 +1010,7 @@ async function runFirstReadGate(argv, ports) {
   }
 }
 
-module.exports = { runFirstReadGate, testCase };
+module.exports = { runFirstReadGate, testCase, runSuite };
 
 if (require.main === module) {
   runFirstReadGate(process.argv.slice(2)).then(
