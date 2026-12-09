@@ -39,6 +39,23 @@ function readmeParts() {
   return { body, functions };
 }
 
+function assertNoEarlyResultWrite(body: string, bootstrapStart: number) {
+  const start = '# Initial installation observation';
+  const end = '# End initial installation observation';
+  assert.equal(body.split(start).length, 2, 'one observation start marker');
+  assert.equal(body.split(end).length, 2, 'one observation end marker');
+  const begin = body.indexOf(start);
+  const finish = body.indexOf(end) + end.length;
+  assert.ok(begin < finish && finish <= bootstrapStart, 'definitions precede bootstrap');
+  const beforeBootstrap = body.slice(0, begin) + body.slice(finish, bootstrapStart);
+  assert.doesNotMatch(beforeBootstrap, /\brecord_initial_result\b/, 'no early public writer');
+  assert.doesNotMatch(
+    beforeBootstrap,
+    /\binitial_result\s+['"]?record\b/,
+    'no early underlying record call',
+  );
+}
+
 function shell(script: string, args: string[], home: string) {
   return spawnSync('/bin/sh', ['-se', '--', ...args], {
     input: script,
@@ -186,6 +203,14 @@ else
 fi`;
   const start = body.indexOf(`if ${invocation}; then`);
   assert.ok(start >= 0, 'known bootstrap boundary exists');
+  assertNoEarlyResultWrite(body, start);
+  for (const call of [
+    'record_initial_result "$results" "$attempt"',
+    'initial_result record "$results" "$attempt"',
+  ]) {
+    const mutated = `${body.slice(0, start)}${call}\n${body.slice(start)}`;
+    assert.throws(() => assertNoEarlyResultWrite(mutated, start + call.length + 1));
+  }
   assert.equal(body.slice(start).trim(), expectedTail, 'unexpected wrapper tail is never executed');
   assert.equal(body.split(invocation).length, 2, 'one known bootstrap invocation');
   const signalTrap = "trap 'exit 1' HUP INT TERM";
