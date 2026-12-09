@@ -81,13 +81,24 @@ type FrameTree = {
 };
 type LoginDocument = { frameId: string; loaderId: string; url: string; backendNodeId: number };
 type FinalizeLogin = (document: LoginDocument) => Promise<void>;
-export type LoginSubmission = {
+type LoginForm = {
   sourceLoaderId: string;
-  type: 'login-submit' | 'login-navigation' | 'login-cancel' | 'login-unconfirmed';
   url: string;
   method: 'GET' | 'POST';
   number: number;
 };
+export type LoginSubmission = LoginForm &
+  (
+    | { type: 'login-submit'; edited: boolean }
+    | { type: 'login-navigation' | 'login-cancel' | 'login-unconfirmed' }
+    | {
+        type: 'login-async-return';
+        destination: string;
+        dispatchStart: number;
+        dispatchEnd: number;
+        returnStart: number;
+      }
+  );
 type FrameFact = { index: number; host: string; foreign: boolean; unavailable: boolean };
 type NodeFact = {
   n: number;
@@ -727,7 +738,7 @@ function observationScript(origin: string, loginOrigin?: string): string {
     const currentForm = form => form instanceof HTMLFormElement &&
       Object.getOwnPropertyDescriptor(Node.prototype, 'ownerDocument').get.call(form) === document &&
       Object.getOwnPropertyDescriptor(Node.prototype, 'isConnected').get.call(form);
-    let edited = new WeakSet();
+    let edited = new WeakSet(), asyncEdited = new WeakSet();
     let action, focusTransfer, submission, submissionNumber = 0;
     // Native submit can follow the end of click or key dispatch. Nested handlers
     // are tied to the input or blur event still on the stack.
@@ -743,6 +754,24 @@ function observationScript(origin: string, loginOrigin?: string): string {
       url.hash = '';
       return { url: url.href, method: method.toUpperCase() };
     }
+    const now = () => performance.timeOrigin + performance.now();
+    function observeAsyncDispatch(candidate) {
+      const { form, method, submit, url } = candidate;
+      if (method !== 'POST') return;
+      const fields = Array.from(formProperty(form, 'elements')).filter(field =>
+        field.form === form && asyncEdited.has(field) && editable(field));
+      if (fields.length === 0) return;
+      candidate.dispatchStart = now();
+      const end = event => {
+        if (submission !== candidate || event !== submit || !event.defaultPrevented) return;
+        const destination = formDestination(form, event.submitter);
+        if (destination?.url !== url || destination.method !== method) return;
+        candidate.dispatchEnd = now();
+        for (const field of fields) asyncEdited.delete(field);
+      };
+      form.addEventListener('submit', end, { once: true });
+      setTimeout(() => form.removeEventListener('submit', end), 0);
+    }
     function observeNavigation(event) {
       if (stopped || !valid || !event.isTrusted || window !== top || !submission) return;
       if (event.destination.sameDocument) return;
@@ -757,21 +786,29 @@ function observationScript(origin: string, loginOrigin?: string): string {
       // A reported source can contradict the observed form, but Chrome can omit it.
       const navigationSource = event.sourceElement;
       const sourceForm = navigationSource instanceof HTMLFormElement ? navigationSource : navigationSource?.form;
-      if (submit.eventPhase !== 0 || submit.defaultPrevented || action.defaultPrevented ||
+      if (submit.eventPhase !== 0 || action.defaultPrevented ||
           focus?.defaultPrevented || sourceForm && sourceForm !== form ||
           event.timeStamp - submit.timeStamp >= ${navigationDeadline} ||
           !['push', 'replace'].includes(event.navigationType) ||
-          !corresponds) {
+          event.signal.aborted) {
         report({ type: 'login-cancel', url, method, number });
         return;
       }
       const cancel = () => report({ type: 'login-cancel', url, method, number });
-      if (event.signal.aborted) {
+      if (submit.defaultPrevented) {
+        if (candidate.dispatchEnd === undefined || event.userInitiated !== false || navigationSource) {
+          cancel();
+          return;
+        }
+        event.signal.addEventListener('abort', cancel, { once: true });
+        report({ type: 'login-async-return', url, method, number, destination: destination.href,
+          dispatchStart: candidate.dispatchStart, dispatchEnd: candidate.dispatchEnd, returnStart: now() });
+      } else if (corresponds) {
+        event.signal.addEventListener('abort', cancel, { once: true });
+        report({ type: 'login-navigation', url: destination.href, method, number });
+      } else {
         cancel();
-        return;
       }
-      event.signal.addEventListener('abort', cancel, { once: true });
-      report({ type: 'login-navigation', url: destination.href, method, number });
     }
     const observe = el => {
       const fieldControl = control(el);
@@ -842,7 +879,15 @@ function observationScript(origin: string, loginOrigin?: string): string {
         const click = submitter?.form && !submitter.matches(':disabled') &&
           visible(submitter) && loginForm(submitter.form);
         const enter = type === 'keydown' && event.key === 'Enter' && editable(target);
-        if (input) edited.add(target);
+        if (input) {
+          edited.add(target);
+          asyncEdited.add(target);
+          if (submission?.dispatchEnd !== undefined) {
+            const { url, method, number } = submission;
+            submission = undefined;
+            report({ type: 'login-cancel', url, method, number });
+          }
+        }
         if ((input || click || enter) && !manualSent) {
           manualSent = true;
           report({ type: 'manual' });
@@ -886,7 +931,8 @@ function observationScript(origin: string, loginOrigin?: string): string {
                     !gesture.event.defaultPrevented && (!gesture.nested || gesture.event.eventPhase !== 0)) {
                   submission = { submit: event, action: gesture.event, focus: gesture.focus,
                     form: target, ...facts };
-                  report({ type: 'login-submit', ...facts });
+                  observeAsyncDispatch(submission);
+                  report({ type: 'login-submit', ...facts, edited: submission.dispatchStart !== undefined });
                   setTimeout(() => {
                     if (submission?.number !== facts.number) return;
                     submission = undefined;
@@ -928,6 +974,7 @@ function observationScript(origin: string, loginOrigin?: string): string {
       if (restored) {
         manualSent = false;
         edited = new WeakSet();
+        asyncEdited = new WeakSet();
         action = undefined;
         focusTransfer = undefined;
         submission = undefined;
@@ -1699,6 +1746,7 @@ async function prepare(
     loginOrigin?: string;
     onLoginSubmission?: (submission: LoginSubmission) => void;
     onLoginDocumentReady?: () => void;
+    onLoginContextLost?: (loaderId: string) => void;
     acceptsLateLoginSubmission?: (sourceLoaderId: string) => boolean;
   },
 ) {
@@ -1772,6 +1820,8 @@ async function prepare(
       retiredMainContext = { id, context };
     loginDocuments.delete(id);
     manualDocuments.delete(id);
+    if (context?.frameId === mainFrameId && context.mainLoaderId)
+      config.onLoginContextLost?.(context.mainLoaderId);
   };
   const contextDestroyed = ({ executionContextId }: { executionContextId: number }) => {
     const main = contexts.get(executionContextId)?.frameId === mainFrameId;
@@ -1860,6 +1910,7 @@ async function prepare(
       const submission =
         type === 'login-submit' ||
         type === 'login-navigation' ||
+        type === 'login-async-return' ||
         type === 'login-cancel' ||
         type === 'login-unconfirmed';
       if (!live && !submission) return;
@@ -1905,13 +1956,43 @@ async function prepare(
           return;
         const origin = httpsRequestOrigin(data.url);
         if (!origin || (origin !== sourceOrigin && origin !== loginOrigin)) return;
-        const evidence: LoginSubmission = {
+        const form: LoginForm = {
           sourceLoaderId: context.mainLoaderId,
-          type,
           url: data.url,
           method: data.method,
           number: data.number,
         };
+        if (type === 'login-async-return') {
+          const { destination, dispatchStart, dispatchEnd, returnStart } = data;
+          if (
+            form.method !== 'POST' ||
+            typeof destination !== 'string' ||
+            !httpsRequestOrigin(destination) ||
+            typeof dispatchStart !== 'number' ||
+            typeof dispatchEnd !== 'number' ||
+            typeof returnStart !== 'number' ||
+            !Number.isFinite(dispatchStart) ||
+            !Number.isFinite(dispatchEnd) ||
+            !Number.isFinite(returnStart) ||
+            dispatchStart > dispatchEnd ||
+            dispatchEnd > returnStart ||
+            returnStart - dispatchStart >= navigationDeadline
+          )
+            return;
+          config.onLoginSubmission?.({
+            ...form,
+            type,
+            destination,
+            dispatchStart,
+            dispatchEnd,
+            returnStart,
+          });
+          return;
+        }
+        const evidence: LoginSubmission =
+          type === 'login-submit'
+            ? { ...form, type, edited: data.edited === true }
+            : { ...form, type };
         if (evidence.type === 'login-navigation') handoff = evidence;
         else if (
           handoff?.sourceLoaderId === evidence.sourceLoaderId &&

@@ -134,15 +134,22 @@ const subcases: Record<string, Subcase[]> = {
     ),
     ...branch(['local operation families stay outside the active MCP inventory']),
   ],
-  '6.9': branch([
-    'approved redirect and return via current document',
-    'early confirmation on the agreed login origin',
-    'foreign https redirect',
-    'foreign https redirect after manual login submission',
-    'former login origin after confirmation',
-    'same URL new document during confirmation',
-    'document context disappears during confirmation',
-  ]),
+  '6.9': [
+    ...branch(
+      ['approved fetch return: response-callback', 'approved fetch return: page-timer'],
+      [checkpoint('approved-async-post-finished-and-return-before-confirmation')],
+    ),
+    ...branch([
+      'approved redirect and return via current document',
+      'approved fetch return: same-document',
+      'early confirmation on the agreed login origin',
+      'foreign https redirect',
+      'foreign https redirect after manual login submission',
+      'former login origin after confirmation',
+      'same URL new document during confirmation',
+      'document context disappears during confirmation',
+    ]),
+  ],
   '6.10': branch([
     'confirmation before input',
     'confirmation with password still visible',

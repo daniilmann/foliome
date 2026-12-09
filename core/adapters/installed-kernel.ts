@@ -4,6 +4,7 @@ import type { Socket } from 'node:net';
 import type { CDPSession, Response } from 'playwright-core';
 import type { createPreparationRuntime } from '../main.ts';
 import type { LoginSubmission, prepareDomCollector } from './browser/collect-dom.ts';
+import type { AsyncReturn, LoginExchange } from './browser/login-exchange.ts';
 import type { attachOwnerWindow } from './ui/owner-window.ts';
 const { parseInstalledSourceUrl } =
   require('../domain/installed-config.ts') as typeof import('../domain/installed-config.ts');
@@ -27,6 +28,8 @@ const { createAdmittedChannel } =
 const { startExecutor } = require('./executor/start.ts') as typeof import('./executor/start.ts');
 const { prepareDomCollector: prepare, navigationDeadlineMs } =
   require('./browser/collect-dom.ts') as typeof import('./browser/collect-dom.ts');
+const { loginExchangeStatus } =
+  require('./browser/login-exchange.ts') as typeof import('./browser/login-exchange.ts');
 const { protectSourceNetwork } =
   require('./browser/source-network.ts') as typeof import('./browser/source-network.ts');
 const { allowsSourceDocument, httpsRequestOrigin, parseLoginOrigin } =
@@ -651,6 +654,12 @@ async function createInstalled(options: Options) {
             requestId?: string;
             firstRequest?: { url: string; method: string };
             formRequest?: FormRequest;
+            exchange?: LoginExchange;
+            asyncForm?: boolean;
+            asyncReturn?: AsyncReturn;
+            returnRequest?: { url: string; afterResponse: boolean };
+            startedUrl?: string;
+            documentRequestedAt?: number;
             submission?: FormRequest;
             submissionNumber?: number;
             committed: boolean;
@@ -662,6 +671,7 @@ async function createInstalled(options: Options) {
           };
           let navigation: Navigation | undefined;
           let nextForm: Navigation | undefined;
+          let recentExchange: LoginExchange | undefined;
           let refusedRequestId: string | undefined;
           const noteRefusedOrigin = (requestId: string) => {
             if (closed || generation !== token) return;
@@ -700,6 +710,7 @@ async function createInstalled(options: Options) {
             onLoginDocumentReady: () => {
               if (navigation) transfer(navigation);
             },
+            onLoginContextLost: (loaderId) => loseLoginContext(loaderId),
             acceptsLateLoginSubmission: (sourceLoaderId) =>
               navigation?.from === sourceLoaderId &&
               sourceCurrent() &&
@@ -708,7 +719,7 @@ async function createInstalled(options: Options) {
               (navigation.transferred ||
                 (navigation.deadline !== undefined &&
                   performance.now() < navigation.deadline &&
-                  sameRequest(navigation.formRequest, navigation.firstRequest))),
+                  mayTransfer(navigation))),
           });
           check();
           completeStage(stageStartedAt);
@@ -717,6 +728,7 @@ async function createInstalled(options: Options) {
           const frameId = frameTree.frame.id;
           let currentLoader = frameTree.frame.loaderId;
           let timer: ReturnType<typeof setTimeout> | undefined;
+          let exchangeTimer: ReturnType<typeof setTimeout> | undefined;
           const clearDeadline = () => {
             clearTimeout(timer);
             timer = undefined;
@@ -735,8 +747,14 @@ async function createInstalled(options: Options) {
             if (navigation) rejectEvidence(navigation);
             navigation = undefined;
           };
+          const clearExchange = () => {
+            clearTimeout(exchangeTimer);
+            exchangeTimer = undefined;
+            recentExchange = undefined;
+          };
           clearSourceNavigation = () => {
             discardNavigation();
+            clearExchange();
             nextForm = undefined;
             refusedRequestId = undefined;
           };
@@ -753,12 +771,36 @@ async function createInstalled(options: Options) {
           // After commit the same timer can only end a pending observation.
           const startDeadline = (attempt: Navigation) => {
             if (attempt.deadline !== undefined) return;
-            attempt.deadline = performance.now() + navigationDeadlineMs;
-            timer = setTimeout(() => {
-              if (navigation !== attempt || !sourceCurrent()) return;
-              if (!attempt.committed) sourceLoadFailed(openingFallback ?? 'timeout');
-              else discardNavigation();
-            }, navigationDeadlineMs);
+            const now = performance.now();
+            attempt.deadline = Math.min(
+              now + navigationDeadlineMs,
+              attempt.exchange?.deadline ?? Infinity,
+            );
+            timer = setTimeout(
+              () => {
+                if (navigation !== attempt || !sourceCurrent()) return;
+                if (
+                  !attempt.committed &&
+                  (attempt.loaderId || (!attempt.asyncReturn && !attempt.exchange))
+                )
+                  sourceLoadFailed(openingFallback ?? 'timeout');
+                else discardNavigation();
+              },
+              Math.max(0, attempt.deadline - now),
+            );
+          };
+          const attachExchange = (attempt: Navigation) => {
+            if (
+              recentExchange?.loaderId === attempt.from &&
+              performance.now() < recentExchange.deadline
+            )
+              attempt.exchange = recentExchange;
+            clearExchange();
+            if (attempt.exchange && attempt.deadline !== undefined) {
+              clearDeadline();
+              attempt.deadline = undefined;
+              startDeadline(attempt);
+            }
           };
           const beginNavigation = (loaderId: string): Navigation => {
             if (
@@ -787,6 +829,27 @@ async function createInstalled(options: Options) {
             form: FormRequest | undefined,
             request: Navigation['firstRequest'],
           ) => !!form && form.url === request?.url && form.method === request.method;
+          const asyncCandidate = (attempt: Navigation) =>
+            !!attempt.exchange &&
+            !attempt.exchange.failed &&
+            attempt.asyncForm !== false &&
+            !!attempt.returnRequest &&
+            attempt.from !== attempt.loaderId &&
+            attempt.startedUrl === attempt.returnRequest.url &&
+            attempt.firstRequest?.url === attempt.returnRequest.url &&
+            attempt.firstRequest.method === 'GET';
+          const mayTransfer = (attempt: Navigation) =>
+            sameRequest(attempt.formRequest, attempt.firstRequest) || asyncCandidate(attempt);
+          function loseLoginContext(loaderId: string) {
+            if (recentExchange?.loaderId === loaderId) clearExchange();
+            const attempt = navigation;
+            if (
+              attempt?.exchange &&
+              (loaderId === attempt.loaderId ||
+                (loaderId === attempt.from && !attempt.committed && !asyncCandidate(attempt)))
+            )
+              rejectEvidence(attempt);
+          }
           const matchesSubmission = (attempt: Navigation) => {
             const { submission, firstRequest, formRequest, submissionNumber } = attempt;
             if (
@@ -824,6 +887,28 @@ async function createInstalled(options: Options) {
               performance.now() >= attempt.deadline
             )
               return;
+            const { asyncReturn, exchange, returnRequest, documentRequestedAt } = attempt;
+            if (asyncReturn && exchange && returnRequest && documentRequestedAt !== undefined) {
+              const status = loginExchangeStatus(
+                exchange,
+                asyncReturn,
+                documentRequestedAt,
+                returnRequest.afterResponse,
+              );
+              if (
+                status === 'refused' ||
+                asyncReturn.destination !== returnRequest.url ||
+                (attempt.startedUrl !== undefined && attempt.startedUrl !== returnRequest.url) ||
+                attempt.firstRequest?.url !== returnRequest.url ||
+                attempt.firstRequest.method !== 'GET'
+              )
+                rejectEvidence(attempt);
+              else if (status === 'matched' && asyncCandidate(attempt)) {
+                attempt.confirmed = true;
+                if (attempt.committed) transfer(attempt);
+              }
+              return;
+            }
             const match = matchesSubmission(attempt);
             if (!match) {
               if (attempt.submission && attempt.firstRequest && attempt.formRequest)
@@ -861,7 +946,7 @@ async function createInstalled(options: Options) {
               return;
             localCollector.finishLoginNavigation(loaderId);
             attempt.transferred = true;
-            clearDeadline();
+            if (!attempt.asyncReturn) clearDeadline();
             settleObservation(attempt, true);
             attempt.firstRequest = undefined;
             attempt.formRequest = undefined;
@@ -880,13 +965,14 @@ async function createInstalled(options: Options) {
             return (navigation = newNavigation());
           };
           function observeSubmission(evidence: LoginSubmission) {
-            if (!sourceCurrent() || !manualLogin) return;
+            if (!sourceCurrent() || (!manualLogin && evidence.type !== 'login-cancel')) return;
             const { sourceLoaderId, number } = evidence;
             const matchingSubmission = (attempt: Navigation | undefined) =>
               attempt?.from === sourceLoaderId && attempt.submissionNumber === number;
             if (evidence.type === 'login-cancel') {
               if (matchingSubmission(nextForm)) nextForm = undefined;
               if (navigation && matchingSubmission(navigation)) {
+                if (recentExchange?.loaderId === sourceLoaderId) clearExchange();
                 rejectEvidence(navigation);
                 if (!navigation.deadline || navigation.committed) discardNavigation();
               }
@@ -896,6 +982,33 @@ async function createInstalled(options: Options) {
               if (navigation && matchingSubmission(navigation)) reconcile(navigation);
               return;
             }
+            if (evidence.type === 'login-async-return') {
+              const attempt = navigation;
+              if (
+                !attempt ||
+                attempt.from !== sourceLoaderId ||
+                !attempt.matching ||
+                attempt.asyncForm === false ||
+                attempt.asyncReturn ||
+                (attempt.submissionNumber !== undefined &&
+                  (!matchingSubmission(attempt) || attempt.submission?.url !== evidence.url))
+              )
+                return;
+              attempt.submissionNumber = number;
+              attempt.asyncReturn = evidence;
+              if (!attempt.exchange && recentExchange?.loaderId === sourceLoaderId)
+                attachExchange(attempt);
+              startDeadline(attempt);
+              reconcile(attempt);
+              return;
+            }
+            if (
+              navigation?.asyncReturn &&
+              matchingSubmission(navigation) &&
+              evidence.type === 'login-submit' &&
+              navigation.asyncReturn.url === evidence.url
+            )
+              return;
             const attempt =
               sourceLoaderId === currentLoader ? formAttempt('submissionNumber') : navigation;
             // Delivery from the old document may trail its already matched browser commit.
@@ -905,13 +1018,16 @@ async function createInstalled(options: Options) {
               (sourceLoaderId !== currentLoader &&
                 (!attempt.committed ||
                   attempt.submissionNumber !== undefined ||
-                  !sameRequest(attempt.formRequest, attempt.firstRequest)))
+                  !mayTransfer(attempt)))
             )
               return;
             attempt.submission = { url: evidence.url, method: evidence.method };
             attempt.submissionNumber = number;
             if (evidence.type === 'login-unconfirmed') rejectEvidence(attempt);
-            else reconcile(attempt);
+            else if (evidence.type === 'login-submit') {
+              attempt.asyncForm = evidence.edited;
+              reconcile(attempt);
+            }
           }
           navigationCdp.on('Page.frameRequestedNavigation', (event) => {
             if (event.frameId !== frameId || !sourceCurrent()) return;
@@ -922,6 +1038,35 @@ async function createInstalled(options: Options) {
                   ? 'POST'
                   : undefined;
             const requested = address(event.url);
+            if (
+              manualLogin &&
+              event.reason === 'scriptInitiated' &&
+              event.disposition === 'currentTab' &&
+              requested
+            ) {
+              if (navigation?.returnRequest && !navigation.committed) {
+                rejectEvidence(navigation);
+                clearExchange();
+                return;
+              }
+              if (recentExchange || (navigation?.exchange && !navigation.committed)) {
+                if (!navigation || navigation.committed) {
+                  discardNavigation();
+                  navigation = newNavigation();
+                }
+                const attempt = navigation;
+                if (!attempt.exchange) attachExchange(attempt);
+                attempt.returnRequest = {
+                  url: requested,
+                  afterResponse: attempt.exchange?.responseAt !== undefined,
+                };
+                startDeadline(attempt);
+                reconcile(attempt);
+                return;
+              }
+            }
+            if (navigation?.exchange) rejectEvidence(navigation);
+            clearExchange();
             if (!method || !manualLogin || event.disposition !== 'currentTab' || !requested) {
               nextForm = undefined;
               if (navigation && !navigation.deadline) discardNavigation();
@@ -940,14 +1085,55 @@ async function createInstalled(options: Options) {
             )
               return;
             const attempt = beginNavigation(event.loaderId);
+            if (attempt.startedUrl && attempt.exchange) rejectEvidence(attempt);
+            attempt.startedUrl = address(event.url);
             if (
               event.navigationType !== 'differentDocument' ||
               (attempt.formRequest && attempt.formRequest.url !== address(event.url))
             )
               rejectEvidence(attempt);
+            else reconcile(attempt);
           });
           navigationCdp.on('Network.requestWillBeSent', (event) => {
-            if (event.type !== 'Document' || event.frameId !== frameId || !sourceCurrent()) return;
+            if (event.frameId !== frameId || !sourceCurrent()) return;
+            if (manualLogin && (event.type === 'Fetch' || event.type === 'XHR')) {
+              // Keep one candidate and the preceding POST's time until the form's
+              // isolated observation and the return loader can be matched.
+              const previous = recentExchange;
+              if (
+                navigation?.exchange?.id === event.requestId ||
+                (navigation?.exchange?.loaderId === event.loaderId &&
+                  event.request.method === 'POST')
+              ) {
+                navigation.exchange.failed = true;
+                rejectEvidence(navigation);
+              }
+              if (previous?.id === event.requestId) previous.failed = true;
+              else if (event.loaderId === currentLoader && event.request.method === 'POST') {
+                const requested = address(event.request.url);
+                const origin = httpsRequestOrigin(requested);
+                clearExchange();
+                const exchange: LoginExchange = {
+                  id: event.requestId,
+                  loaderId: event.loaderId,
+                  url: requested,
+                  timestamp: event.timestamp,
+                  wallTime: event.wallTime * 1000,
+                  previousPostAt: previous?.wallTime,
+                  deadline: performance.now() + navigationDeadlineMs,
+                  failed:
+                    !!event.redirectResponse ||
+                    !origin ||
+                    !allowsSourceDocument(origin, url.origin, true, loginPolicy) ||
+                    event.initiator?.type !== 'script' ||
+                    event.hasUserGesture === false,
+                };
+                recentExchange = exchange;
+                exchangeTimer = setTimeout(clearExchange, navigationDeadlineMs);
+              }
+              return;
+            }
+            if (event.type !== 'Document') return;
             const destination = httpsRequestOrigin(event.request.url);
             const allowed =
               destination !== undefined &&
@@ -956,16 +1142,21 @@ async function createInstalled(options: Options) {
               navigation?.loaderId !== event.loaderId &&
               (event.redirectResponse ||
                 (navigation?.loaderId && !navigation.committed && !nextForm))
-            )
+            ) {
+              if (navigation?.exchange) rejectEvidence(navigation);
               return;
+            }
             if (event.loaderId === currentLoader) return;
             const attempt = beginNavigation(event.loaderId);
             if (!attempt.requestId) {
+              if (!attempt.exchange && !attempt.formRequest && event.initiator?.type === 'script')
+                attachExchange(attempt);
               attempt.firstRequest = {
                 url: address(event.request.url),
                 method: event.request.method,
               };
               attempt.requestId = event.requestId;
+              attempt.documentRequestedAt = event.timestamp;
             } else if (attempt.requestId !== event.requestId || !event.redirectResponse) {
               rejectEvidence(attempt);
               return;
@@ -977,12 +1168,14 @@ async function createInstalled(options: Options) {
           navigationCdp.on('Page.documentOpened', ({ frame }) => {
             if (frame.id !== frameId || !sourceCurrent()) return;
             nextForm = undefined;
+            clearExchange();
             if (sourceNavigationPending() && navigation) rejectEvidence(navigation);
             else discardNavigation();
           });
           navigationCdp.on('Page.frameNavigated', ({ frame }) => {
             if (frame.id !== frameId || frame.parentId || !sourceCurrent()) return;
             currentLoader = frame.loaderId;
+            clearExchange();
             nextForm = undefined;
             localCollector.finishLoginNavigation(undefined);
             const attempt = navigation;
@@ -1004,15 +1197,51 @@ async function createInstalled(options: Options) {
             if (origin === url.origin && attempt.matching) {
               if (attempt.confirmed) transfer(attempt);
               else reconcile(attempt);
-              if (
-                attempt.matching &&
-                (attempt.confirmed || sameRequest(attempt.formRequest, attempt.firstRequest))
-              )
-                return;
+              if (attempt.matching && (attempt.confirmed || mayTransfer(attempt))) return;
             }
             discardNavigation();
           });
+          const trackedExchange = (id: string) => {
+            if (navigation?.exchange?.id === id) return navigation.exchange;
+            if (recentExchange?.id === id) return recentExchange;
+          };
+          const updateExchange = (exchange: LoginExchange) => {
+            if (navigation?.exchange !== exchange) return;
+            if (exchange.failed) rejectEvidence(navigation);
+            else reconcile(navigation);
+          };
+          navigationCdp.on('Page.navigatedWithinDocument', (event) => {
+            if (event.frameId !== frameId || !sourceCurrent()) return;
+            clearExchange();
+            if (navigation?.exchange) rejectEvidence(navigation);
+          });
+          navigationCdp.on('Page.frameDetached', (event) => {
+            if (event.frameId !== frameId || !sourceCurrent()) return;
+            clearExchange();
+            if (navigation?.exchange) rejectEvidence(navigation);
+          });
           navigationCdp.on('Network.responseReceived', (event) => {
+            const exchange = sourceCurrent() ? trackedExchange(event.requestId) : undefined;
+            if (exchange) {
+              const { status, fromServiceWorker, fromDiskCache, fromPrefetchCache } =
+                event.response;
+              if (
+                event.loaderId !== exchange.loaderId ||
+                event.frameId !== frameId ||
+                (event.type !== 'Fetch' && event.type !== 'XHR') ||
+                address(event.response.url) !== exchange.url ||
+                exchange.responseAt !== undefined ||
+                !(status >= 200 && status < 300) ||
+                !Number.isFinite(event.timestamp) ||
+                fromServiceWorker ||
+                fromDiskCache ||
+                fromPrefetchCache
+              )
+                exchange.failed = true;
+              else exchange.responseAt = event.timestamp;
+              updateExchange(exchange);
+              return;
+            }
             if (
               navigation?.requestId !== event.requestId ||
               navigation.loaderId !== event.loaderId ||
@@ -1036,7 +1265,25 @@ async function createInstalled(options: Options) {
             trace({ operation: 'source-response', outcome: 'ok', reason });
             if (status >= 400 && status < 600) sourceLoadFailed('http-error');
           });
+          navigationCdp.on('Network.loadingFinished', (event) => {
+            const exchange = sourceCurrent() ? trackedExchange(event.requestId) : undefined;
+            if (!exchange) return;
+            if (
+              exchange.finishedAt !== undefined ||
+              !Number.isFinite(event.timestamp) ||
+              event.timestamp < exchange.timestamp
+            )
+              exchange.failed = true;
+            else exchange.finishedAt = event.timestamp;
+            updateExchange(exchange);
+          });
           navigationCdp.on('Network.loadingFailed', (event) => {
+            const exchange = sourceCurrent() ? trackedExchange(event.requestId) : undefined;
+            if (exchange) {
+              exchange.failed = true;
+              updateExchange(exchange);
+              return;
+            }
             if (
               navigation?.requestId !== event.requestId ||
               event.type !== 'Document' ||
@@ -1063,7 +1310,7 @@ async function createInstalled(options: Options) {
               attempt?.committed &&
               attempt.matching &&
               attempt.loaderId === currentLoader &&
-              (attempt.transferred || sameRequest(attempt.formRequest, attempt.firstRequest))
+              (attempt.transferred || mayTransfer(attempt))
             ) {
               // Only this already committed form can benefit from delayed CDP delivery.
               if (!attempt.transferred) {
@@ -1074,7 +1321,12 @@ async function createInstalled(options: Options) {
                 });
                 if (!matched) return 'login-pending';
               }
-              if (!sourceCurrent() || navigation !== attempt || !attempt.matching)
+              if (
+                !sourceCurrent() ||
+                navigation !== attempt ||
+                !attempt.matching ||
+                (attempt.asyncReturn && performance.now() >= attempt.deadline!)
+              )
                 return 'login-pending';
               expectedLoader = attempt.loaderId;
             }
@@ -1085,7 +1337,8 @@ async function createInstalled(options: Options) {
                 (expectedLoader !== undefined &&
                   (currentLoader !== expectedLoader ||
                     navigation !== attempt ||
-                    !attempt?.matching))
+                    !attempt?.matching ||
+                    (attempt.asyncReturn && performance.now() >= attempt.deadline!)))
               )
                 throw new Error('session-unavailable');
             };
@@ -1134,6 +1387,11 @@ async function createInstalled(options: Options) {
                 },
                 expectedLoader,
               )
+              .then((result) => {
+                if (result === 'finished' && attempt?.asyncReturn && navigation === attempt)
+                  discardNavigation();
+                return result;
+              })
               .catch(() => {
                 if (!closed && generation === token)
                   trace(

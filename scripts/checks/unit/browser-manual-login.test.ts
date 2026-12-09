@@ -54,6 +54,7 @@ class FixtureNode {
 
 class Form extends FixtureNode {
   private readonly controls: Input[];
+  private readonly submitListeners = new Set<(event: object) => void>();
   constructor(controls: Input[], ownerDocument?: object) {
     super(ownerDocument);
     this.controls = controls;
@@ -70,6 +71,18 @@ class Form extends FixtureNode {
   }
   get action() {
     return submitUrl;
+  }
+  addEventListener(_type: string, listener: (event: object) => void) {
+    this.submitListeners.add(listener);
+  }
+  removeEventListener(_type: string, listener: (event: object) => void) {
+    this.submitListeners.delete(listener);
+  }
+  finishDispatch(event: object) {
+    for (const listener of this.submitListeners) {
+      this.submitListeners.delete(listener);
+      listener(event);
+    }
   }
 }
 
@@ -101,6 +114,8 @@ class Button {
 class EditEvent {}
 
 function sourceBrowser() {
+  const timeOrigin = 1_800_000_000_000;
+  let time = 0;
   const cdp = new EventEmitter();
   let frame = { id: 'root', url: 'about:blank', loaderId: 'blank' };
   let contextId = 0;
@@ -135,6 +150,7 @@ function sourceBrowser() {
       HTMLFormElement: Form,
       Node: FixtureNode,
       InputEvent: EditEvent,
+      performance: { timeOrigin, now: () => time },
       URL,
       navigation: {
         addEventListener(_type: string, handler: (event: object) => void) {
@@ -197,6 +213,11 @@ function sourceBrowser() {
           ...init,
         });
         listeners.get(type)?.(dispatched);
+        time += 4;
+        if (type === 'submit' && target instanceof Form) {
+          if (init.preventedByPage) dispatched.defaultPrevented = true;
+          target.finishDispatch(dispatched);
+        }
         dispatched.eventPhase = 0;
         return dispatched;
       },
@@ -326,6 +347,61 @@ function sourceBrowser() {
     commit,
     start,
     request,
+    fetchPost(url = submitUrl, id = 'exchange', options: { lag?: number; loader?: string } = {}) {
+      const wallTime = time + (options.lag ?? -2);
+      cdp.emit('Network.requestWillBeSent', {
+        frameId: frame.id,
+        loaderId: options.loader ?? frame.loaderId,
+        requestId: id,
+        type: 'Fetch',
+        initiator: { type: 'script' },
+        hasUserGesture: true,
+        request: { url, method: 'POST' },
+        timestamp: wallTime / 1000,
+        wallTime: (timeOrigin + wallTime) / 1000,
+      });
+    },
+    fetchResponse(id = 'exchange', status = 200, observedAt = 25) {
+      cdp.emit('Network.responseReceived', {
+        frameId: frame.id,
+        loaderId: 'original',
+        requestId: id,
+        type: 'Fetch',
+        response: { url: submitUrl, status },
+        timestamp: observedAt / 1000,
+      });
+    },
+    fetchFinished(id = 'exchange') {
+      cdp.emit('Network.loadingFinished', { requestId: id, timestamp: 0.028 });
+    },
+    fetchFailed(errorText = 'net::ERR_ABORTED') {
+      cdp.emit('Network.loadingFailed', {
+        requestId: 'exchange',
+        type: 'Fetch',
+        errorText,
+      });
+    },
+    advance(to: number) {
+      time = to;
+    },
+    beginScriptReturn(loaderId = 'returned') {
+      cdp.emit('Page.frameRequestedNavigation', {
+        frameId: frame.id,
+        reason: 'scriptInitiated',
+        url: returnUrl,
+        disposition: 'currentTab',
+      });
+      start(returnUrl, loaderId);
+      cdp.emit('Network.requestWillBeSent', {
+        frameId: frame.id,
+        loaderId,
+        requestId: loaderId,
+        type: 'Document',
+        initiator: { type: 'script' },
+        request: { url: returnUrl, method: 'GET' },
+        timestamp: 0.045,
+      });
+    },
     get source() {
       return source;
     },
@@ -718,4 +794,107 @@ test('подтверждение владельца привязано к сог
     await nextTurn();
     assert.equal(browser.workerStarts(), 0);
   });
+
+  for (const stage of [
+    'complete exchange',
+    'old-world binding after commit',
+    'response marker delivered late',
+    'completion delivered late',
+    'early confirmation',
+    'request after submit dispatch',
+    'different address',
+    'different request ID',
+    'different loader',
+    'duplicate POST',
+    'HTTP failure',
+    'TLS failure',
+    'server response after navigation started',
+    'aborted POST',
+    'aborted return',
+    'expired submit',
+    'competing loader',
+    'old binding after document replacement',
+    'no trusted edit',
+    'no trusted submit action',
+  ] as const) {
+    await t.test(`async form return: ${stage}`, async (t) => {
+      const browser = await installedBrowser(t, createInstalledKernel);
+      const body = await browser.confirmationBody();
+      const hold =
+        stage === 'old-world binding after commit' ||
+        stage === 'old binding after document replacement'
+          ? browser.holdSubmissionBindings()
+          : undefined;
+      const { dispatch, form, navigate } = browser.source;
+      const button = new Button(form);
+      if (stage !== 'no trusted edit') {
+        browser.password.value = 'synthetic';
+        dispatch('input', browser.password);
+      }
+      if (stage !== 'no trusted submit action') dispatch('click', button);
+      dispatch('submit', form, { submitter: button, preventedByPage: true, timeStamp: 0 });
+      browser.fetchPost(stage === 'different address' ? returnUrl : submitUrl, 'exchange', {
+        lag: stage === 'request after submit dispatch' ? 5 : -2,
+        loader: stage === 'different loader' ? 'unrelated' : undefined,
+      });
+      if (stage === 'duplicate POST') browser.fetchPost(submitUrl, 'competing');
+      if (stage !== 'response marker delivered late') {
+        browser.fetchResponse(
+          stage === 'different request ID' ? 'unrelated' : 'exchange',
+          stage === 'HTTP failure' ? 503 : 200,
+          stage === 'server response after navigation started' ? 50 : 25,
+        );
+      }
+      if (stage !== 'completion delivered late') browser.fetchFinished();
+      if (stage === 'aborted POST') browser.fetchFailed();
+      if (stage === 'TLS failure') browser.fetchFailed('net::ERR_CERT_AUTHORITY_INVALID');
+      browser.advance(40);
+      const returned = navigate(undefined, {
+        userInitiated: false,
+        destination: { sameDocument: false, url: returnUrl },
+        timeStamp: stage === 'expired submit' ? 30_000 : 40,
+      });
+      browser.beginScriptReturn();
+      if (stage === 'early confirmation') {
+        const early = await browser.post(body);
+        assert.ok(early);
+        assert.match(early, /Завершите вход в окне источника/);
+        assert.equal(browser.workerStarts(), 0);
+      }
+      if (stage === 'aborted return') returned.abort();
+      if (stage === 'competing loader') browser.beginScriptReturn('competing');
+      browser.commit(returnUrl, stage === 'competing loader' ? 'competing' : 'returned');
+      if (stage === 'old binding after document replacement')
+        browser.commit(returnUrl, 'replacement');
+      const opens = [
+        'complete exchange',
+        'old-world binding after commit',
+        'response marker delivered late',
+        'completion delivered late',
+      ].includes(stage);
+      if (stage === 'early confirmation') {
+        await nextTurn();
+        assert.equal(browser.workerStarts(), 0);
+        return;
+      }
+      const confirmation = browser.post(body);
+      // Allow the confirmation handler to reach the already committed loader before
+      // releasing evidence held by the test. The browser events carry their own clocks.
+      await nextTurn();
+      hold?.();
+      if (stage === 'response marker delivered late') browser.fetchResponse();
+      if (stage === 'completion delivered late') browser.fetchFinished();
+      if (stage === 'different request ID') {
+        assert.equal(browser.workerStarts(), 0);
+        browser.fetchFailed();
+      }
+      const reply = await confirmation;
+      assert.ok(reply);
+      if (opens) assert.doesNotMatch(reply, /Вход завершён, продолжить/);
+      else assert.match(reply, /Завершите вход в окне источника/);
+      await nextTurn();
+      assert.equal(browser.workerStarts(), opens ? 1 : 0);
+      if (opens) assert.equal(await browser.post(body), null);
+    });
+  }
 });

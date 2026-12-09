@@ -14,6 +14,7 @@ const {
   noRaw,
   rawMarker,
   refused,
+  savedSnapshot,
   savedSnapshots,
   signal,
   source,
@@ -89,6 +90,243 @@ test('allows only the agreed https redirects and the current document', matrix, 
       },
     );
   });
+
+  for (const transition of ['response-callback', 'page-timer', 'same-document'] as const) {
+    await t.test(`approved fetch return: ${transition}`, timeout, async (t) => {
+      const crossDocument = transition !== 'same-document';
+      const origin = crossDocument ? loginOrigin : source;
+      const entry = crossDocument ? '/login' : '/overview';
+      const heading = '<h1 id="overview">Account dashboard</h1>';
+      await workerStand(
+        t,
+        {
+          response(request) {
+            if (crossDocument && request.url === `${source}/overview`)
+              return { status: 302, location: `${origin}${entry}` };
+            if (request.url === origin + entry)
+              return {
+                status: 200,
+                html: `${loginForm}<script>
+                  const form = document.querySelector('form');
+                  const go = () => ${
+                    crossDocument
+                      ? `location.assign(${JSON.stringify(source + '/account')})`
+                      : `form.outerHTML = ${JSON.stringify(heading)}`
+                  };
+                  form.addEventListener('submit', event => {
+                    event.preventDefault();
+                    const exchange = fetch(form.action, { method: form.method });
+                    ${
+                      transition === 'page-timer'
+                        ? 'setTimeout(go, 400);'
+                        : 'exchange.then(response => { if (response.ok) go(); });'
+                    }
+                  });
+                </script>`,
+              };
+            if (request.url === `${origin}/finish` && request.method === 'POST')
+              return { status: 200, html: 'accepted' };
+            if (request.url === `${source}/account`) return { status: 200, html: heading };
+          },
+        },
+        async (fixture) => {
+          const client = await fixture.connect();
+          await fixture.open();
+          const page = fixture.sourcePage();
+          const cdp = await page.context().newCDPSession(page);
+          await cdp.send('Page.enable');
+          await cdp.send('Network.enable');
+          const { frameTree } = await cdp.send('Page.getFrameTree');
+          const initial = frameTree.frame;
+          const posts: string[] = [];
+          const success = new Set<string>();
+          const complete = new Set<string>();
+          const commits: string[] = [];
+          let completedBeforeCommit = false;
+          cdp.on('Network.requestWillBeSent', (event) => {
+            if (
+              event.frameId === initial.id &&
+              event.loaderId === initial.loaderId &&
+              event.type === 'Fetch' &&
+              event.request.method === 'POST' &&
+              event.request.url === origin + '/finish'
+            )
+              posts.push(event.requestId);
+          });
+          cdp.on('Network.responseReceived', (event) => {
+            if (posts.includes(event.requestId) && event.response.status === 200)
+              success.add(event.requestId);
+          });
+          cdp.on('Network.loadingFinished', ({ requestId }) => {
+            if (success.has(requestId)) complete.add(requestId);
+          });
+          cdp.on('Page.frameNavigated', ({ frame }) => {
+            if (frame.id === initial.id && frame.url === source + '/account') {
+              completedBeforeCommit = posts.length === 1 && complete.has(posts[0]);
+              commits.push(frame.loaderId);
+            }
+          });
+          await fixture.input();
+          await page.getByRole('button', { name: 'Continue', exact: true }).click();
+          await page.getByRole('heading', { name: 'Account dashboard' }).waitFor();
+          await until(
+            () => complete.size === 1 && (!crossDocument || commits.length === 1),
+            'Chrome reached POST 200, loadingFinished and the expected document',
+          );
+          assert.equal(posts.length, 1);
+          if (crossDocument) {
+            assert.notEqual(commits[0], initial.loaderId);
+            assert.equal(completedBeforeCommit, true);
+            t.diagnostic('checkpoint=approved-async-post-finished-and-return-before-confirmation');
+          } else {
+            assert.equal(
+              (await cdp.send('Page.getFrameTree')).frameTree.frame.loaderId,
+              initial.loaderId,
+            );
+          }
+          refused(await client.call('current_task'), 'session-unavailable');
+          assert.equal(fixture.launches.length, 0);
+          assert.equal(savedSnapshots(fixture.paths.database).length, 0);
+          await fixture.confirm();
+          await until(
+            () => fixture.launches.length === 1,
+            'launch after one current-document confirmation',
+          );
+          content(await client.call('current_task'), 'confirmed task');
+          const snapshot = content(await client.call('snapshot'), 'protected current snapshot');
+          assert.match(snapshot[0].text ?? '', /Account dashboard/);
+          assert.equal(snapshot[1]?.type, 'image');
+          savedSnapshot(fixture.paths.database, snapshot[0].text);
+          assert.equal(
+            await fixture.ownerPage.getByRole('button', { name: confirmLabel }).count(),
+            0,
+          );
+          assert.equal(fixture.launches.length, 1);
+          await cdp.detach();
+        },
+      );
+    });
+  }
+
+  const exchanges = {
+    'HTTP failure': {
+      script: 'fetch(form.action, post).then(go)',
+      posts: ['/finish'],
+      status: 503,
+    },
+    'different action': { script: "fetch('/background', post).then(go)", posts: ['/background'] },
+    'competing requests': {
+      script: 'Promise.all([fetch(form.action, post), fetch(form.action, post)]).then(go)',
+      posts: ['/finish', '/finish'],
+    },
+    'background POST': {
+      script: 'setTimeout(() => fetch(form.action, post).then(go), 50)',
+      posts: ['/finish'],
+    },
+    'timer without an exchange': { script: 'setTimeout(go, 0)', posts: [] },
+    'cancelled POST': {
+      script: `const abort = new AbortController();
+        document.querySelector('#cancel').onclick = () => abort.abort();
+        fetch(form.action, { ...post, signal: abort.signal }).catch(go)`,
+      posts: ['/finish'],
+    },
+    'foreign redirect': { script: 'fetch(form.action, post).then(go)', posts: ['/finish'] },
+    'return asks for another code': {
+      script: 'fetch(form.action, post).then(go)',
+      posts: ['/finish'],
+    },
+    'replacement loader': { script: 'fetch(form.action, post).then(go)', posts: ['/finish'] },
+  };
+  for (const [mode, exchange] of Object.entries(exchanges)) {
+    await t.test(`refused fetch return: ${mode}`, timeout, async (t) => {
+      const foreign = 'https://other.invalid/refused';
+      const account = source + '/account';
+      await workerStand(
+        t,
+        {
+          response(request) {
+            if (request.url === source + '/overview')
+              return { status: 302, location: loginOrigin + '/login' };
+            if (request.url === loginOrigin + '/login')
+              return {
+                status: 200,
+                html: `${loginForm}<button id="cancel">Cancel exchange</button><script>
+                  const form = document.querySelector('form');
+                  const post = { method: 'POST' };
+                  const go = () => location.assign(${JSON.stringify(account)});
+                  form.addEventListener('submit', event => {
+                    event.preventDefault();
+                    ${exchange.script};
+                  });
+                </script>`,
+              };
+            if (
+              request.method === 'POST' &&
+              exchange.posts.some((path) => request.url === loginOrigin + path)
+            )
+              return mode === 'cancelled POST'
+                ? { stall: true }
+                : { status: 'status' in exchange ? exchange.status : 200, html: 'exchange' };
+            if (request.url === account)
+              return mode === 'foreign redirect'
+                ? { status: 302, location: foreign }
+                : {
+                    status: 200,
+                    html:
+                      '<h1 id="account">Returned document</h1>' +
+                      (mode === 'return asks for another code'
+                        ? '<label>Code <input autocomplete="one-time-code"></label>'
+                        : ''),
+                  };
+          },
+        },
+        async (fixture) => {
+          await fixture.open();
+          const page = fixture.sourcePage();
+          const client = await fixture.connect();
+          await fixture.input();
+          const failed =
+            mode === 'cancelled POST'
+              ? page.waitForEvent('requestfailed', {
+                  predicate: (request) => request.url() === loginOrigin + '/finish',
+                })
+              : undefined;
+          void failed?.catch(() => {});
+          await page.getByRole('button', { name: 'Continue', exact: true }).click();
+          if (failed) {
+            await until(
+              () => fixture.requests.some(({ url }) => url === loginOrigin + '/finish'),
+              'POST reached the intercept before cancellation',
+            );
+            await page.getByRole('button', { name: 'Cancel exchange', exact: true }).click();
+            assert.match((await failed).failure()?.errorText ?? '', /ERR_ABORTED/);
+          }
+          if (mode === 'foreign redirect') {
+            await until(
+              () => fixture.requests.some(({ url, accepted }) => url === foreign && !accepted),
+              'return attempted the forbidden redirect',
+            );
+            await fixture.ownerPage.getByText('source-origin-refused', { exact: true }).waitFor();
+          } else {
+            await page.getByRole('heading', { name: 'Returned document' }).waitFor();
+            if (mode === 'replacement loader') await page.reload();
+            await fixture.confirm();
+            await visiblePending(fixture.ownerPage);
+          }
+          assert.deepEqual(
+            fixture.requests
+              .filter(({ method }) => method === 'POST')
+              .map(({ url }) => new URL(url).pathname)
+              .sort(),
+            exchange.posts,
+          );
+          refused(await client.call('current_task'), 'session-unavailable');
+          assert.equal(fixture.launches.length, 0);
+          assert.equal(savedSnapshots(fixture.paths.database).length, 0);
+        },
+      );
+    });
+  }
 
   await t.test('early confirmation on the agreed login origin', timeout, async (t) => {
     await workerStand(
