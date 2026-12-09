@@ -1,0 +1,428 @@
+import type { CDPSession } from 'playwright-core';
+
+const assert: typeof import('node:assert/strict') = require('node:assert/strict');
+const { test }: typeof import('node:test') = require('node:test');
+const { createServer }: typeof import('node:net') = require('node:net');
+const { once }: typeof import('node:events') = require('node:events');
+const {
+  setImmediate: nextTurn,
+}: typeof import('node:timers/promises') = require('node:timers/promises');
+const {
+  bounded,
+  content,
+  loginOrigin,
+  noRaw,
+  rawMarker,
+  refused,
+  savedSnapshots,
+  signal,
+  source,
+  until,
+  workerStand,
+}: typeof import('./support/worker-preparation.ts') = require('./support/worker-preparation.ts');
+
+const timeout = { timeout: 35_000 };
+const matrix = { timeout: 150_000 };
+const pendingLabel = 'Завершите вход в окне источника и продолжите.';
+const confirmLabel = 'Вход завершён, продолжить';
+
+async function visiblePending(owner: import('playwright-core').Page) {
+  await owner.getByText(pendingLabel, { exact: true }).waitFor({ state: 'visible', timeout: 6000 });
+  assert.equal(await owner.getByRole('button', { name: confirmLabel, exact: true }).count(), 1);
+}
+
+test('allows only the agreed https redirects and the current document', matrix, async (t) => {
+  await t.test('approved redirect and return via current document', timeout, async (t) => {
+    await workerStand(
+      t,
+      {
+        response(request) {
+          if (request.url === `${source}/overview`)
+            return { status: 302, location: `${loginOrigin}/login` };
+          if (request.url === `${loginOrigin}/login`)
+            return {
+              status: 200,
+              html: '<form method="post" action="/finish"><label>Password <input type="password" name="password" required></label><button>Continue</button></form>',
+            };
+          if (request.url === `${loginOrigin}/finish` && request.method === 'POST')
+            return { status: 303, location: `${source}/account` };
+          if (request.url === `${source}/account`)
+            return { status: 200, html: '<h1 id="overview">Overview heading</h1>' };
+        },
+      },
+      async (fixture) => {
+        await fixture.open();
+        const page = fixture.sourcePage();
+        assert.ok(
+          page.url() === `${loginOrigin}/login` &&
+            fixture.requests.some(
+              (request) => request.url === `${loginOrigin}/login` && request.accepted,
+            ),
+          'BLOCKED: agreed redirect reached by Chrome',
+        );
+        const client = await fixture.connect();
+        await fixture.input();
+        await fixture.confirm();
+        await visiblePending(fixture.ownerPage);
+        refused(await client.call('snapshot'), 'session-unavailable');
+        assert.equal(fixture.launches.length, 0);
+        await Promise.all([
+          page.waitForURL(`${source}/account`),
+          page.getByRole('button', { name: 'Continue', exact: true }).click(),
+        ]);
+        assert.ok(
+          fixture.requests.some(
+            (request) =>
+              request.url === `${loginOrigin}/finish` &&
+              request.method === 'POST' &&
+              request.accepted,
+          ),
+          'BLOCKED: handoff POST followed by approved return',
+        );
+        refused(await client.call('current_task'), 'session-unavailable');
+        await fixture.confirm();
+        await until(() => fixture.launches.length === 1, 'launch after current returned document');
+        const reply = await client.call('snapshot');
+        const part = content(reply, 'snapshot after agreed return')[0];
+        assert.ok(
+          part.text?.includes('Overview heading') && !part.text.includes(new URL(loginOrigin).host),
+          'published snapshot must come from the returned source document',
+        );
+        noRaw(reply);
+      },
+    );
+  });
+
+  await t.test('foreign https redirect', timeout, async (t) => {
+    const foreign = 'https://other.invalid/refused';
+    await workerStand(
+      t,
+      {
+        response(request) {
+          if (request.url === `${source}/overview`) return { status: 302, location: foreign };
+        },
+      },
+      async (fixture) => {
+        await fixture.open();
+        assert.ok(
+          fixture.requests.some((request) => request.url === foreign && !request.accepted),
+          'BLOCKED: guarded redirect hop reached',
+        );
+        const client = await fixture.connect();
+        refused(await client.call('snapshot'), 'session-unavailable');
+        assert.equal(fixture.launches.length, 0);
+        assert.equal(savedSnapshots(fixture.paths.database).length, 0);
+        const body = await fixture.ownerPage.locator('body').innerText();
+        assert.ok(
+          body.includes('session-unavailable') && !body.includes(foreign),
+          'trusted window must show only a safe refusal',
+        );
+      },
+    );
+  });
+
+  for (const stage of [
+    'same URL new document during confirmation',
+    'document context disappears during confirmation',
+  ] as const) {
+    await t.test(stage, timeout, async (t) => {
+      const entered = signal<CDPSession>();
+      const release = signal<void>();
+      let armed = false;
+      await workerStand(
+        t,
+        {
+          document(cdp) {
+            const send = cdp.send.bind(cdp);
+            cdp.send = (async (
+              method: Parameters<CDPSession['send']>[0],
+              params?: Parameters<CDPSession['send']>[1],
+            ) => {
+              if (armed && method === 'DOMSnapshot.captureSnapshot') {
+                armed = false;
+                entered.resolve(cdp);
+                await release.promise;
+              }
+              return send(method, params);
+            }) as CDPSession['send'];
+          },
+        },
+        async (fixture) => {
+          await fixture.open();
+          await fixture.finishInput();
+          const page = fixture.sourcePage();
+          const originalUrl = page.url();
+          const client = await fixture.connect();
+          armed = true;
+          const confirmation = fixture.refusedConfirmation();
+          void confirmation.catch(() => {});
+          try {
+            const cdp = await bounded(
+              entered.promise,
+              'confirmation reached current document snapshot check',
+            );
+            if (stage === 'same URL new document during confirmation') {
+              const previousNavigations = fixture.requests.length;
+              await page.reload();
+              assert.ok(
+                page.url() === originalUrl &&
+                  fixture.requests
+                    .slice(previousNavigations)
+                    .some((request) => request.accepted && request.url === originalUrl),
+                'new committed load must preserve URL',
+              );
+            } else await cdp.detach();
+          } finally {
+            armed = false;
+            release.resolve();
+          }
+          await confirmation;
+          refused(await client.call('current_task'), 'session-unavailable');
+          assert.equal(fixture.launches.length, 0);
+          assert.equal(savedSnapshots(fixture.paths.database).length, 0);
+          await until(
+            async () =>
+              /login-(snapshot-check|document-check|observation-failed)|source-(frame-changed|session-closed)/.test(
+                await fixture.ownerPage.locator('body').innerText(),
+              ),
+            'safe current-document refusal in owner window',
+          );
+        },
+      );
+    });
+  }
+});
+
+test(
+  'keeps the gate closed for repeated password or code and early confirmation',
+  matrix,
+  async (t) => {
+    for (const stage of [
+      'confirmation before input',
+      'confirmation with password still visible',
+      'password requested again',
+      'one-time code requested again',
+    ] as const) {
+      await t.test(stage, timeout, async (t) => {
+        await workerStand(t, {}, async (fixture) => {
+          await fixture.open();
+          const sourcePage = fixture.sourcePage();
+          const client = await fixture.connect();
+          if (stage === 'confirmation with password still visible') {
+            await fixture.input();
+            assert.ok(
+              (await sourcePage.getByLabel('Password', { exact: true }).inputValue()) === rawMarker,
+              'BLOCKED: current input occurred',
+            );
+          }
+          if (stage === 'password requested again' || stage === 'one-time code requested again') {
+            await fixture.finishInput();
+            const code = stage === 'one-time code requested again';
+            await sourcePage.locator('body').evaluate((body, oneTime) => {
+              const input = document.createElement('input');
+              input.type = oneTime ? 'text' : 'password';
+              input.autocomplete = oneTime ? 'one-time-code' : 'current-password';
+              input.setAttribute('aria-label', 'Second challenge');
+              body.append(input);
+            }, code);
+            await sourcePage.getByLabel('Second challenge').waitFor({ state: 'visible' });
+          }
+          await fixture.confirm();
+          await visiblePending(fixture.ownerPage);
+          refused(await client.call('current_task'), 'session-unavailable');
+          refused(await client.call('snapshot'), 'session-unavailable');
+          assert.ok(
+            !sourcePage.isClosed() && fixture.launches.length === 0,
+            'pending confirmation must keep the original window and gate',
+          );
+          assert.equal(savedSnapshots(fixture.paths.database).length, 0);
+        });
+      });
+    }
+  },
+);
+
+test(
+  'reports bounded navigation http and tls failures without opening admission',
+  matrix,
+  async (t) => {
+    for (const stage of ['navigation deadline', 'HTTP 503', 'TLS handshake error'] as const) {
+      await t.test(stage, timeout, async (t) => {
+        const stalled = signal<void>();
+        let tlsAttempt = false;
+        let url = `${source}/overview`;
+        if (stage === 'TLS handshake error') {
+          const server = createServer((socket) => {
+            socket.on('error', () => {});
+            socket.once('data', (bytes) => {
+              tlsAttempt ||= bytes[0] === 0x16 && bytes[1] === 0x03;
+              socket.end(Buffer.from([0x15, 0x03, 0x03, 0, 2, 2, 40]));
+            });
+          });
+          server.listen(0, '127.0.0.1');
+          await once(server, 'listening');
+          t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
+          const address = server.address();
+          assert.ok(address && typeof address !== 'string');
+          url = `https://127.0.0.1:${address.port}/overview`;
+        }
+        try {
+          await workerStand(
+            t,
+            {
+              sourceUrl: url,
+              navigationTimeout: 2000,
+              transport:
+                stage === 'HTTP 503'
+                  ? 'playwright'
+                  : stage === 'TLS handshake error'
+                    ? 'loopback'
+                    : undefined,
+              response(request) {
+                if (request.url !== url) return;
+                if (stage === 'navigation deadline') return { wait: stalled.promise };
+                if (stage === 'HTTP 503') return { status: 503, html: '<h1>Unavailable</h1>' };
+              },
+            },
+            async (fixture) => {
+              await fixture.debug();
+              const start = performance.now();
+              await fixture.open();
+              const duration = performance.now() - start;
+              assert.ok(
+                fixture.requests.some((request) => request.url === url && request.accepted),
+                'BLOCKED: requested navigation reached browser transport',
+              );
+              if (stage === 'TLS handshake error') {
+                assert.ok(tlsAttempt, 'BLOCKED: loopback did not receive a TLS ClientHello');
+                assert.ok(
+                  fixture.navigationFailures.some((code) => /ERR_SSL|ERR_TLS|^tls$/.test(code)),
+                  'BLOCKED: Chromium did not record the TLS handshake error',
+                );
+              }
+              if (stage === 'navigation deadline') {
+                assert.ok(
+                  duration >= 1800 && duration < 7500,
+                  'held navigation must terminate within its deadline and teardown budget',
+                );
+              }
+              if (stage === 'HTTP 503') {
+                assert.ok(
+                  fixture.navigationStatuses.includes(503),
+                  'BLOCKED: Chromium committed the HTTP failure response',
+                );
+              }
+              t.diagnostic('checkpoint=specified-browser-navigation-failure');
+              const code =
+                stage === 'navigation deadline'
+                  ? 'source-navigation-timeout'
+                  : stage === 'HTTP 503'
+                    ? 'source-http-error'
+                    : 'source-tls-error';
+              const client = await fixture.connect();
+              refused(await client.call('current_task'), 'session-unavailable');
+              assert.equal(fixture.launches.length, 0);
+              assert.equal(savedSnapshots(fixture.paths.database).length, 0);
+              const body = await fixture.ownerPage.locator('body').innerText();
+              assert.ok(
+                body.includes(code) && !body.includes(url),
+                'owner must see a distinct bounded safe navigation failure',
+              );
+              assert.equal(
+                await fixture.ownerPage
+                  .getByRole('button', { name: confirmLabel, exact: true })
+                  .count(),
+                0,
+              );
+            },
+          );
+        } finally {
+          stalled.resolve();
+        }
+      });
+    }
+  },
+);
+
+test('accepts one confirmation only after current manual input', matrix, async (t) => {
+  await t.test(
+    'manual navigation, page message, missing form and timer without input',
+    timeout,
+    async (t) => {
+      await workerStand(
+        t,
+        {
+          response(request) {
+            if (request.url === `${source}/next`)
+              return { status: 200, html: '<h1>Overview heading</h1>' };
+          },
+        },
+        async (fixture) => {
+          const client = await fixture.connect();
+          refused(await client.call('current_task'), 'session-unavailable');
+          await fixture.open();
+          const page = fixture.sourcePage();
+          await Promise.all([
+            page.waitForURL(`${source}/next`),
+            page.getByRole('link', { name: 'Next page' }).click(),
+          ]);
+          assert.equal(await page.locator('form').count(), 0);
+          await bounded(
+            page.evaluate(async () => {
+              const message = new Promise<void>((resolve) => {
+                addEventListener(
+                  'message',
+                  (event) => {
+                    if (event.source === window && event.data?.type === 'login-complete') resolve();
+                  },
+                  { once: true },
+                );
+                window.postMessage({ type: 'login-complete' }, '*');
+              });
+              await Promise.all([message, new Promise<void>((resolve) => setTimeout(resolve, 0))]);
+            }),
+            'page message and timer in the current document',
+          );
+          t.diagnostic('checkpoint=manual-navigation-message-and-timer');
+          await nextTurn();
+          refused(
+            await client.call('readText', { snapshotNumber: 1, nodeNumber: 1 }),
+            'session-unavailable',
+          );
+          await fixture.confirm();
+          await visiblePending(fixture.ownerPage);
+          assert.equal(fixture.launches.length, 0);
+        },
+      );
+    },
+  );
+
+  await t.test('one trusted confirmation of current manual input', timeout, async (t) => {
+    await workerStand(t, {}, async (fixture) => {
+      await fixture.open();
+      const client = await fixture.connect();
+      await fixture.finishInput();
+      refused(await client.call('snapshot'), 'session-unavailable');
+      assert.equal(fixture.launches.length, 0);
+      await fixture.confirm();
+      await until(
+        () => fixture.launches.length === 1,
+        'exactly one worker launch after confirmation',
+      );
+      content(await client.call('current_task'), 'first task after confirmation');
+      const parts = content(
+        await client.call('snapshot'),
+        'first protected snapshot after confirmation',
+      );
+      assert.ok(
+        parts[0]?.text?.includes('[секрет]') && parts[1]?.type === 'image',
+        'protected snapshot starts after one owner gesture',
+      );
+      assert.equal(
+        await fixture.ownerPage.getByRole('button', { name: confirmLabel, exact: true }).count(),
+        0,
+      );
+      assert.equal(fixture.launches.length, 1);
+    });
+  });
+});

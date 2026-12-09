@@ -39,6 +39,93 @@ function deferred() {
   return { promise, resolve };
 }
 
+export type ToolReply = {
+  id?: string | number;
+  jsonrpc?: string;
+  result?: {
+    content?: { type: string; text?: string; data?: string; mimeType?: string }[];
+    isError?: boolean;
+    protocolVersion?: string;
+    tools?: { name: string }[];
+  };
+  error?: { code: number };
+};
+type Reply = ToolReply;
+
+async function connectMcp(path: string, onReceipt?: (message: Reply) => void) {
+  const socket: import('node:net').Socket = net.createConnection(path);
+  socket.on('error', () => {});
+  let buffer = '';
+  let id = 0;
+  let closed = false;
+  const pending = new Map<number, (message?: Reply) => void>();
+  socket.once('close', () => {
+    closed = true;
+    for (const finish of pending.values()) finish();
+  });
+  socket.setEncoding('utf8');
+  socket.on('data', (chunk: string) => {
+    buffer += chunk;
+    let end: number;
+    while ((end = buffer.indexOf('\n')) >= 0) {
+      const line = buffer.slice(0, end);
+      buffer = buffer.slice(end + 1);
+      try {
+        const message = JSON.parse(line) as Reply;
+        if (typeof message.id === 'number') pending.get(message.id)?.(message);
+      } catch {
+        socket.destroy();
+      }
+    }
+  });
+  function request(method: string, params: object = {}) {
+    const requestId = ++id;
+    const response = new Promise<Reply>((resolve, reject) => {
+      if (closed) return reject(new Error('channel closed before receipt'));
+      const timer = setTimeout(() => {
+        pending.delete(requestId);
+        reject(new Error('BLOCKED: channel receipt deadline'));
+      }, 8000);
+      pending.set(requestId, (message) => {
+        clearTimeout(timer);
+        pending.delete(requestId);
+        if (message) {
+          onReceipt?.(message);
+          resolve(message);
+        } else reject(new Error('channel closed before receipt'));
+      });
+      socket.write(`${JSON.stringify({ jsonrpc: '2.0', id: requestId, method, params })}\n`);
+    });
+    return { requestId, response };
+  }
+  try {
+    await once(socket, 'connect');
+    const initialized = await request('initialize', {
+      protocolVersion: '2025-11-25',
+      capabilities: {},
+      clientInfo: { name: 'synthetic', version: '1' },
+    }).response;
+    if (initialized.result?.protocolVersion !== '2025-11-25')
+      throw new Error('BLOCKED: MCP initialize');
+    socket.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' })}\n`);
+    const start = (name: string, args: object = {}, metadata?: object) =>
+      request('tools/call', { name, arguments: args, ...(metadata && { _meta: metadata }) });
+    return {
+      socket,
+      request,
+      start,
+      call: (...args: Parameters<typeof start>) => start(...args).response,
+      close: () => socket.destroy(),
+    };
+  } catch (error) {
+    socket.destroy();
+    throw error;
+  }
+}
+
+export declare const connectPreparationMcp: typeof connectMcp;
+exports.connectPreparationMcp = connectMcp;
+
 async function runStand(run: (f: any) => Promise<void>) {
   // Runtime is the missing composition under test, not a fixture implementation.
   const { createPreparationRuntime } = require('../../../core/main.ts');
@@ -188,37 +275,9 @@ async function runStand(run: (f: any) => Promise<void>) {
     server.listen(path);
     await once(server, 'listening');
     async function connect() {
-      const socket = net.createConnection(path);
-      clients.push(socket);
-      await once(socket, 'connect');
-      let buffer = '';
-      let id = 0;
-      const pending = new Map<number, (value: any) => void>();
-      socket.on('data', (chunk: Buffer) => {
-        buffer += chunk.toString('utf8');
-        let end: number;
-        while ((end = buffer.indexOf('\n')) >= 0) {
-          const message = JSON.parse(buffer.slice(0, end));
-          buffer = buffer.slice(end + 1);
-          pending.get(message.id)?.(message);
-          pending.delete(message.id);
-        }
-      });
-      const call = (method: string, params: object) =>
-        new Promise<any>((resolve) => {
-          const requestId = ++id;
-          pending.set(requestId, resolve);
-          socket.write(`${JSON.stringify({ jsonrpc: '2.0', id: requestId, method, params })}\n`);
-        });
-      await call('initialize', {
-        protocolVersion: '2025-11-25',
-        capabilities: {},
-        clientInfo: { name: 'synthetic', version: '1' },
-      });
-      socket.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' })}\n`);
-      return {
-        call: (name: string, args: object = {}) => call('tools/call', { name, arguments: args }),
-      };
+      const client = await connectMcp(path);
+      clients.push(client.socket);
+      return client;
     }
     async function login() {
       const password = sourcePage.locator(

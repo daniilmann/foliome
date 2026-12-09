@@ -1,0 +1,587 @@
+import type { AddressInfo } from 'node:net';
+import type { TestContext } from 'node:test';
+import type { Wire } from './worker-preparation.ts';
+
+const assert: typeof import('node:assert/strict') = require('node:assert/strict');
+const { createHash }: typeof import('node:crypto') = require('node:crypto');
+const { execFileSync, spawn }: typeof import('node:child_process') = require('node:child_process');
+const { once }: typeof import('node:events') = require('node:events');
+const { createReadStream }: typeof import('node:fs') = require('node:fs');
+const {
+  lstat,
+  mkdir,
+  mkdtemp,
+  readFile,
+  realpath,
+  rm,
+  writeFile,
+  chmod,
+  copyFile,
+}: typeof import('node:fs/promises') = require('node:fs/promises');
+const { createServer }: typeof import('node:http') = require('node:http');
+const { tmpdir }: typeof import('node:os') = require('node:os');
+const { isAbsolute, join, resolve }: typeof import('node:path') = require('node:path');
+const {
+  bounded,
+  content,
+  json,
+  noRaw,
+  protectedResult,
+  select,
+}: typeof import('./worker-preparation.ts') = require('./worker-preparation.ts');
+
+type Tree = { tree: string; sha: string };
+type Inputs = { current: Tree; previous: Tree; nodeArchive: string; codexArchive: string };
+const root = '/Library/Application Support/Foliome';
+const fixtureOwner = '/fixture/owner';
+const fixtureAgent = '/fixture/agent';
+const cleanEnv = { PATH: '/usr/bin:/bin:/usr/sbin:/sbin' };
+
+function runFile(command: string, args: string[], cwd?: string) {
+  try {
+    return execFileSync(command, args, {
+      cwd,
+      env: cwd ? { ...cleanEnv, HOME: cwd, CODEX_HOME: cwd } : cleanEnv,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      timeout: 15000,
+    });
+  } catch {
+    assert.fail('BLOCKED: archive, tree, or planned executable verification failed');
+  }
+}
+
+async function fixtures(): Promise<Inputs | undefined> {
+  const config = process.env.FOLIOME_WORKER_FIXTURES;
+  if (!config) {
+    assert.ok(
+      process.env.FOLIOME_REQUIRE_NATIVE_WORKER !== '1',
+      'BLOCKED: native worker fixture file absent',
+    );
+    return;
+  }
+  assert.ok(isAbsolute(config), 'BLOCKED: native fixture file must be absolute');
+  const paths = json<Inputs>(
+    await readFile(config, 'utf8').catch(() => undefined),
+    'native fixture file',
+  );
+  assert.ok(
+    process.platform === 'darwin' && process.arch === 'arm64',
+    'BLOCKED: native macOS ARM64 required',
+  );
+  for (const tree of [paths?.current, paths?.previous]) {
+    assert.ok(
+      typeof tree?.tree === 'string' && isAbsolute(tree.tree) && /^[a-f0-9]{40}$/.test(tree.sha),
+      'BLOCKED: absolute Git tree and exact SHA required',
+    );
+    assert.ok(
+      runFile('/usr/bin/git', ['rev-parse', '--verify', tree.sha + '^{commit}'], tree.tree)
+        .toString()
+        .trim() === tree.sha,
+      'BLOCKED: exact commit absent',
+    );
+  }
+  assert.ok(
+    paths.current.sha !== paths.previous.sha,
+    'BLOCKED: independent prior and candidate SHAs required',
+  );
+  const here = await realpath(resolve(__dirname, '../../..'));
+  assert.ok(
+    (await realpath(paths.current.tree)) === here &&
+      runFile('/usr/bin/git', ['rev-parse', 'HEAD'], here).toString().trim() ===
+        paths.current.sha &&
+      runFile(
+        '/usr/bin/git',
+        ['diff', '--name-only', paths.current.sha, '--', 'core', 'base', 'release'],
+        here,
+      ).length === 0,
+    'BLOCKED: candidate runtime tree must match the pinned candidate SHA',
+  );
+  for (const archive of [paths.nodeArchive, paths.codexArchive]) {
+    assert.ok(
+      typeof archive === 'string' && isAbsolute(archive),
+      'BLOCKED: explicit absolute archive path required',
+    );
+  }
+  return paths;
+}
+
+type Artifact = { version: string; sha256: string };
+type Manifest = { node: Artifact; codex: Artifact };
+function blob(tree: Tree, name: string) {
+  return runFile('/usr/bin/git', ['show', `${tree.sha}:${name}`], tree.tree);
+}
+
+async function verifyArchive(file: string, staged: string, expected: Artifact, cap: number) {
+  const stat = await lstat(file).catch(() => undefined);
+  assert.ok(
+    stat &&
+      stat.isFile() &&
+      stat.size > 0 &&
+      stat.size <= cap &&
+      /^[a-f0-9]{64}$/.test(expected.sha256),
+    'BLOCKED: pinned archive absent or outside bounds',
+  );
+  await copyFile(file, staged);
+  const copied = await lstat(staged);
+  assert.ok(
+    copied.isFile() && copied.size === stat.size,
+    'BLOCKED: archive changed during staging',
+  );
+  const hash = createHash('sha256');
+  for await (const chunk of createReadStream(staged)) hash.update(chunk);
+  assert.ok(
+    hash.digest('hex') === expected.sha256,
+    'BLOCKED: archive digest disagrees with the verified tree',
+  );
+}
+
+function key(byte: number) {
+  return (
+    'ssh-ed25519 ' +
+    Buffer.concat([
+      Buffer.from('0000000b7373682d6564323535313900000020', 'hex'),
+      Buffer.alloc(32, byte),
+    ]).toString('base64')
+  );
+}
+
+function plannedFile(
+  files: { path: string; content: string; uid: number; gid: number; mode: number }[],
+  name: string,
+) {
+  const matching = files.filter((file) => file.path === `${root}/executor/root/${name}`);
+  assert.ok(
+    matching.length === 1 &&
+      matching[0].uid === 0 &&
+      matching[0].gid === 0 &&
+      matching[0].mode === 0o755,
+    'BLOCKED: protected planned executable',
+  );
+  return matching[0].content;
+}
+
+async function plannedWorker(t: TestContext, paths: Inputs, prior: boolean) {
+  const tree = prior ? paths.previous : paths.current;
+  const manifest = json<Manifest>(
+    blob(tree, 'release/manifest.json').toString(),
+    'tree release manifest',
+  );
+  assert.ok(
+    /^26\.13\.\d+$/.test(manifest.node.version) && /^\d+\.\d+\.\d+$/.test(manifest.codex.version),
+    'BLOCKED: invalid runtime manifest',
+  );
+  const dir = await realpath(await mkdtemp(join(tmpdir(), 'archive-worker-')));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const nodeArchive = join(dir, 'node.tar.gz');
+  const codexArchive = join(dir, 'codex.tar.gz');
+  await Promise.all([
+    verifyArchive(paths.nodeArchive, nodeArchive, manifest.node, 128 * 1024 * 1024),
+    verifyArchive(paths.codexArchive, codexArchive, manifest.codex, 256 * 1024 * 1024),
+  ]);
+  assert.ok(!dir.includes("'"), 'BLOCKED: fixture directory is not a shell literal');
+  const nodeMember = `node-v${manifest.node.version}-darwin-arm64/bin/node`;
+  const codexMember = 'codex-aarch64-apple-darwin';
+  const members = [
+    [nodeArchive, nodeMember, 2],
+    [codexArchive, codexMember, 0],
+  ] as const;
+  for (const [file, member, strip] of members) {
+    const listed = runFile('/usr/bin/tar', ['-tzf', file]).toString().split('\n');
+    assert.equal(
+      listed.filter((entry) => entry === member).length,
+      1,
+      'BLOCKED: archive member identity',
+    );
+    // Keep extracted bytes off stdout/stderr and below the archive's published limits.
+    runFile('/usr/bin/tar', ['-xzf', file, '-C', dir, '--strip-components', String(strip), member]);
+  }
+  const node = join(dir, 'node');
+  const codex = join(dir, codexMember);
+  for (const binary of [node, codex]) {
+    const stat = await lstat(binary);
+    assert.ok(
+      stat.isFile() && stat.nlink === 1 && stat.size > 0 && stat.size <= 512 * 1024 * 1024,
+      'BLOCKED: extracted executable bounds',
+    );
+    await chmod(binary, 0o700);
+    runFile('/usr/bin/codesign', ['--verify', '--strict', binary]);
+  }
+  assert.ok(
+    runFile(node, ['--version'], dir).toString().trim() === 'v' + manifest.node.version,
+    'BLOCKED: wrong archived Node version',
+  );
+  assert.ok(
+    runFile(codex, ['--version'], dir).toString().trim() === 'codex-cli ' + manifest.codex.version,
+    'BLOCKED: wrong archived Codex version',
+  );
+  const planner = join(dir, 'planner.cjs');
+  await writeFile(planner, blob(tree, 'base/system-install-layout.js'), { mode: 0o600 });
+  const input = {
+    sha: tree.sha,
+    owner: { uid: 501, home: fixtureOwner },
+    agent: { uid: 503, name: 'executor', home: fixtureAgent },
+    keys: { owner: key(1), launch: key(2), host: key(3), dev: key(4) },
+    runtime: { node: manifest.node.version, codex: manifest.codex.version },
+  };
+  const result = json<{ ok: boolean; plan?: { files: Parameters<typeof plannedFile>[0] } }>(
+    runFile(
+      node,
+      [
+        '-e',
+        'process.stdout.write(JSON.stringify(require(process.argv[1]).planInstalledSystemInstall(JSON.parse(process.argv[2]))))',
+        planner,
+        JSON.stringify(input),
+      ],
+      dir,
+    ).toString(),
+    'plan generated by archived runtime',
+  );
+  assert.ok(
+    result.ok && Array.isArray(result.plan?.files),
+    'BLOCKED: exact tree planner did not produce an install plan',
+  );
+  return {
+    dir,
+    codex,
+    tree,
+    worker: plannedFile(result.plan.files, 'launch'),
+    client: plannedFile(result.plan.files, 'channel-client'),
+  };
+}
+
+type Segment = {
+  type: string;
+  name?: string;
+  namespace?: string;
+  tools?: Segment[];
+  call_id?: string;
+  output?: unknown;
+};
+type Body = { model?: string; tools?: Segment[]; input?: Segment[] };
+type Shape = 'tools' | 'additional_tools' | 'legacy';
+const names = ['current_task', 'snapshot', 'readText'] as const;
+
+function inventory(body: Body) {
+  const flatten = (tool: Segment): Segment[] =>
+    tool.type === 'namespace'
+      ? (tool.tools ?? []).map((entry) => ({ ...entry, namespace: tool.name }))
+      : [tool];
+  const top = (body.tools ?? []).flatMap(flatten);
+  const added = (body.input ?? [])
+    .filter((item) => item.type === 'additional_tools')
+    .flatMap((item) => (item.tools ?? []).flatMap(flatten));
+  return { top, added, all: [...top, ...added] };
+}
+
+function comesFromFoliome(tool: Segment, name: string) {
+  return (
+    (['mcp__foliome', 'foliome'].includes(tool.namespace ?? '') && tool.name === name) ||
+    tool.name === `mcp__foliome__${name}`
+  );
+}
+
+function strings(value: unknown): string[] {
+  if (typeof value === 'string') {
+    if (/^\s*[\[{]/.test(value)) {
+      try {
+        return [value, ...strings(JSON.parse(value))];
+      } catch {
+        /* ordinary text */
+      }
+    }
+    return [value];
+  }
+  if (value && typeof value === 'object') return Object.values(value).flatMap(strings);
+  return [];
+}
+
+function responses(shape: Shape, observed: Wire[]) {
+  const receipts: { wire: Wire }[] = [];
+  let selected: { id: string; name?: string; search?: true } | undefined;
+  let emits = 0;
+  let sawShape = false;
+  let legacyFailure = false;
+  let hostSelected = false;
+  let fault = '';
+  let requests = 0;
+  const catalog: Segment[] = [];
+  const server = createServer(async (req, res) => {
+    let stage = 'local Responses request shape';
+    try {
+      assert.ok(req.method === 'POST' && req.url === '/responses');
+      let raw = '';
+      for await (const chunk of req) {
+        raw += chunk.toString();
+        assert.ok(raw.length <= 8 * 1024 * 1024);
+      }
+      const body = JSON.parse(raw) as Body;
+      noRaw(body);
+      assert.ok(
+        typeof body.model === 'string' && body.model.length > 0 && Array.isArray(body.input),
+      );
+      requests++;
+      assert.ok(requests <= 9);
+      const { all, top, added } = inventory(body);
+      catalog.push(...all);
+      const branch = shape === 'tools' ? top : added;
+      if (branch.some((tool) => names.some((name) => comesFromFoliome(tool, name))))
+        sawShape = true;
+      if (selected) {
+        stage = 'matching HTTP function output for prior call';
+        const output = body.input.find(
+          (item) =>
+            item.call_id === selected?.id &&
+            ['function_call_output', 'custom_tool_call_output', 'tool_search_output'].includes(
+              item.type,
+            ),
+        );
+        assert.ok((output && output.output !== undefined) || (selected.search && output));
+        if (shape === 'legacy') {
+          stage = 'Code Mode host failure returned to provider';
+          const report = JSON.stringify(output);
+          const signatures = {
+            'missing executable': /host executable (?:was )?not found/i,
+            'missing Code Mode host':
+              /code.?mode[ _-]host.{0,160}(?:not found|unavailable|missing|no such file|could not (?:find|locate))|(?:not found|unavailable|missing).{0,160}code.?mode[ _-]host/i,
+          };
+          legacyFailure = Object.values(signatures).some((pattern) => pattern.test(report));
+          assert.ok(legacyFailure);
+        } else if (selected.name) {
+          stage = 'HTTP call identifier tied to MCP request and reply';
+          const correlated = observed.filter(
+            ({ request }) =>
+              request.method === 'tools/call' &&
+              request.params?.name === selected?.name &&
+              (request.params?._meta as { callId?: string } | undefined)?.callId === selected?.id,
+          );
+          assert.ok(correlated.length === 1);
+          const wire = correlated[0];
+          assert.ok(wire.reply?.id !== undefined && wire.reply.id === wire.request.id);
+          const parts = content(wire.reply, 'successful MCP response before receipt');
+          stage = 'provider received protected MCP content';
+          const received = strings(output?.output);
+          assert.ok(
+            parts.every((part) =>
+              part.type === 'image'
+                ? received.some((value) => part.data && value.endsWith(part.data))
+                : part.text !== undefined && received.includes(part.text),
+            ),
+          );
+          receipts.push({ wire });
+        }
+      }
+      let item: Record<string, unknown>;
+      const callId = `fixture_call_${++emits}`;
+      if (shape === 'legacy' && !hostSelected) {
+        stage = 'stock Code Mode exec declaration before host failure';
+        const host = all.find((tool) => tool.name === 'exec' && tool.type === 'custom');
+        assert.ok(host);
+        hostSelected = true;
+        selected = { id: callId };
+        item = {
+          type: 'custom_tool_call',
+          call_id: callId,
+          name: host.name,
+          namespace: host.namespace,
+          input:
+            'const result=await tools.mcp__foliome__current_task({}); text(result.content[0].text);',
+        };
+      } else if (shape !== 'legacy' && receipts.length < names.length) {
+        const name = names[receipts.length];
+        stage = 'real inventory for next direct Foliome tool';
+        const actual =
+          all.find((tool) => comesFromFoliome(tool, name)) ??
+          catalog.find((tool) => comesFromFoliome(tool, name));
+        if (!actual) {
+          const lookup = all.find((tool) => tool.type === 'tool_search');
+          assert.ok(lookup && !selected?.search);
+          selected = { id: callId, search: true };
+          item = {
+            type: 'tool_search_call',
+            call_id: callId,
+            execution: 'client',
+            arguments: JSON.stringify({ query: name + ' on foliome', limit: 3 }),
+          };
+        } else {
+          selected = { id: callId, name };
+          const args =
+            name === 'readText' ? select(receipts[1].wire.reply?.result?.content?.[0]?.text) : {};
+          item = {
+            type: 'function_call',
+            call_id: callId,
+            name: actual.name,
+            namespace: actual.namespace,
+            arguments: JSON.stringify(args),
+          };
+        }
+      } else {
+        selected = undefined;
+        item = {
+          type: 'message',
+          role: 'assistant',
+          id: 'fixture_message',
+          content: [{ type: 'output_text', text: 'Complete' }],
+        };
+      }
+      const id = `fixture_response_${requests}`;
+      const events = [
+        { type: 'response.created', response: { id } },
+        { type: 'response.output_item.done', item },
+        {
+          type: 'response.completed',
+          response: {
+            id,
+            usage: {
+              input_tokens: 0,
+              input_tokens_details: null,
+              output_tokens: 0,
+              output_tokens_details: null,
+              total_tokens: 0,
+            },
+          },
+        },
+      ];
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.end(
+        events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(''),
+      );
+    } catch {
+      fault ||= stage;
+      res.writeHead(500).end();
+    }
+  });
+  return {
+    server,
+    receipts,
+    verdict() {
+      return { sawShape, legacyFailure, hostSelected, requests, fault };
+    },
+  };
+}
+
+async function execute(
+  t: TestContext,
+  paths: Inputs,
+  shape: Shape,
+  socket: string,
+  observed: Wire[],
+) {
+  const { dir, codex, tree, worker, client } = await plannedWorker(t, paths, shape === 'legacy');
+  const fixture = responses(shape, observed);
+  fixture.server.listen(0, '127.0.0.1');
+  await once(fixture.server, 'listening');
+  const closeServer = () => {
+    fixture.server.closeAllConnections();
+    fixture.server.close();
+  };
+  t.after(closeServer);
+  const port = (fixture.server.address() as AddressInfo).port;
+  const provider = `model_providers.fixture={name="Local fixture",base_url="http://127.0.0.1:${port}",wire_api="responses",request_max_retries=0,stream_max_retries=0}`;
+  const plannedCodex = `${root}/executor/share/${tree.sha}/codex`;
+  const plannedWork = `${root}/executor/root/work`;
+  const plannedClient = `${root}/executor/root/channel-client`;
+  // The host UID, root-owned paths and entry proof are verified outside the sandbox
+  // by the installed release. Here the exact Git plan and staged signed archives
+  // supply the executable; only its host-specific prefix is outside the stand.
+  const matchWorker = worker.match(/\n(cd '[^'\n]+'\nexec [\s\S]+)$/);
+  const matchClient = client.match(/\n(exec \/usr\/bin\/nc -U )'[^'\n]+'\n$/);
+  assert.ok(
+    matchWorker &&
+      matchWorker[1].startsWith(`cd '${plannedWork}'\n`) &&
+      matchClient &&
+      matchWorker[1].includes(`'${plannedCodex}' exec`),
+    'BLOCKED: stock launcher and channel client invocation',
+  );
+  const home = join(dir, 'home');
+  const work = join(dir, 'work');
+  const clientPath = join(dir, 'channel-client');
+  const replacePath = (bytes: string, from: string, to: string) => {
+    assert.ok(bytes.includes(from) && !to.includes("'"), 'BLOCKED: exact stand path substitution');
+    return bytes.replaceAll(from, to);
+  };
+  await Promise.all([
+    mkdir(work, { mode: 0o700 }),
+    mkdir(join(home, 'codex'), { recursive: true, mode: 0o700 }),
+    mkdir(join(home, 'tmp'), { recursive: true, mode: 0o700 }),
+  ]);
+  const plannedHome = `${fixtureAgent}/Library/Application Support/Foliome`;
+  let invocation = replacePath(matchWorker[1], plannedHome, home);
+  invocation = replacePath(invocation, plannedWork, work);
+  invocation = replacePath(invocation, plannedClient, clientPath);
+  invocation = replacePath(invocation, plannedCodex, codex);
+  invocation = invocation.replace(
+    `'${codex}' exec`,
+    `'${codex}' -c 'model_provider="fixture"' -c '${provider}' exec`,
+  );
+  await writeFile(clientPath, `#!/bin/sh\n${matchClient[1]}'${socket}'\n`, { mode: 0o700 });
+  const launcher = join(dir, 'launch');
+  const guard = worker
+    .split('\n')
+    .filter(
+      (line) =>
+        line === '[ "$#" -eq 0 ] || exit 1' || line.startsWith('[ -z "${SSH_ORIGINAL_COMMAND-}" ]'),
+    );
+  assert.ok(guard.length === 2, 'BLOCKED: expected stock worker invocation guards');
+  await writeFile(
+    launcher,
+    ['#!/bin/sh', 'set -eu', 'umask 077', ...guard, invocation].join('\n'),
+    { mode: 0o700 },
+  );
+  const child = spawn('/bin/sh', [launcher], { cwd: dir, env: cleanEnv, stdio: 'ignore' });
+  const finished = once(child, 'close').then(
+    ([code]) => (typeof code === 'number' ? code : null),
+    () => null,
+  );
+  t.after(() => {
+    child.kill();
+  });
+  function check(exit: number | null) {
+    const result = fixture.verdict();
+    assert.ok(!result.fault, `BLOCKED: ${result.fault || 'Responses fixture'}`);
+    assert.ok(result.requests > 0, 'BLOCKED: stock CLI did not reach local Responses');
+    assert.ok(
+      observed.some(
+        (row) => row.request.method === 'initialize' && row.reply?.result?.protocolVersion,
+      ) &&
+        observed.some(
+          (row) =>
+            row.request.method === 'tools/list' &&
+            names.every((name) => row.reply?.result?.tools?.some((tool) => tool.name === name)),
+        ),
+      'BLOCKED: genuine MCP initialization and declared inventory',
+    );
+    const calls = observed.filter((row) => row.request.method === 'tools/call');
+    if (shape === 'legacy') {
+      assert.ok(
+        result.hostSelected && result.legacyFailure && calls.length === 0,
+        'legacy control must reach Code Mode and return the missing-host failure',
+      );
+    } else {
+      assert.ok(
+        exit === 0 && fixture.receipts.length === names.length && calls.length === names.length,
+        'all three direct MCP calls must have correlated client receipts',
+      );
+      const read = fixture.receipts[2].wire;
+      const args = select(fixture.receipts[1].wire.reply?.result?.content?.[0]?.text);
+      assert.ok(
+        read.request.params?.arguments &&
+          JSON.stringify(read.request.params.arguments) === JSON.stringify(args),
+        'read must use the current actual snapshot and chosen node',
+      );
+      protectedResult(read.reply!, args.snapshotNumber);
+    }
+    return { receipts: fixture.receipts, sawShape: result.sawShape };
+  }
+  return {
+    started: true as const,
+    finished,
+    stop() {
+      child.kill();
+    },
+    check: async () => check(await bounded(finished, 'archive worker final outcome', 45_000)),
+  };
+}
+
+export declare const nativeInputs: typeof fixtures;
+export declare const startArchiveWorker: typeof execute;
+module.exports = { nativeInputs: fixtures, startArchiveWorker: execute };
