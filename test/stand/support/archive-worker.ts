@@ -294,10 +294,43 @@ function missingHost(output: unknown): boolean {
 const names = ['current_task', 'snapshot', 'readText'] as const;
 const expectedDefaultModel = 'gpt-6.1-sol';
 const outputTypes = ['function_call_output', 'custom_tool_call_output', 'tool_search_output'];
+const snapshotReferenceStage = 'reference snapshot for readText selection';
+const readReferenceStage = 'reference readText response parts';
+type ReferencePart =
+  { type: 'text'; text: string } | { type: 'image'; data: string; mimeType?: unknown };
 type ResponseMismatch = 'response-mismatch' | 'output-wrapper-mismatch';
 type ResponseFault =
   { stage: string; product: false } | { stage: string; product: true; reason: ResponseMismatch };
 type ExpectResponse = (condition: unknown, reason?: ResponseMismatch) => asserts condition;
+
+function isReferencePart(part: unknown): part is ReferencePart {
+  return (
+    isRecord(part) &&
+    ((part.type === 'text' && typeof part.text === 'string') ||
+      (part.type === 'image' && typeof part.data === 'string' && part.data.length > 0))
+  );
+}
+
+function requireReadReference(parts: ReferencePart[]) {
+  const [text, successor, png] = parts;
+  const blocked = 'BLOCKED: ' + readReferenceStage;
+  assert.ok(text?.type === 'text' && successor?.type === 'text', blocked);
+  const snapshot = json<unknown>(successor.text, readReferenceStage);
+  assert.ok(
+    isRecord(snapshot) &&
+      typeof snapshot.snapshot === 'number' &&
+      Number.isSafeInteger(snapshot.snapshot) &&
+      snapshot.snapshot > 0 &&
+      Array.isArray(snapshot.elements),
+    blocked,
+  );
+  assert.ok(
+    png?.type === 'image' &&
+      png.mimeType === 'image/png' &&
+      Buffer.from(png.data, 'base64').subarray(0, 8).equals(Buffer.from('89504e470d0a1a0a', 'hex')),
+    blocked,
+  );
+}
 
 function isToolDefinition(tool: unknown): tool is ToolDefinition {
   return (
@@ -355,6 +388,7 @@ function strings(value: unknown): string[] {
 function responses(shape: Shape, observed: Wire[], diagnostic?: (message: string) => void) {
   const receipts: { wire: Wire }[] = [];
   let selected: { id: string; name?: string; search?: (typeof names)[number] } | undefined;
+  let readArgs: ReturnType<typeof select> | undefined;
   let emits = 0;
   let legacyFailure = false;
   let hostSelected = false;
@@ -484,16 +518,26 @@ function responses(shape: Shape, observed: Wire[], diagnostic?: (message: string
           stage = 'HTTP call identifier tied to MCP request and reply';
           expectResponse(id === wire.request.id);
           stage = 'successful MCP response before receipt';
-          const parts = content(reply, stage);
+          const parts: unknown = content(reply, stage);
+          assert.ok(Array.isArray(parts) && parts.every(isReferencePart), 'BLOCKED: ' + stage);
+          if (selected.name === 'readText') {
+            stage = readReferenceStage;
+            requireReadReference(parts);
+          }
           stage = 'provider received protected MCP content';
           const received = strings(output?.output);
           expectResponse(
             parts.every((part) =>
               part.type === 'image'
-                ? received.some((value) => part.data && value.endsWith(part.data))
-                : part.text !== undefined && received.includes(part.text),
+                ? received.some((value) => value.endsWith(part.data))
+                : received.includes(part.text),
             ),
           );
+          if (selected.name === 'snapshot') {
+            stage = snapshotReferenceStage;
+            const first = parts[0];
+            readArgs = select(first.type === 'text' ? first.text : undefined);
+          }
           receipts.push({ wire });
         }
       }
@@ -529,8 +573,7 @@ function responses(shape: Shape, observed: Wire[], diagnostic?: (message: string
           };
         } else {
           selected = { id: callId, name };
-          const args =
-            name === 'readText' ? select(receipts[1].wire.reply?.result?.content?.[0]?.text) : {};
+          const args = name === 'readText' ? readArgs : {};
           item = {
             type: 'function_call',
             call_id: callId,
@@ -587,6 +630,8 @@ function responses(shape: Shape, observed: Wire[], diagnostic?: (message: string
         exit = await bounded(finished, 'archive worker final outcome', 45_000);
       } finally {
         if (fault?.product) assert.fail('archived CLI response mismatch: ' + fault.stage);
+        if (fault?.stage === snapshotReferenceStage || fault?.stage === readReferenceStage)
+          assert.fail('BLOCKED: ' + fault.stage);
       }
       assert.ok(exit !== null, 'BLOCKED: archived CLI was interrupted');
       if (fault) assert.fail('BLOCKED: ' + fault.stage);

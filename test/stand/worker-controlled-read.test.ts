@@ -250,7 +250,9 @@ test('requires the direct Responses output wrapper even with matching MCP conten
     type: 'function',
     name: 'mcp__foliome__' + name,
   }));
-  for (const [label, type, output, stage, diagnostic] of [
+  const completeReply = wire[0].reply!;
+  const incompleteReply: ToolReply = { ...completeReply, result: { content: [{ type: 'text' }] } };
+  for (const [label, type, output, stage, diagnostic, reference = wire] of [
     ['valid', 'function_call_output', content],
     [
       'valid content parts',
@@ -272,6 +274,22 @@ test('requires the direct Responses output wrapper even with matching MCP conten
       'output-wrapper-mismatch',
     ],
     [
+      'custom wrapper with missing reference reply',
+      'custom_tool_call_output',
+      content,
+      'typed HTTP output for prior call',
+      'output-wrapper-mismatch',
+      [{ request: wire[0].request }],
+    ],
+    [
+      'custom wrapper with incomplete reference part',
+      'custom_tool_call_output',
+      content,
+      'typed HTTP output for prior call',
+      'output-wrapper-mismatch',
+      [{ request: wire[0].request, reply: incompleteReply }],
+    ],
+    [
       'unrelated content',
       'function_call_output',
       'A different synthetic receipt',
@@ -281,7 +299,9 @@ test('requires the direct Responses output wrapper even with matching MCP conten
   ] as const) {
     await t.test(label, async () => {
       const diagnostics: string[] = [];
-      const fixture = archiveResponses('tools', wire, (message) => diagnostics.push(message));
+      const fixture = archiveResponses('tools', [...reference], (message) =>
+        diagnostics.push(message),
+      );
       assert.equal((await fixtureRequest(fixture, tools, [])).status, 200);
       const valid = stage === undefined;
       assert.equal(
@@ -301,13 +321,32 @@ test('requires the direct Responses output wrapper even with matching MCP conten
       }
     });
   }
-  const completeReply = wire[0].reply!;
   for (const [label, reply, stage] of [
     [
       'missing reference content',
       { jsonrpc: '2.0', id: 1 },
       'successful MCP response before receipt',
     ],
+    ...[
+      ['non-array', { length: 1 }],
+      ['empty list', []],
+      ['null part', [null]],
+      ['primitive part', [content]],
+      ['unsupported part type', [{ type: 'unknown', text: content }]],
+      ['missing text', [{ type: 'text' }]],
+      ['non-string text', [{ type: 'text', text: 7 }]],
+      ['missing image data', [{ type: 'image' }]],
+      ['empty image data', [{ type: 'image', data: '' }]],
+      ['non-string image data', [{ type: 'image', data: 7 }]],
+      ['mixed reference with incomplete part', [{ type: 'text', text: content }, { type: 'text' }]],
+    ].map(
+      ([kind, parts]) =>
+        [
+          `incomplete reference content (${kind})`,
+          { ...completeReply, result: { content: parts } },
+          'successful MCP response before receipt',
+        ] as const,
+    ),
     ['missing reference reply', undefined, 'reference MCP reply and identifier'],
     [
       'missing reference ID',
@@ -365,6 +404,141 @@ test('requires the direct Responses output wrapper even with matching MCP conten
           'HTTP call identifier tied to MCP request and reply',
         );
         assert.deepEqual(diagnostics, ['checkpoint=archive-cli-response-mismatch']);
+      }
+    });
+  }
+});
+
+test('requires usable snapshot and readText references before recording receipts', async (t) => {
+  const methods = ['current_task', 'snapshot', 'readText'];
+  const tools = methods.map((name) => ({ type: 'function', name: 'mcp__foliome__' + name }));
+  const readArgs = { snapshotNumber: 1, nodeNumber: 2 };
+  const target = { n: readArgs.nodeNumber, text: 'Overview heading', attrs: { id: 'overview' } };
+  const snapshot = {
+    type: 'text',
+    text: JSON.stringify({ snapshot: readArgs.snapshotNumber, elements: [target] }),
+  };
+  const unselectable = {
+    type: 'text',
+    text: JSON.stringify({ snapshot: readArgs.snapshotNumber, elements: [] }),
+  };
+  const text = { type: 'text', text: target.text };
+  const successor = {
+    type: 'text',
+    text: JSON.stringify({
+      snapshot: 2,
+      elements: [{ ...target, text: target.text + ' [секрет]' }],
+    }),
+  };
+  const png = {
+    type: 'image',
+    mimeType: 'image/png',
+    data: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGOYcOA/AAQzAlBapFDUAAAAAElFTkSuQmCC',
+  };
+  const differentPng = {
+    ...png,
+    data: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4f2ACAAURAlBsYMi2AAAAAElFTkSuQmCC',
+  };
+  const readContent = [text, successor, png];
+  const snapshotStage = 'reference snapshot for readText selection';
+  const readStage = 'reference readText response parts';
+  const mismatchStage = 'provider received protected MCP content';
+  const contents = [[{ type: 'text', text: 'Synthetic task receipt' }], [snapshot], readContent];
+  for (const [label, step, parts, stage] of [
+    ['valid readText with text, successor and PNG', 2, readContent],
+    ['snapshot without selectable target', 1, [unselectable], snapshotStage],
+    ['unmatched HTTP output before snapshot selection', 1, [unselectable], mismatchStage],
+    ['readText without text in the first part', 2, [png, successor, png], readStage],
+    ['readText without successor or PNG', 2, [text], readStage],
+    [
+      'readText with an incomplete successor',
+      2,
+      [text, { ...successor, text: '{}' }, png],
+      readStage,
+    ],
+    ['readText without PNG', 2, [text, successor], readStage],
+    [
+      'readText with a non-PNG media type',
+      2,
+      [text, successor, { ...png, mimeType: 'image/jpeg' }],
+      readStage,
+    ],
+    [
+      'readText without the PNG signature',
+      2,
+      [text, successor, { ...png, data: 'dGVzdA==' }],
+      readStage,
+    ],
+    ['unmatched HTTP image', 2, readContent, mismatchStage],
+  ] as const) {
+    await t.test(label, async () => {
+      const diagnostics: string[] = [];
+      const wire: Wire[] = methods.map((name, index) => {
+        const id = index + 1;
+        return {
+          request: {
+            jsonrpc: '2.0',
+            id,
+            method: 'tools/call',
+            params: { name, _meta: { callId: `fixture_call_${id}` } },
+          },
+          reply: {
+            jsonrpc: '2.0',
+            id,
+            result: { content: index === step ? [...parts] : contents[index] },
+          },
+        };
+      });
+      const fixture = archiveResponses('tools', wire, (message) => diagnostics.push(message));
+      const emitted = await fixtureRequest(fixture, tools, []);
+      assert.equal(emitted.status, 200);
+      assert.match(emitted.reply, /"name":"mcp__foliome__current_task"/);
+      for (let index = 0; index <= step; index++) {
+        const callId = `fixture_call_${index + 1}`;
+        let content = wire[index].reply!.result!.content!;
+        if (index === step && stage === mismatchStage)
+          content = step === 1 ? [snapshot] : [text, successor, differentPng];
+        const output = content.map((part) =>
+          part.type === 'image'
+            ? { type: 'input_image', image_url: `data:${part.mimeType};base64,${part.data}` }
+            : { type: 'input_text', text: part.text },
+        );
+        const returned = await fixtureRequest(fixture, tools, [
+          { type: 'function_call_output', call_id: callId, output },
+        ]);
+        if (stage && index === step) {
+          assert.equal(returned.status, 500);
+          assert.equal(fixture.receipts.length, index);
+        } else {
+          assert.equal(returned.status, 200);
+          assert.equal(fixture.receipts[index]?.wire, wire[index]);
+          if (index === 1) {
+            assert.match(returned.reply, /"name":"mcp__foliome__readText"/);
+            assert.ok(returned.reply.includes(JSON.stringify(JSON.stringify(readArgs))));
+          }
+        }
+      }
+      assert.equal(fixture.verdict().searchReceipts, 0);
+      if (stage === mismatchStage) {
+        assert.deepEqual(fixture.verdict().fault, {
+          stage,
+          product: true,
+          reason: 'response-mismatch',
+        });
+        await preservesResponseMismatch(fixture, stage);
+        assert.deepEqual(diagnostics, ['checkpoint=archive-cli-response-mismatch']);
+      } else if (stage) {
+        assert.deepEqual(fixture.verdict().fault, { stage, product: false });
+        const blocked = { message: 'BLOCKED: ' + stage };
+        await assert.rejects(fixture.checkExit(Promise.resolve(0)), blocked);
+        await assert.rejects(fixture.checkExit(Promise.resolve(null)), blocked);
+        await assert.rejects(fixture.checkExit(Promise.reject(Error('late cleanup'))), blocked);
+        assert.deepEqual(diagnostics, []);
+      } else {
+        assert.equal(fixture.receipts.length, methods.length);
+        assert.equal(fixture.verdict().fault, undefined);
+        assert.equal(await fixture.checkExit(Promise.resolve(0)), 0);
+        assert.deepEqual(diagnostics, []);
       }
     });
   }
