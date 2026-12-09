@@ -1,7 +1,9 @@
 const assert: typeof import('node:assert/strict') = require('node:assert/strict');
 const { spawnSync } = require('node:child_process') as typeof import('node:child_process');
+const { createHash } = require('node:crypto') as typeof import('node:crypto');
 const {
   chmodSync,
+  existsSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
@@ -163,5 +165,87 @@ test('status executes the README body against owner fixture without installation
     const missing = shell(body, args, '/dev/null');
     assert.equal(missing.status, 0, missing.stderr);
     assert.equal(missing.stdout, unknown);
+  });
+});
+
+test('wrapper records only a successful bootstrap return, without changing its outcome', () => {
+  const { body, functions } = readmeParts();
+  assert.equal(
+    createHash('sha256').update(functions).digest('hex'),
+    'f22cc144a9c9c83d3f1cef8d243d52c4d98ca205c128a9dc43a0c3b44f3af7ee',
+    'unexpected observer code is never executed',
+  );
+  const invocation =
+    '/usr/bin/env -i /usr/bin/perl "$work/bootstrap-root.pl" --owner "$sha" "$input" "$work" "$4"';
+  const expectedTail = `if ${invocation}; then
+  if [ -n "$attempt" ]; then
+    record_initial_result "$results" "$attempt" || :
+  fi
+else
+  exit $?
+fi`;
+  const start = body.indexOf(`if ${invocation}; then`);
+  assert.ok(start >= 0, 'known bootstrap boundary exists');
+  assert.equal(body.slice(start).trim(), expectedTail, 'unexpected wrapper tail is never executed');
+  assert.equal(body.split(invocation).length, 2, 'one known bootstrap invocation');
+  const signalTrap = "trap 'exit 1' HUP INT TERM";
+  assert.equal(body.split(signalTrap).length, 2, 'one known signal trap');
+  const tail = body
+    .slice(start)
+    .replace(invocation, 'local_bootstrap --owner "$sha" "$input" "$work" "$4"');
+  const sha = '0123456789abcdef0123456789abcdef01234567';
+
+  fixture((parent, results) => {
+    function run(id: string, outcome: 'success' | 'failure' | 'interrupt') {
+      const script = `${functions}
+sha=$1 input=$2 work=$3 attempt=$5 results=$6 outcome=$7
+${signalTrap}
+local_bootstrap() {
+  [ "$#" -eq 5 ] && [ "$1" = --owner ] && [ "$2" = "$sha" ] &&
+    [ "$3" = "$input" ] && [ "$4" = "$work" ] && [ "$5" = fresh ] || return 90
+  [ ! -e "$results/$attempt" ] && [ ! -L "$results/$attempt" ] || return 91
+  show_initial_result "$results" "$attempt"
+  case "$outcome" in
+    success) return 0 ;;
+    failure) return 47 ;;
+    interrupt) kill -TERM "$$"; return 92 ;;
+    *) return 93 ;;
+  esac
+}
+${tail}
+`;
+      return shell(
+        script,
+        [sha, 'inert-input', 'inert-work', 'fresh', id, results, outcome],
+        parent,
+      );
+    }
+
+    const success = run(first, 'success');
+    assert.equal(success.status, 0, success.stderr);
+    assert.equal(success.stdout, unknown);
+    assert.equal(show(results, first, parent), completed);
+    assert.equal(readFileSync(join(results, first), 'utf8'), receipt(first));
+
+    const failure = run(second, 'failure');
+    assert.equal(failure.status, 47, failure.stderr);
+    assert.equal(failure.stdout, unknown);
+    assert.equal(existsSync(join(results, second)), false);
+    assert.equal(show(results, second, parent), unknown);
+
+    const interrupted = run(second, 'interrupt');
+    assert.equal(interrupted.status, 1, interrupted.stderr);
+    assert.equal(interrupted.stdout, unknown);
+    assert.equal(existsSync(join(results, second)), false);
+    assert.equal(show(results, second, parent), unknown);
+    assert.equal(readFileSync(join(results, first), 'utf8'), receipt(first));
+
+    chmodSync(results, 0o755);
+    const unavailable = run(second, 'success');
+    assert.equal(unavailable.status, 0, unavailable.stderr);
+    assert.equal(unavailable.stdout, unknown);
+    chmodSync(results, 0o700);
+    assert.equal(existsSync(join(results, second)), false);
+    assert.equal(show(results, second, parent), unknown);
   });
 });
