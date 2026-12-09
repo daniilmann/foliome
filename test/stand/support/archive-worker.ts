@@ -629,12 +629,12 @@ function responses(shape: Shape, observed: Wire[], diagnostic?: (message: string
       try {
         exit = await bounded(finished, 'archive worker final outcome', 45_000);
       } finally {
-        if (fault?.product) assert.fail('archived CLI response mismatch: ' + fault.stage);
-        if (fault?.stage === snapshotReferenceStage || fault?.stage === readReferenceStage)
-          assert.fail('BLOCKED: ' + fault.stage);
+        if (fault)
+          assert.fail(
+            (fault.product ? 'archived CLI response mismatch: ' : 'BLOCKED: ') + fault.stage,
+          );
       }
       assert.ok(exit !== null, 'BLOCKED: archived CLI was interrupted');
-      if (fault) assert.fail('BLOCKED: ' + fault.stage);
       return exit;
     },
   };

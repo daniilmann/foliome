@@ -391,10 +391,13 @@ test('requires the direct Responses output wrapper even with matching MCP conten
           message: 'BLOCKED: ' + stage,
         });
         await assert.rejects(fixture.checkExit(Promise.resolve(null)), {
-          message: 'BLOCKED: archived CLI was interrupted',
+          message: 'BLOCKED: ' + stage,
         });
         await assert.rejects(fixture.checkExit(Promise.reject(Error('late cleanup'))), {
-          message: 'late cleanup',
+          message: 'BLOCKED: ' + stage,
+        });
+        await assert.rejects(fixture.checkExit(Promise.reject(new assert.AssertionError({}))), {
+          message: 'BLOCKED: ' + stage,
         });
         assert.deepEqual(diagnostics, []);
       } else {
@@ -552,6 +555,7 @@ async function preservesResponseMismatch(
   await assert.rejects(fixture.checkExit(Promise.resolve(0)), mismatch);
   await assert.rejects(fixture.checkExit(Promise.resolve(null)), mismatch);
   await assert.rejects(fixture.checkExit(Promise.reject(Error('late cleanup'))), mismatch);
+  await assert.rejects(fixture.checkExit(Promise.reject(new assert.AssertionError({}))), mismatch);
 }
 
 test('requires a linked tool search result containing the requested Foliome function', async (t) => {
