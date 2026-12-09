@@ -13,6 +13,7 @@ type Events = {
   'Page.frameNavigated': { frame: { id: string; parentId?: string; url: string } };
   'Fetch.requestPaused': {
     requestId: string;
+    networkId?: string;
     request: { url: string };
     frameId: string;
     resourceType: string;
@@ -127,6 +128,7 @@ async function protect(
   revoke: (reason: PreparationFailure) => void,
   login?: LoginPolicy,
   trace?: (event: Trace) => void,
+  refuseMainDocument?: (requestId: string) => void,
 ): Promise<void> {
   const emit = (
     operation: Trace['operation'],
@@ -191,8 +193,13 @@ async function protect(
     on('Fetch.requestPaused', (event) => {
       const { requestId, request, frameId: id, resourceType } = event;
       let allowed = false;
+      let documentOriginRefused = false;
       try {
         const destination = httpsRequestOrigin(request.url);
+        documentOriginRefused =
+          resourceType === 'Document' &&
+          id === rootId &&
+          (!destination || !allowsSourceDocument(destination, origin, true, policy));
         allowed =
           active() &&
           event.responseStatusCode === undefined &&
@@ -204,6 +211,8 @@ async function protect(
       } catch {
         // Uninspectable requests remain refused.
       }
+      if (documentOriginRefused && frameId === rootId && event.networkId && active())
+        refuseMainDocument?.(event.networkId);
       // Fetch pauses each hop at request time, before the loader can proceed.
       void (
         allowed

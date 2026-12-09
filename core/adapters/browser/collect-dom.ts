@@ -15,12 +15,12 @@ const readLimit = 32 * 1024;
 const readTruncation = ' «обрезано»';
 
 const frameChangeEvents = [
-  'Page.documentOpened',
   'Page.frameAttached',
   'Page.frameDetached',
   'Page.navigatedWithinDocument',
 ] as const;
 type FrameChange = (typeof frameChangeEvents)[number];
+type DocumentEvent = { frame: { id: string; url: string; loaderId?: string } };
 type CdpContext = {
   id: number;
   name: string;
@@ -28,7 +28,7 @@ type CdpContext = {
   uniqueId?: string;
   auxData?: { frameId?: string };
 };
-type NamedContext = { frameId: string; origin: string; uniqueId?: string };
+type NamedContext = { frameId: string; origin: string; uniqueId?: string; mainLoaderId?: string };
 type Cdp = {
   send(method: string, params?: Record<string, unknown>): Promise<unknown>;
   detach(): Promise<void>;
@@ -46,8 +46,8 @@ type Cdp = {
     listener: (event: { name: string; payload: string; executionContextId: number }) => void,
   ): unknown;
   on(
-    event: 'Page.frameNavigated',
-    listener: (event: { frame: { id: string; url: string } }) => void,
+    event: 'Page.frameNavigated' | 'Page.documentOpened',
+    listener: (event: DocumentEvent) => void,
   ): unknown;
   on(event: FrameChange, listener: () => void): unknown;
   off(
@@ -64,8 +64,8 @@ type Cdp = {
     listener: (event: { name: string; payload: string; executionContextId: number }) => void,
   ): unknown;
   off(
-    event: 'Page.frameNavigated',
-    listener: (event: { frame: { id: string; url: string } }) => void,
+    event: 'Page.frameNavigated' | 'Page.documentOpened',
+    listener: (event: DocumentEvent) => void,
   ): unknown;
   off(event: FrameChange, listener: () => void): unknown;
 };
@@ -673,7 +673,7 @@ function observationScript(origin: string, loginOrigin?: string): string {
     let stopped = false, valid = true, manualSent = false;
     let finishing;
     let root;
-    const events = ['beforeinput', 'input', 'change', 'paste', 'keydown', 'submit', 'click'];
+    const events = ['beforeinput', 'input', 'change', 'blur', 'paste', 'keydown', 'submit', 'click'];
     const loginControl = (el, includeUsername = false) => {
       if (!(el instanceof HTMLInputElement) || el.type === 'hidden') return false;
       if (el.type === 'password') return visible(el);
@@ -703,21 +703,27 @@ function observationScript(origin: string, loginOrigin?: string): string {
       });
       return active;
     };
-    const manualLoginAction = event => {
-      if (!event.isTrusted) return false;
-      const editable = el => authDocument ?
-        control(el) && !el.readOnly && !el.matches(':disabled') && visible(el) :
-        loginControl(el, true) && !el.matches(':disabled');
-      const path = event.composedPath();
-      if (event.type === 'input' && event instanceof InputEvent) {
-        const el = path[0];
-        return editable(el) && !el.readOnly;
-      }
-      if (event.type !== 'click') return false;
-      const submitter = path.find(submitControl);
-      return !!submitter?.form && !submitter.matches(':disabled') && visible(submitter) &&
-        Array.from(submitter.form.elements).some(editable);
-    };
+    const editable = el => (authDocument ? control(el) && visible(el) : loginControl(el, true)) &&
+      !el.readOnly && !el.matches(':disabled');
+    const loginForm = form => !!form && Array.from(form.elements).some(editable);
+    let edited = new WeakSet();
+    let editedForms = new WeakSet();
+    let activeAction;
+    let causedSubmit;
+    function observeNavigation(event) {
+      if (stopped || !valid || !event.isTrusted || window !== top) return;
+      const source = event.sourceElement;
+      const form = source?.form ?? source;
+      const active = activeAction && activeAction.event.eventPhase !== 0 && activeAction.form === form;
+      const submitted = causedSubmit && causedSubmit.target === form && !causedSubmit.defaultPrevented;
+      causedSubmit = undefined;
+      const origin = !event.destination.sameDocument &&
+        (event.navigationType === 'push' || event.navigationType === 'replace') &&
+        (active || submitted || event.userInitiated) && form instanceof HTMLFormElement &&
+        (editedForms.has(form) || loginForm(form))
+        ? new URL(event.destination.url).origin : null;
+      report({ type: 'login-navigation', origin });
+    }
     const observe = el => {
       const fieldControl = control(el);
       // The native snapshot can report declarative editors without a rendered box.
@@ -762,6 +768,7 @@ function observationScript(origin: string, loginOrigin?: string): string {
           for (const type of events) addEventListener(type, handle, true);
           addEventListener('pagehide', hide, true);
           addEventListener('pageshow', show, true);
+          if (typeof navigation !== 'undefined') navigation.addEventListener('navigate', observeNavigation);
         }
         walk(observe);
         return true;
@@ -780,9 +787,28 @@ function observationScript(origin: string, loginOrigin?: string): string {
           visible(target) && frameVisible()) {
         report({ type: 'edit' });
       }
-      if (!stopped && valid && !manualSent && manualLoginAction(event) && frameVisible()) {
-        manualSent = true;
-        report({ type: 'manual' });
+      if (!stopped && valid && event.isTrusted && frameVisible()) {
+        const submitter = type === 'click' ? event.composedPath().find(submitControl) : null;
+        const input = type === 'input' && event instanceof InputEvent && editable(target);
+        const click = submitter?.form && !submitter.matches(':disabled') &&
+          visible(submitter) && loginForm(submitter.form);
+        const enter = type === 'keydown' && event.key === 'Enter' && editable(target);
+        if (input) {
+          edited.add(target);
+          if (target.form) editedForms.add(target.form);
+        }
+        if ((input || click || enter) && !manualSent) {
+          manualSent = true;
+          report({ type: 'manual' });
+        }
+        if (enter || click || (type === 'change' || type === 'blur') &&
+            event.sourceCapabilities && edited.has(target)) {
+          activeAction = { event, form: click ? submitter.form : target.form };
+        }
+        if (type === 'submit') {
+          causedSubmit = activeAction && activeAction.form === target && activeAction.event.eventPhase !== 0
+            ? event : undefined;
+        }
       }
       if (type === 'submit' || type === 'click' || type === 'keydown' && event.key === 'Enter') {
         checkpoint();
@@ -806,9 +832,17 @@ function observationScript(origin: string, loginOrigin?: string): string {
       if (finishing) finishing.changed = true;
       checkpoint();
     }
-    function show() {
+    function show(event) {
       if (finishing) finishing.changed = true;
-      report({ type: 'resumed' });
+      const restored = event?.isTrusted === true && event.persisted === true;
+      if (restored) {
+        manualSent = false;
+        edited = new WeakSet();
+        editedForms = new WeakSet();
+        activeAction = undefined;
+        causedSubmit = undefined;
+      }
+      report({ type: 'resumed', restored });
       initialCheckpoint();
     }
     const observedScopes = new WeakSet();
@@ -822,6 +856,7 @@ function observationScript(origin: string, loginOrigin?: string): string {
       for (const type of events) removeEventListener(type, handle, true);
       removeEventListener('pagehide', hide, true);
       removeEventListener('pageshow', show, true);
+      if (typeof navigation !== 'undefined') navigation.removeEventListener('navigate', observeNavigation);
     }
     globalThis.__foliomeLogin = {
       checkpoint,
@@ -1583,13 +1618,16 @@ async function prepare(
   let fieldRevision = 0;
   let historySize = 0,
     overflow = false,
-    manualInputSeen = false,
     observationFinished = false;
   let sourceHost = '';
   let sourceOrigin = '';
   let loginOrigin: string | undefined;
   let mainFrameId: string;
+  let mainLoaderId: string | undefined;
   const loginDocuments = new Map<number, { checked: boolean; affected: boolean }>();
+  const manualDocuments = new Map<number, string | undefined>();
+  let handoff: { contextId: number; loaderId: string; origin: string } | undefined;
+  let transferredLoaderId: string | undefined;
   let approvedHosts = new Set<string>();
   const remember = (secret: Secret) => {
     if (observationFinished || !secret.value) return;
@@ -1618,12 +1656,15 @@ async function prepare(
         frameId,
         origin: context.origin,
         uniqueId: context.uniqueId,
+        mainLoaderId,
       });
     }
   };
   const forgetDocument = (id: number) => {
     if (!observationFinished && loginDocuments.get(id)?.checked === false) overflow = true;
     loginDocuments.delete(id);
+    manualDocuments.delete(id);
+    if (handoff?.contextId === id) handoff = undefined;
   };
   const contextDestroyed = ({ executionContextId }: { executionContextId: number }) => {
     forgetDocument(executionContextId);
@@ -1656,9 +1697,23 @@ async function prepare(
     if (origin) frameOrigins.set(frame.id, origin);
     else frameOrigins.delete(frame.id);
   };
-  const frameNavigated = ({ frame }: { frame: { id: string; url: string } }) => {
+  const frameNavigated = ({ frame }: DocumentEvent) => {
     frameChanged();
     rememberOrigin(frame);
+    if (frame.id === mainFrameId && mainLoaderId !== frame.loaderId) {
+      handoff = undefined;
+      mainLoaderId = frame.loaderId;
+    }
+  };
+  const documentOpened = ({ frame }: DocumentEvent) => {
+    frameChanged();
+    for (const [id, context] of contexts) {
+      if (context.frameId === frame.id) manualDocuments.delete(id);
+    }
+    if (frame.id === mainFrameId) {
+      handoff = undefined;
+      transferredLoaderId = undefined;
+    }
   };
   const bindingCalled = (event: { name: string; payload: string; executionContextId: number }) => {
     if (closed || observationFinished || event.name !== bindingName) return;
@@ -1675,7 +1730,11 @@ async function prepare(
       const data: unknown = JSON.parse(event.payload);
       if (!record(data)) throw new Error();
       if (data.type === 'started' || data.type === 'resumed') {
-        contexts.set(id, { ...context });
+        const restored = data.type === 'resumed' && data.restored === true;
+        if (data.type === 'started' || restored) manualDocuments.delete(id);
+        if (handoff?.contextId === id) handoff = undefined;
+        if (restored && context.frameId === mainFrameId) transferredLoaderId = undefined;
+        contexts.set(id, { ...context, ...(restored && { mainLoaderId }) });
         loginDocuments.set(id, {
           checked: false,
           affected: loginDocuments.get(id)?.affected ?? false,
@@ -1690,7 +1749,20 @@ async function prepare(
         if (document && !document.affected && !overflow) document.checked = true;
       } else if (data.type === 'edit' || data.type === 'manual') {
         loginDocuments.set(id, { checked: false, affected: true });
-        if (data.type === 'manual') manualInputSeen = true;
+        if (data.type === 'manual' && context.mainLoaderId === mainLoaderId)
+          manualDocuments.set(id, context.mainLoaderId);
+      } else if (
+        data.type === 'login-navigation' &&
+        context.frameId === mainFrameId &&
+        (data.origin === null || typeof data.origin === 'string')
+      ) {
+        handoff =
+          mainLoaderId &&
+          context.mainLoaderId === mainLoaderId &&
+          loginDocuments.has(id) &&
+          (data.origin === sourceOrigin || data.origin === loginOrigin)
+            ? { contextId: id, loaderId: mainLoaderId, origin: data.origin }
+            : undefined;
       } else if (
         data.type === 'field' &&
         typeof data.value === 'string' &&
@@ -1711,6 +1783,7 @@ async function prepare(
     cdp.off('Runtime.executionContextsCleared', contextsCleared);
     cdp.off('Runtime.bindingCalled', bindingCalled);
     cdp.off('Page.frameNavigated', frameNavigated);
+    cdp.off('Page.documentOpened', documentOpened);
     for (const event of frameChangeEvents) cdp.off(event, frameChanged);
   };
   try {
@@ -1731,12 +1804,14 @@ async function prepare(
     cdp.on('Runtime.executionContextsCleared', contextsCleared);
     cdp.on('Runtime.bindingCalled', bindingCalled);
     cdp.on('Page.frameNavigated', frameNavigated);
+    cdp.on('Page.documentOpened', documentOpened);
     for (const event of frameChangeEvents) cdp.on(event, frameChanged);
     await bounded(() => cdp.send('Page.enable'));
     const initial = await bounded(() => cdp.send('Page.getFrameTree'));
     if (!record(initial)) throw new Error();
-    const initialTree = tree(initial.frameTree);
+    const initialTree = tree(initial.frameTree, true);
     mainFrameId = initialTree.frame.id;
+    mainLoaderId = initialTree.frame.loaderId;
     const rememberFrames = (frame: FrameTree) => {
       rememberOrigin(frame.frame);
       for (const child of frame.childFrames ?? []) rememberFrames(child);
@@ -2063,7 +2138,9 @@ async function prepare(
         });
       emit('start');
       phaseStartedAt = performance.now();
-      const manualAtConfirmation = manualInputSeen;
+      const manualAtConfirmation = new Map(manualDocuments);
+      const loaderAtConfirmation = mainLoaderId;
+      const transferredAtConfirmation = transferredLoaderId;
       const revisionAtConfirmation = frameRevision;
       try {
         return await loginBounded(async () => {
@@ -2233,7 +2310,15 @@ async function prepare(
           await checkShadows();
           await checkDocuments();
           if (!finish) return;
-          if (activeLogin || !manualAtConfirmation) {
+          const manualHere =
+            [...visited.keys()].some(
+              (id) =>
+                manualAtConfirmation.has(id) &&
+                manualAtConfirmation.get(id) === loaderAtConfirmation,
+            ) ||
+            (transferredAtConfirmation !== undefined &&
+              initial.frame.loaderId === transferredAtConfirmation);
+          if (activeLogin || !manualHere) {
             emit('ok');
             return 'login-pending';
           }
@@ -2345,10 +2430,20 @@ async function prepare(
       },
       loginObservations() {
         if (closed) throw new Error('internal');
-        return { manualInputSeen, hasKnownSecret: history.size > 0 || overflow };
+        return {
+          manualInputSeen:
+            [...manualDocuments.values()].some((loaderId) => loaderId === mainLoaderId) ||
+            (transferredLoaderId !== undefined && transferredLoaderId === mainLoaderId),
+          hasKnownSecret: history.size > 0 || overflow,
+        };
       },
-      resetManualInput() {
-        manualInputSeen = false;
+      takeLoginNavigation(origin: string | undefined) {
+        const action = handoff;
+        handoff = undefined;
+        return !!action && action.loaderId === mainLoaderId && action.origin === origin;
+      },
+      finishLoginNavigation(loaderId: string | undefined) {
+        transferredLoaderId = loaderId;
       },
       async checkpointLogin() {
         if (closed || overflow) throw new Error('internal');
@@ -2459,16 +2554,27 @@ async function prepare(
             candidates: ReturnType<typeof projectTargets>['candidates'];
           };
         }) => void,
+        filterFailed?: () => void,
       ) {
         const collected = await collect(snapshot);
         const { facts, observation: observed, rootContext, participatingWorlds } = collected;
-        const filtered = filterTextSnapshot(facts);
+        let filtered: ReturnType<typeof filterTextSnapshot>;
+        try {
+          filtered = filterTextSnapshot(facts);
+        } catch {
+          filterFailed?.();
+          throw new Error('internal');
+        }
+        if (!filtered.ok) {
+          filterFailed?.();
+          throw new Error('internal');
+        }
         const binding = {
           snapshotNumber: snapshot,
           candidates: projectTargets(collected, filtered).candidates,
         };
         if (closed) throw new Error('internal');
-        if (!observed || !filtered.ok) throw new Error('internal');
+        if (!observed) throw new Error('internal');
         reportText?.({ facts, binding });
         let plan: Plan | null = null;
         try {
@@ -2722,6 +2828,9 @@ async function prepare(
         frameOrigins.clear();
         history.clear();
         loginDocuments.clear();
+        manualDocuments.clear();
+        handoff = undefined;
+        transferredLoaderId = undefined;
         historySize = 0;
         let failed = false;
         try {

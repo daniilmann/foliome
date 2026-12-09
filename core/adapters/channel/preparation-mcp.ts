@@ -32,7 +32,7 @@ type Snapshot = {
 type Image =
   | { bytes: Buffer; snapshotNumber: number }
   | { code: 'login-step' | 'unstable' | 'limit' | 'error' };
-type SnapshotResult = { ok: true; snapshot: Snapshot; image: Image };
+type SnapshotResult = { ok: true; snapshot: Snapshot; image: Image; confirmWrite?: () => void };
 type ProtectedSnapshot = Omit<SnapshotResult, 'ok'>;
 type Ports = {
   getTask(): Promise<
@@ -72,6 +72,7 @@ const verdictCodeSet: ReadonlySet<string> = new Set([
 const unsupportedNodeMethods: ReadonlySet<string> = new Set([
   'click',
   'domClick',
+  'check',
   'readOptions',
   'waitForText',
 ]);
@@ -175,7 +176,7 @@ function validTimeout(value: unknown): boolean {
 }
 function validNodeOptions(method: string, args: Record<string, unknown>): boolean {
   const options = Object.hasOwn(args, 'options') ? args.options : {};
-  if (method === 'click')
+  if (method === 'click' || method === 'check')
     return (
       fields(options, ['timeout']) &&
       (!Object.hasOwn(options, 'timeout') || validTimeout(options.timeout))
@@ -227,17 +228,25 @@ function readTarget(args: unknown): ReadTarget | undefined {
     return undefined;
   return { snapshotNumber: args.snapshotNumber, nodeNumber: args.nodeNumber };
 }
-function refusal(result: Failure | (Failure & ProtectedSnapshot), withSnapshot: boolean) {
+function refusal(
+  result: Failure | (Failure & ProtectedSnapshot),
+  withSnapshot: boolean,
+  onProtectedWrite: (confirm: () => void) => void,
+) {
   const code = failureCodeSet.has(result.code) ? result.code : 'internal';
   const next =
     withSnapshot && verdictCodeSet.has(code) && 'snapshot' in result && 'image' in result
       ? snapshotContent(result.snapshot, result.image)
       : null;
+  if (next && 'snapshot' in result && result.confirmWrite) onProtectedWrite(result.confirmWrite);
   return { content: [{ type: 'text', text: code }, ...(next ?? [])], isError: true };
 }
 function create(ports: Ports) {
   let state: 'new' | 'initializing' | 'ready' = 'new';
-  return async (message: unknown): Promise<unknown> => {
+  return async (
+    message: unknown,
+    onProtectedWrite: (confirm: () => void) => void = (confirm) => confirm(),
+  ): Promise<unknown> => {
     try {
       if (
         !fields(message, ['jsonrpc', 'id', 'method', 'params'], ['jsonrpc', 'method']) ||
@@ -334,7 +343,7 @@ function create(ports: Ports) {
               ...safe,
               method: 'readText',
             });
-            return denied ? reply(refusal(denied, true)) : error(INVALID);
+            return denied ? reply(refusal(denied, true, onProtectedWrite)) : error(INVALID);
           }
           safe.options = hasDeep ? { deep: options.deep as boolean } : {};
         }
@@ -343,13 +352,13 @@ function create(ports: Ports) {
         const target = readTarget(args);
         if (!target || !validNodeOptions(p.name, args)) return error(INVALID);
         const denied = await ports.unsupported?.('unsupported', { ...target, method: 'other' });
-        return denied ? reply(refusal(denied, true)) : error(METHOD);
+        return denied ? reply(refusal(denied, true, onProtectedWrite)) : error(METHOD);
       } else {
         const denied = await ports.unsupported?.('unsupported');
-        return denied ? reply(refusal(denied, false)) : error(METHOD);
+        return denied ? reply(refusal(denied, false, onProtectedWrite)) : error(METHOD);
       }
       if (!object(result) || (result.ok !== true && result.ok !== false)) return error(INTERNAL);
-      if (!result.ok) return reply(refusal(result, p.name === 'readText'));
+      if (!result.ok) return reply(refusal(result, p.name === 'readText', onProtectedWrite));
       const content: Content[] = [];
       if (p.name === 'current_task') {
         if (!('task' in result)) return error(INTERNAL);
@@ -364,6 +373,7 @@ function create(ports: Ports) {
         const next = snapshotContent(result.snapshot, result.image);
         if (!next) return error(INTERNAL);
         content.push(...next);
+        if (result.confirmWrite) onProtectedWrite(result.confirmWrite);
       }
       return reply({ content });
     } catch {

@@ -1,6 +1,7 @@
 import type { Trace } from './preparation-trace.ts';
 import type { PreparationFailure } from './preparation-failure.ts';
 import type { Socket } from 'node:net';
+import type { CDPSession, Response } from 'playwright-core';
 import type { createPreparationRuntime } from '../main.ts';
 import type { prepareDomCollector } from './browser/collect-dom.ts';
 import type { attachOwnerWindow } from './ui/owner-window.ts';
@@ -44,11 +45,11 @@ type OwnerPage = Parameters<typeof attachOwnerWindow>[0]['page'];
 type Page = OwnerPage & {
   close(): Promise<void>;
   on(event: 'close', listener: () => void): unknown;
-  goto(url: string, options?: { waitUntil: 'commit' }): Promise<unknown>;
+  goto(url: string, options?: { waitUntil: 'commit' }): Promise<Response | null>;
 };
 type Context = OwnerContext & {
   newPage(): Promise<Page>;
-  newCDPSession(page: Page): Promise<Cdp & Parameters<typeof protectSourceNetwork>[0]>;
+  newCDPSession(page: Page): Promise<CDPSession>;
   close(): Promise<void>;
 };
 type Chrome = {
@@ -306,7 +307,7 @@ async function createInstalled(options: Options) {
           trace({ operation, outcome: 'start' });
         }
         const startedAt = performance.now();
-        const response = await handler(request);
+        const response = await handler(request, control);
         const packet = response as McpReply | undefined;
         const content = Array.isArray(packet?.result?.content) ? packet.result.content : undefined;
         const protectedReply =
@@ -314,7 +315,23 @@ async function createInstalled(options: Options) {
           packet?.result &&
           (packet.result.isError !== true || (content?.length ?? 0) > 1);
         const cancelWrite = () => socket.destroy();
+        let trackRead = false;
         if (protectedReply && current()) {
+          const confirmWrite = control.onWrite;
+          control.onWrite = (observation) => {
+            pendingProtectedWrites.delete(cancelWrite);
+            confirmWrite?.(observation);
+            if (!trackRead || !current()) return;
+            progress.pendingWrites--;
+            if (observation === 'sent') progress.sent = true;
+            if (observation === 'unobserved') progress.writeUnobserved = true;
+            if (observation === 'unavailable') progress.failure = 'read-send-failed';
+            trace(
+              observation === 'unavailable'
+                ? { operation: 'read-send', outcome: 'failed', reason: 'unavailable' }
+                : { operation: 'read-send', outcome: observation === 'sent' ? 'ok' : 'pending' },
+            );
+          };
           control.beforeWrite = (reply) => {
             if (current() && runtime!.canPublish()) {
               pendingProtectedWrites.add(cancelWrite);
@@ -324,9 +341,12 @@ async function createInstalled(options: Options) {
             control.onWrite = undefined;
             return sessionError('session-revoked');
           };
-          control.onWrite = () => pendingProtectedWrites.delete(cancelWrite);
         }
-        if (!current()) return protectedReply ? sessionError('session-revoked') : response;
+        if (!current()) {
+          control.onWrite?.('unavailable');
+          control.onWrite = undefined;
+          return protectedReply ? sessionError('session-revoked') : response;
+        }
         const rpcReason = rpcRefusal(packet);
         if (request.method === 'tools/list') {
           const tools = packet?.result?.tools;
@@ -369,19 +389,7 @@ async function createInstalled(options: Options) {
         } else {
           trace({ operation, outcome: 'ok', ...elapsed(startedAt) });
           if (operation === 'readText') {
-            control.onWrite = (observation) => {
-              pendingProtectedWrites.delete(cancelWrite);
-              if (!current()) return;
-              progress.pendingWrites--;
-              if (observation === 'sent') progress.sent = true;
-              if (observation === 'unobserved') progress.writeUnobserved = true;
-              if (observation === 'unavailable') progress.failure = 'read-send-failed';
-              trace(
-                observation === 'unavailable'
-                  ? { operation: 'read-send', outcome: 'failed', reason: 'unavailable' }
-                  : { operation: 'read-send', outcome: observation === 'sent' ? 'ok' : 'pending' },
-              );
-            };
+            trackRead = true;
             progress.pendingWrites++;
           }
         }
@@ -589,6 +597,7 @@ async function createInstalled(options: Options) {
             void runtime?.closeSource().catch(() => {});
           };
           let openingNavigation = true;
+          let openingFallback: NavigationFailure | undefined;
           let rejectOpening: (() => void) | undefined;
           function sourceLoadFailed(reason: NavigationFailure) {
             if (closed || generation !== token) return;
@@ -637,6 +646,22 @@ async function createInstalled(options: Options) {
           check();
           const network: Parameters<typeof protectSourceNetwork>[0] =
             await sourceContext.newCDPSession(page);
+          let navigation:
+            | {
+                loaderId: string;
+                requestId?: string;
+                committed: boolean;
+                handoff: boolean;
+                loginIntent?: { url: string; method: 'GET' | 'POST' };
+              }
+            | undefined;
+          let refusedRequestId: string | undefined;
+          const noteRefusedOrigin = (requestId: string) => {
+            if (closed || generation !== token) return;
+            if (navigation?.requestId === requestId && !navigation.committed)
+              sourceLoadFailed('unexpected-origin');
+            else refusedRequestId = requestId;
+          };
           await protectSourceNetwork(
             network,
             url.origin,
@@ -652,11 +677,13 @@ async function createInstalled(options: Options) {
                 }
               }
             },
+            noteRefusedOrigin,
           );
           check();
           completeStage(stageStartedAt);
           stageStartedAt = startStage('source-collector');
-          cdp = await sourceContext.newCDPSession(page);
+          const navigationCdp: CDPSession = await sourceContext.newCDPSession(page);
+          cdp = navigationCdp;
           check();
           collector = await prepare(cdp, {
             sourceHost: url.hostname,
@@ -666,19 +693,10 @@ async function createInstalled(options: Options) {
           check();
           completeStage(stageStartedAt);
           const localCollector = collector;
-          const { frameTree } = await network.send('Page.getFrameTree');
+          const { frameTree } = await navigationCdp.send('Page.getFrameTree');
           const frameId = frameTree.frame.id;
-          let navigation:
-            | {
-                loaderId: string;
-                requestId?: string;
-                allowed: boolean;
-                committed: boolean;
-                fromLoginAction: boolean;
-              }
-            | undefined;
           let timer: ReturnType<typeof setTimeout> | undefined;
-          let requestedNavigation: { url: string; form: boolean } | undefined;
+          let loginIntent: NonNullable<typeof navigation>['loginIntent'];
           const clearDeadline = () => {
             clearTimeout(timer);
             timer = undefined;
@@ -686,74 +704,121 @@ async function createInstalled(options: Options) {
           clearSourceNavigation = () => {
             clearDeadline();
             navigation = undefined;
+            loginIntent = undefined;
+            refusedRequestId = undefined;
           };
           sourceNavigationPending = () => timer !== undefined;
           const sourceCurrent = () => !closed && generation === token;
           const startDeadline = () => {
             clearDeadline();
             timer = setTimeout(
-              () =>
-                sourceLoadFailed(navigation?.allowed === false ? 'unexpected-origin' : 'timeout'),
+              () => sourceLoadFailed(openingFallback ?? 'timeout'),
               navigationDeadlineMs,
             );
           };
           const beginNavigation = (loaderId: string): NonNullable<typeof navigation> => {
-            const started = { loaderId, allowed: true, committed: false, fromLoginAction: false };
+            const started = { loaderId, committed: false, handoff: false };
             navigation = started;
             startDeadline();
             return started;
           };
-          network.on('Page.frameRequestedNavigation', (event) => {
+          navigationCdp.on('Page.frameRequestedNavigation', (event) => {
             if (event.frameId !== frameId || !sourceCurrent()) return;
-            requestedNavigation = {
-              url: event.url,
-              form: event.reason === 'formSubmissionGet' || event.reason === 'formSubmissionPost',
-            };
-            if (event.reason !== 'scriptInitiated' && !requestedNavigation.form)
-              requestedNavigation = undefined;
+            const method =
+              event.reason === 'formSubmissionGet'
+                ? 'GET'
+                : event.reason === 'formSubmissionPost'
+                  ? 'POST'
+                  : undefined;
+            const origin = httpsRequestOrigin(event.url);
+            loginIntent =
+              localCollector.takeLoginNavigation(method ? origin : undefined) &&
+              method &&
+              manualLogin &&
+              event.disposition === 'currentTab'
+                ? { url: event.url, method }
+                : undefined;
           });
-          network.on('Page.frameStartedNavigating', (event) => {
+          navigationCdp.on('Page.frameStartedNavigating', (event) => {
+            if (event.frameId !== frameId || !sourceCurrent()) return;
             if (
-              event.frameId === frameId &&
-              sourceCurrent() &&
               event.navigationType !== 'sameDocument' &&
-              event.navigationType !== 'historySameDocument' &&
-              navigation?.loaderId !== event.loaderId
-            )
-              beginNavigation(event.loaderId);
+              event.navigationType !== 'historySameDocument'
+            ) {
+              const started =
+                navigation?.loaderId === event.loaderId
+                  ? navigation
+                  : beginNavigation(event.loaderId);
+              if (event.navigationType !== 'differentDocument') {
+                started.loginIntent = undefined;
+                started.handoff = false;
+              } else if (loginIntent?.url === event.url) {
+                started.loginIntent = loginIntent;
+              }
+            }
+            loginIntent = undefined;
           });
-          network.on('Network.requestWillBeSent', (event) => {
+          navigationCdp.on('Network.requestWillBeSent', (event) => {
             if (event.type !== 'Document' || event.frameId !== frameId || !sourceCurrent()) return;
             const destination = httpsRequestOrigin(event.request.url);
             const allowed =
               destination !== undefined &&
               allowsSourceDocument(destination, url.origin, true, loginPolicy);
+            if (
+              navigation?.loaderId !== event.loaderId &&
+              (event.redirectResponse || (navigation && !navigation.committed))
+            )
+              return;
             const current =
               navigation?.loaderId === event.loaderId
                 ? navigation
                 : beginNavigation(event.loaderId);
             if (!current.requestId) {
-              current.fromLoginAction =
-                requestedNavigation?.url === event.request.url &&
-                (requestedNavigation.form || event.hasUserGesture === true);
-              requestedNavigation = undefined;
-              if (!current.fromLoginAction) localCollector.resetManualInput();
+              const intent = current.loginIntent ?? loginIntent;
+              loginIntent = undefined;
+              current.loginIntent = undefined;
+              current.handoff =
+                intent?.url === event.request.url &&
+                intent.method === event.request.method &&
+                !event.redirectResponse;
+              current.requestId = event.requestId;
+            } else if (current.requestId !== event.requestId || !event.redirectResponse) {
+              current.handoff = false;
+              current.requestId = event.requestId;
             }
-            current.requestId = event.requestId;
-            current.allowed = allowed;
+            if (!allowed || refusedRequestId === event.requestId)
+              sourceLoadFailed('unexpected-origin');
           });
-          network.on('Page.frameNavigated', ({ frame }) => {
+          navigationCdp.on('Page.frameNavigated', ({ frame }) => {
             if (frame.id !== frameId || frame.parentId || !sourceCurrent()) return;
-            if (navigation?.loaderId === frame.loaderId) {
+            const origin = httpsRequestOrigin(frame.url);
+            if (
+              navigation?.loaderId === frame.loaderId &&
+              origin &&
+              allowsSourceDocument(origin, url.origin, true, loginPolicy)
+            ) {
               navigation.committed = true;
               clearDeadline();
             }
-            if (navigation?.loaderId !== frame.loaderId || !navigation.fromLoginAction)
-              localCollector.resetManualInput();
-            requestedNavigation = undefined;
+            localCollector.finishLoginNavigation(
+              manualLogin &&
+                origin === url.origin &&
+                navigation?.committed &&
+                navigation.loaderId === frame.loaderId &&
+                navigation.handoff
+                ? frame.loaderId
+                : undefined,
+            );
+            loginIntent = undefined;
           });
-          network.on('Network.responseReceived', (event) => {
-            if (navigation?.requestId !== event.requestId || !sourceCurrent()) return;
+          navigationCdp.on('Network.responseReceived', (event) => {
+            if (
+              navigation?.requestId !== event.requestId ||
+              navigation.loaderId !== event.loaderId ||
+              event.type !== 'Document' ||
+              !sourceCurrent()
+            )
+              return;
             const status = event.response.status;
             const reason =
               status >= 100 && status < 200
@@ -770,7 +835,7 @@ async function createInstalled(options: Options) {
             trace({ operation: 'source-response', outcome: 'ok', reason });
             if (status >= 400 && status < 600) sourceLoadFailed('http-error');
           });
-          network.on('Network.loadingFailed', (event) => {
+          navigationCdp.on('Network.loadingFailed', (event) => {
             if (
               navigation?.requestId !== event.requestId ||
               navigation.committed ||
@@ -779,13 +844,12 @@ async function createInstalled(options: Options) {
               return;
             trace({ operation: 'source-response', outcome: 'failed', reason: 'request-failed' });
             const code = event.errorText;
-            if (!navigation.allowed) sourceLoadFailed('unexpected-origin');
-            else if (tlsFailures.has(code)) sourceLoadFailed('tls-error');
+            if (tlsFailures.has(code)) sourceLoadFailed('tls-error');
             else if (code === 'net::ERR_TIMED_OUT' || code === 'net::ERR_CONNECTION_TIMED_OUT')
               sourceLoadFailed('timeout');
             else if (code !== 'net::ERR_ABORTED') sourceLoadFailed('request-failed');
           });
-          await network.send('Network.enable');
+          await navigationCdp.send('Network.enable');
           check();
           finishLogin = () => {
             if (sourceNavigationPending()) return Promise.resolve('login-pending');
@@ -910,20 +974,30 @@ async function createInstalled(options: Options) {
           stageStartedAt = startStage('source-navigation');
           startDeadline();
           try {
+            const failedNavigation = new Promise<never>((_, reject) => {
+              rejectOpening = () => reject(new Error('source-navigation-failed'));
+            });
             await Promise.race([
-              new Promise<never>((_, reject) => {
-                rejectOpening = () => reject(new Error('source-navigation-failed'));
-              }),
-              page.goto(url.href, { waitUntil: 'commit' }),
+              failedNavigation,
+              page.goto(url.href, { waitUntil: 'commit' }).then(
+                (response) => {
+                  const status = response?.status();
+                  if (status !== undefined && status >= 400 && status < 600)
+                    sourceLoadFailed('http-error');
+                },
+                async (error: unknown) => {
+                  if (!sourceCurrent() || openingFailure !== 'internal') throw error;
+                  const timeout = error instanceof Error && error.name === 'TimeoutError';
+                  openingFallback = timeout ? 'timeout' : 'request-failed';
+                  if (timeout || timer === undefined) {
+                    // Give any already queued browser observation precedence over the fallback.
+                    await navigationCdp.send('Page.getFrameTree').catch(() => {});
+                    sourceLoadFailed(openingFallback);
+                  }
+                  return failedNavigation;
+                },
+              ),
             ]);
-          } catch (error) {
-            if (openingFailure === 'internal')
-              sourceLoadFailed(
-                error instanceof Error && error.name === 'TimeoutError'
-                  ? 'timeout'
-                  : 'request-failed',
-              );
-            throw error;
           } finally {
             rejectOpening = undefined;
           }

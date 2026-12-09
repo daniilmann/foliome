@@ -1,4 +1,5 @@
 const { randomUUID } = require('node:crypto') as typeof import('node:crypto');
+import type { ResponseControl } from './adapters/channel/admission.ts';
 import type { prepareDomCollector } from './adapters/browser/collect-dom.ts';
 import type { createActionProtocol, LogProtocolEvent } from './adapters/store/action-protocol.ts';
 import type { createTextSnapshotStore } from './adapters/store/text-snapshot-store.ts';
@@ -48,7 +49,7 @@ type Session = {
   confirmed: boolean;
   number: number;
   busy: boolean;
-  issued?: { generation: number | undefined; first: number; latest: number };
+  issued?: { generation: number | undefined; numbers: Set<number> };
   denials?: Record<DenialBudget, number>;
   observation?: Awaited<ReturnType<Collector['observeTargets']>> &
     Pick<Scope, 'sessionId' | 'sourceId' | 'accessId'> & {
@@ -211,7 +212,8 @@ function create(ports: Ports, scope: Scope) {
   async function capture(session: Session, number: number, reportFilterFailure?: () => void) {
     return captureCabinetSnapshot(
       {
-        collect: (reportText) => ports.browser.collectFrame(number, reportText),
+        collect: (reportText, filterFailed) =>
+          ports.browser.collectFrame(number, reportText, filterFailed),
         requireBinding: true,
         reportFilterFailure,
         capturePng: (viewport) => ports.browser.capturePng(viewport),
@@ -338,15 +340,26 @@ function create(ports: Ports, scope: Scope) {
       const number = Number(observation.rowId);
       if (!Number.isSafeInteger(number) || number < 1)
         return { ok: false as const, code: 'limit' as const };
-      session.issued = {
-        generation: channelGeneration,
-        first: issued(session)?.first ?? number,
-        latest: number,
+      const confirmWrite = () => {
+        if (
+          get() !== session ||
+          session.observation !== observation ||
+          observation.consumed ||
+          observation.rowId !== BigInt(number) ||
+          session.number !== snapshot.snapshot
+        )
+          return;
+        const binding = (session.issued = issued(session) ?? {
+          generation: channelGeneration,
+          numbers: new Set<number>(),
+        });
+        binding.numbers.add(number);
       };
       return {
         ok: true as const,
         snapshot: { ...snapshot, snapshot: number },
         image: 'bytes' in image ? { ...image, snapshotNumber: number } : image,
+        confirmWrite,
       };
     }
     async function controlledRead(command: {
@@ -364,12 +377,11 @@ function create(ports: Ports, scope: Scope) {
       const requested = command.snapshotNumber;
       // Only the latest issued row can resolve a node. Older references in this generation
       // can receive a new snapshot through the usual stale refusal.
-      const reference =
-        !binding || requested < binding.first || requested > binding.latest
-          ? 'unbound'
-          : requested !== binding.latest || BigInt(requested) !== observation.rowId
-            ? 'stale'
-            : undefined;
+      const reference = !binding?.numbers.has(requested)
+        ? 'unbound'
+        : BigInt(requested) !== observation.rowId
+          ? 'stale'
+          : undefined;
       session.busy = true;
       try {
         const collectTarget = Object.assign(
@@ -411,7 +423,9 @@ function create(ports: Ports, scope: Scope) {
           observe(event) {
             if (current === session) ports.observeRead?.(event);
           },
-          onProtocolUnavailable: () => revokeForProtocol(session),
+          onProtocolUnavailable: (id) => {
+            if (id === session.sessionId) return revokeForProtocol(session);
+          },
           denialBudget: {
             record(id, kind) {
               if (id !== session.sessionId || !active(session) || !session.denials)
@@ -445,7 +459,7 @@ function create(ports: Ports, scope: Scope) {
         session.busy = false;
       }
     }
-    return createPreparationMcp({
+    const handle = createPreparationMcp({
       async unsupported(_category, target) {
         if (target) {
           const result = await controlledRead({
@@ -498,6 +512,17 @@ function create(ports: Ports, scope: Scope) {
         return controlledRead({ method: 'readText', actionClass: 'read', ...args });
       },
     });
+    return (request: unknown, control?: ResponseControl) =>
+      handle(
+        request,
+        control
+          ? (confirm) => {
+              control.onWrite = (observation) => {
+                if (observation === 'sent') confirm();
+              };
+            }
+          : undefined,
+      );
   }
   return {
     open,

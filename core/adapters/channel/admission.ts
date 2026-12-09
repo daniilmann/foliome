@@ -36,7 +36,7 @@ type Request = {
   params?: Record<string, unknown>;
 };
 type WriteObservation = 'sent' | 'unavailable' | 'unobserved';
-type ResponseControl = {
+export type ResponseControl = {
   beforeWrite?: (response: unknown) => unknown;
   onWrite?: (observation: WriteObservation) => void;
 };
@@ -125,7 +125,9 @@ function observeWrite(
   const closed = () => finish('unobserved');
   socket.once('close', closed);
   try {
-    const written = socket.write(line, (error) => finish(error ? 'unavailable' : 'sent'));
+    const written = socket.write(line, (error) =>
+      finish(error || socket.destroyed ? 'unavailable' : 'sent'),
+    );
     if (socket.destroyed) finish('unavailable');
     return written;
   } catch (error) {

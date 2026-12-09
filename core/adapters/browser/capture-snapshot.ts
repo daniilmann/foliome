@@ -40,7 +40,7 @@ type Deviation = Readonly<{
   elapsedMs: number;
 }>;
 type Ports = Readonly<{
-  collect: (reportText: (frame: TextFrame) => void) => Promise<Frame>;
+  collect: (reportText: (frame: TextFrame) => void, filterFailed: () => void) => Promise<Frame>;
   requireBinding?: boolean;
   capturePng: (viewport?: Viewport) => Promise<Buffer>;
   now: () => number;
@@ -250,9 +250,14 @@ async function capture(
     try {
       const frame = await bounded(() => {
         if (!currentSession()) throw new SessionRevoked();
-        return ports.collect((frame) => {
-          if (listening && !reported) reported = { frame, text: filter(frame) };
-        });
+        return ports.collect(
+          (frame) => {
+            if (listening && !reported) reported = { frame, text: filter(frame) };
+          },
+          () => {
+            if (listening) throw new FilterFailure();
+          },
+        );
       }, remaining());
       if (
         reported &&

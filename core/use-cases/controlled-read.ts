@@ -196,7 +196,7 @@ function create(ports: Ports) {
       const unavailable = async (operation: 'read-verdict' | 'read-outcome' | 'read-snapshot') => {
         observe({ operation, outcome: 'failed', reason: 'protocol-unavailable' });
         try {
-          if (active()) await ports.onProtocolUnavailable(session.sessionId);
+          await ports.onProtocolUnavailable(session.sessionId);
         } catch {
           // The revocation port withdraws the session before releasing resources.
         }

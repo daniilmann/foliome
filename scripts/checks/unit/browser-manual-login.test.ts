@@ -62,6 +62,9 @@ async function observe(
     scan: () => void;
     activation: { isActive: boolean };
     manual: () => boolean;
+    navigate: (form: Form, userInitiated: boolean, trusted?: boolean) => void;
+    replaceDocument: () => void;
+    takeLoginNavigation: () => boolean;
   }) => void,
 ) {
   const { prepareDomCollector } = await import('../../../core/adapters/browser/collect-dom.ts');
@@ -72,6 +75,7 @@ async function observe(
   const password = new Input('password');
   let scan = () => {};
   const frame = {};
+  let onNavigate: ((event: object) => void) | undefined;
   const collector = await prepareDomCollector(
     {
       on: events.on.bind(events),
@@ -79,7 +83,9 @@ async function observe(
       async detach() {},
       async send(method, params) {
         if (method === 'Page.getFrameTree') {
-          return { frameTree: { frame: { id: 'root', url: location.href } } };
+          return {
+            frameTree: { frame: { id: 'root', url: location.href, loaderId: 'original' } },
+          };
         }
         if (method === 'Page.addScriptToEvaluateOnNewDocument') {
           events.emit('Runtime.executionContextCreated', {
@@ -98,7 +104,14 @@ async function observe(
             HTMLInputElement: Input,
             HTMLTextAreaElement: class {},
             HTMLButtonElement: Button,
+            HTMLFormElement: Form,
             InputEvent: EditEvent,
+            URL,
+            navigation: {
+              addEventListener(_type: string, handler: (event: object) => void) {
+                onNavigate = handler;
+              },
+            },
             NodeFilter: { SHOW_ELEMENT: 1 },
             document: {
               documentElement: {},
@@ -145,6 +158,21 @@ async function observe(
       scan,
       activation,
       manual: () => collector.loginObservations().manualInputSeen,
+      navigate(form, userInitiated, isTrusted = true) {
+        onNavigate?.({
+          sourceElement: form,
+          isTrusted,
+          userInitiated,
+          navigationType: 'push',
+          destination: { sameDocument: false, url: location.href },
+        });
+      },
+      replaceDocument() {
+        events.emit('Page.frameNavigated', {
+          frame: { id: 'root', url: location.href, loaderId: 'replacement' },
+        });
+      },
+      takeLoginNavigation: () => collector.takeLoginNavigation(location.origin),
     });
   } finally {
     await collector.close();
@@ -195,4 +223,26 @@ test('косвенные признаки и неподходящие элеме
     dispatch('click', new Button(new Form([new Input('text')])));
     assert.equal(manual(), false);
   });
+});
+
+test('перенос требует браузерного действия в исходном документе и расходуется один раз', async () => {
+  await observe(
+    ({ password, dispatch, navigate, replaceDocument, takeLoginNavigation, manual }) => {
+      const form = new Form([password]);
+      dispatch('input', password);
+      navigate(form, false);
+      assert.equal(takeLoginNavigation(), false);
+      navigate(form, true, false);
+      assert.equal(takeLoginNavigation(), false);
+      navigate(form, true);
+      assert.equal(takeLoginNavigation(), true);
+      assert.equal(takeLoginNavigation(), false);
+      navigate(form, true);
+      replaceDocument();
+      navigate(form, true);
+      dispatch('input', password);
+      assert.equal(takeLoginNavigation(), false);
+      assert.equal(manual(), false);
+    },
+  );
 });
