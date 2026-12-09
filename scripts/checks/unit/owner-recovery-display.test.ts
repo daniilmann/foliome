@@ -348,7 +348,7 @@ const displayFence = {
   sourceReceipt: 'f'.repeat(64),
 };
 
-test('keeps admission closed for stale boot evidence or a mismatched recovery pair', async (t) => {
+test('observes only a bound current recovery fence', async (t) => {
   const read = (fence: DisplayFence) =>
     readRecoveryDisplayConfirmation(displayHandoff, ownerUid, { readFence: async () => fence });
   await t.test('absence is distinct from an empty or boot fence', async () => {
@@ -450,7 +450,7 @@ const canceled: SavedResult = {
   retrySha: retryCard.sha,
 };
 
-test('retries only the exact pending pair and repeats committed state safely', async (t) => {
+test('marks only the exact canceled update card for retry', async (t) => {
   await t.test('marks the exact canceled update', () => {
     assert.deepEqual(releaseCardWithRetry(retryCard, canceled, displayHandoff.current), {
       ...retryCard,
@@ -473,7 +473,7 @@ test('retries only the exact pending pair and repeats committed state safely', a
   });
 });
 
-test('cancels administrator confirmation without applying either update', async () => {
+test('adds no retry marker without a saved cancellation', async () => {
   const { createHash }: typeof import('node:crypto') = require('node:crypto');
   const { kind, sha, current, previous, version, fromVersion, workflow, password } = displayHandoff;
   const oldConfirmation = createHash('sha256')

@@ -63,7 +63,7 @@ test('успешное обновление показывает подтвер�
   ]);
 });
 
-test('cancels administrator confirmation without applying either update', async () => {
+test('reports the canceled update without promising a retry', async () => {
   assert.deepEqual(await windowStatus({ code: 'admin-canceled' }), [
     'Ввод пароля отменён. Изменения не применены. Код admin-canceled.',
   ]);
@@ -123,7 +123,7 @@ async function windowCards(card: object): Promise<unknown[]> {
   });
 }
 
-test('retries only the exact pending pair and repeats committed state safely', async (t) => {
+test('preserves a valid retry marker only on an update card', async (t) => {
   await t.test('accepts a trusted retry marker on an ordinary update card', async () => {
     assert.deepEqual(await windowCards({ ...updateCard, retry: true }), [
       { ...updateCard, retry: true },
