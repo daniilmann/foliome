@@ -329,7 +329,8 @@ test('принимает подтверждённый legacy executor без с�
   const install = executorInstaller(directory, {
     home,
     uid: process.getuid?.(),
-    gid: process.getgid?.(),
+    // The receipt inherits its group from the temporary parent directory on macOS.
+    gid: (await fs.stat(directory)).gid,
     effects: ports,
   });
   const owner = { uid: 501 };
