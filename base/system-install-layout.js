@@ -307,7 +307,7 @@ function ownerEntry(root, agent, { codex, home, codexHome, tmp, sha }) {
 }
 
 function worker(root, agent, { codex, home, codexHome, client, work, tmp, sha }) {
-  const server = `mcp_servers={ foliome = { command = "${client}", enabled_tools = ${JSON.stringify(tools)}, required = true } }`;
+  const server = `mcp_servers={ foliome = { command = "${client}", enabled_tools = ${JSON.stringify(tools)}, required = true, omit_tools_from=["code_mode","deferred"] } }`;
   return lines(
     ...workerGuard(root, agent),
     ...(sha
