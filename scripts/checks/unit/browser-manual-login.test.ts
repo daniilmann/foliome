@@ -1,13 +1,28 @@
 const assert: typeof import('node:assert/strict') = require('node:assert/strict');
 const { EventEmitter }: typeof import('node:events') = require('node:events');
 const { test }: typeof import('node:test') = require('node:test');
-const { runInNewContext }: typeof import('node:vm') = require('node:vm');
+const { createContext, runInContext }: typeof import('node:vm') = require('node:vm');
+const { mkdtemp, rm }: typeof import('node:fs/promises') = require('node:fs/promises');
+const { tmpdir }: typeof import('node:os') = require('node:os');
+const { join }: typeof import('node:path') = require('node:path');
+
+const sourceUrl = 'https://source.example/';
+const submitUrl = new URL('/sign-in', sourceUrl).href;
+const returnUrl = new URL('/home', sourceUrl).href;
+const ownerOrigin = 'https://foliome-owner.invalid';
+const confirmationPath = '/preparation/login-complete';
+
+type Binding = import('../../../core/adapters/browser/collect-dom.ts').LoginSubmission;
+type OwnerContext = Parameters<
+  typeof import('../../../core/adapters/ui/owner-window.ts').attachOwnerWindow
+>[0]['context'];
 
 class Input {
   readonly type: string;
   readonly autocomplete: string;
   readonly visible: boolean;
   value = '';
+  form?: Form;
   constructor(type: string, autocomplete = '', visible = true) {
     this.type = type;
     this.autocomplete = autocomplete;
@@ -26,8 +41,15 @@ class Input {
 
 class Form {
   readonly elements: Input[];
-  constructor(elements: Input[]) {
+  readonly method = 'post';
+  readonly target = '';
+  readonly action = submitUrl;
+  readonly isConnected = true;
+  readonly ownerDocument?: object;
+  constructor(elements: Input[], ownerDocument?: object) {
     this.elements = elements;
+    this.ownerDocument = ownerDocument;
+    for (const element of elements) element.form = this;
   }
 }
 
@@ -48,6 +70,9 @@ class Button {
   getClientRects() {
     return [{ width: 10, height: 10 }];
   }
+  hasAttribute() {
+    return false;
+  }
   matches(selector: string) {
     return selector === ':disabled' && this.disabled;
   }
@@ -55,124 +80,290 @@ class Button {
 
 class EditEvent {}
 
-async function observe(
-  run: (fixture: {
-    password: Input;
-    dispatch: (type: string, target: object, trusted?: boolean, edit?: boolean) => void;
-    scan: () => void;
-    activation: { isActive: boolean };
-    manual: () => boolean;
-    navigate: (form: Form, userInitiated: boolean, trusted?: boolean) => void;
-    replaceDocument: () => void;
-    takeLoginNavigation: () => boolean;
-  }) => void,
-) {
-  const { prepareDomCollector } = await import('../../../core/adapters/browser/collect-dom.ts');
-  const location = new URL('https://source.example/');
-  const events = new EventEmitter();
-  const listeners = new Map<string, (event: object) => void>();
-  const activation = { isActive: false };
-  const password = new Input('password');
-  let scan = () => {};
-  const frame = {};
-  let onNavigate: ((event: object) => void) | undefined;
-  const collector = await prepareDomCollector(
-    {
-      on: events.on.bind(events),
-      off: events.off.bind(events),
-      async detach() {},
-      async send(method, params) {
-        if (method === 'Page.getFrameTree') {
+function sourceBrowser() {
+  const cdp = new EventEmitter();
+  let frame = { id: 'root', url: 'about:blank', loaderId: 'blank' };
+  let contextId = 0;
+  let script: Record<string, unknown> | undefined;
+  let world: ReturnType<typeof createContext>;
+  let source: ReturnType<typeof installWorld>;
+  let beforeLoginActive: (() => Promise<void>) | undefined;
+  let heldSubmission: Array<() => void> | undefined;
+
+  function installWorld({ source, worldName }: Record<string, unknown>, fields: Input[]) {
+    const id = ++contextId;
+    const location = new URL(frame.url);
+    const listeners = new Map<string, (event: object) => void>();
+    const timers: (() => void)[] = [];
+    const activation = { isActive: false };
+    let scan = () => {};
+    let onNavigate: ((event: object) => void) | undefined;
+    const document = {
+      documentElement: {},
+      createTreeWalker() {
+        const controls = [...fields];
+        return { nextNode: () => controls.shift() };
+      },
+    };
+    world = createContext({
+      location,
+      length: 0,
+      navigator: { userActivation: activation },
+      HTMLInputElement: Input,
+      HTMLTextAreaElement: class {},
+      HTMLButtonElement: Button,
+      HTMLFormElement: Form,
+      InputEvent: EditEvent,
+      URL,
+      navigation: {
+        addEventListener(_type: string, handler: (event: object) => void) {
+          onNavigate = handler;
+        },
+        removeEventListener() {},
+      },
+      NodeFilter: { SHOW_ELEMENT: 1 },
+      document,
+      addEventListener(type: string, handler: (event: object) => void) {
+        listeners.set(type, handler);
+      },
+      removeEventListener() {},
+      MutationObserver: class {
+        constructor(callback: () => void) {
+          scan = callback;
+        }
+        observe() {}
+        disconnect() {}
+      },
+      setInterval() {},
+      clearInterval() {},
+      setTimeout: (callback: () => void) => timers.push(callback),
+      queueMicrotask,
+      __foliomeLoginObservation(payload: string) {
+        const deliver = () =>
+          cdp.emit('Runtime.bindingCalled', {
+            name: '__foliomeLoginObservation',
+            executionContextId: id,
+            payload,
+          });
+        if (heldSubmission && JSON.parse(payload).type.startsWith('login-')) {
+          heldSubmission.push(deliver);
+        } else deliver();
+      },
+    });
+    Object.assign(world, { window: world, top: world });
+    cdp.emit('Runtime.executionContextCreated', {
+      context: { id, name: worldName, origin: location.origin, auxData: { frameId: frame.id } },
+    });
+    runInContext(String(source), world);
+    return {
+      activation,
+      scan,
+      form: new Form(fields, document),
+      dispatch(
+        type: string,
+        target: object,
+        init: Record<string, unknown> = {},
+        edit = type === 'input',
+      ) {
+        const event = edit ? new EditEvent() : {};
+        const dispatched = Object.assign(event, {
+          type,
+          target,
+          isTrusted: true,
+          eventPhase: 1,
+          defaultPrevented: false,
+          composedPath: () => [target],
+          ...init,
+        });
+        listeners.get(type)?.(dispatched);
+        dispatched.eventPhase = 0;
+        return dispatched;
+      },
+      navigate(sourceElement?: Form | Button, init: Record<string, unknown> = {}) {
+        const controller = new AbortController();
+        onNavigate?.({
+          sourceElement,
+          isTrusted: true,
+          userInitiated: true,
+          navigationType: 'push',
+          destination: { sameDocument: false, url: submitUrl },
+          signal: controller.signal,
+          ...init,
+        });
+        return controller;
+      },
+      expireTask() {
+        for (const callback of timers.splice(0)) callback();
+      },
+    };
+  }
+
+  const port = Object.assign(cdp, {
+    async detach() {},
+    async send(method: string, params?: Record<string, unknown>) {
+      const backendNodeId = contextId * 10;
+      const root = { nodeType: 9, backendNodeId };
+      switch (method) {
+        case 'Page.getFrameTree':
+          return { frameTree: { frame } };
+        case 'Page.addScriptToEvaluateOnNewDocument':
+          script = params;
+          if (script && frame.url === sourceUrl) source = installWorld(script, [password]);
+          return { identifier: 'script' };
+        case 'Runtime.evaluate': {
+          if (params?.contextId !== undefined) assert.equal(params.contextId, contextId);
+          const expression = String(params?.expression);
+          if (expression === 'document') return { result: { objectId: 'document' } };
+          const value = runInContext(expression, world);
+          if (expression.includes('?.loginActive(') && beforeLoginActive) {
+            const pause = beforeLoginActive;
+            beforeLoginActive = undefined;
+            await pause();
+          }
+          return { result: { value } };
+        }
+        case 'DOM.getDocument':
+          return { root };
+        case 'DOM.describeNode':
+          return { node: root };
+        case 'DOMSnapshot.captureSnapshot': {
+          const empty = { index: [], value: [] };
           return {
-            frameTree: { frame: { id: 'root', url: location.href, loaderId: 'original' } },
+            strings: [frame.id, frame.url, '#document', 'HTML', 'visible', '1'],
+            documents: [
+              {
+                frameId: 0,
+                documentURL: 1,
+                nodes: {
+                  parentIndex: [-1, 0],
+                  nodeName: [2, 3],
+                  nodeType: [9, 1],
+                  nodeValue: [-1, -1],
+                  backendNodeId: [backendNodeId, backendNodeId + 1],
+                  attributes: [[], []],
+                  shadowRootType: empty,
+                  inputValue: empty,
+                  textValue: empty,
+                  contentDocumentIndex: empty,
+                },
+                layout: {
+                  nodeIndex: [0, 1],
+                  styles: [[], [4, 5, 4]],
+                  bounds: [
+                    [0, 0, 10, 10],
+                    [0, 0, 10, 10],
+                  ],
+                },
+              },
+            ],
           };
         }
-        if (method === 'Page.addScriptToEvaluateOnNewDocument') {
-          events.emit('Runtime.executionContextCreated', {
-            context: {
-              id: 1,
-              name: params?.worldName,
-              origin: location.origin,
-              auxData: { frameId: 'root' },
-            },
-          });
-          runInNewContext(String(params?.source), {
-            location,
-            window: frame,
-            top: frame,
-            navigator: { userActivation: activation },
-            HTMLInputElement: Input,
-            HTMLTextAreaElement: class {},
-            HTMLButtonElement: Button,
-            HTMLFormElement: Form,
-            InputEvent: EditEvent,
-            URL,
-            navigation: {
-              addEventListener(_type: string, handler: (event: object) => void) {
-                onNavigate = handler;
-              },
-            },
-            NodeFilter: { SHOW_ELEMENT: 1 },
-            document: {
-              documentElement: {},
-              createTreeWalker() {
-                const controls = [password];
-                return { nextNode: () => controls.shift() };
-              },
-            },
-            addEventListener(type: string, handler: (event: object) => void) {
-              listeners.set(type, handler);
-            },
-            MutationObserver: class {
-              constructor(callback: () => void) {
-                scan = callback;
-              }
-              observe() {}
-            },
-            setInterval() {},
-            queueMicrotask: (callback: () => void) => callback(),
-            __foliomeLoginObservation(payload: string) {
-              events.emit('Runtime.bindingCalled', {
-                name: '__foliomeLoginObservation',
-                executionContextId: 1,
-                payload,
-              });
-            },
-          });
-          return { identifier: 'script' };
-        }
-        return {};
-      },
+        case 'Page.enable':
+        case 'Page.removeScriptToEvaluateOnNewDocument':
+        case 'Runtime.enable':
+        case 'Runtime.addBinding':
+        case 'Runtime.removeBinding':
+        case 'Runtime.releaseObject':
+        case 'Network.enable':
+        case 'Network.setBypassServiceWorker':
+        case 'Fetch.enable':
+        case 'Target.setAutoAttach':
+          return {};
+        default:
+          assert.fail(`unexpected synthetic CDP command: ${method}`);
+      }
     },
-    { sourceHost: location.hostname },
-  );
+  });
+  const password = new Input('password');
+  function commit(url: string, loaderId: string, fields: Input[] = []) {
+    if (contextId) cdp.emit('Runtime.executionContextDestroyed', { executionContextId: contextId });
+    frame = { ...frame, url, loaderId };
+    cdp.emit('Page.frameNavigated', { frame });
+    if (script) source = installWorld(script, fields);
+  }
+  function start(url: string, loaderId: string) {
+    cdp.emit('Page.frameStartedNavigating', {
+      frameId: frame.id,
+      url,
+      loaderId,
+      navigationType: 'differentDocument',
+    });
+  }
+  function request(url: string, method: string, loaderId: string, redirect = false) {
+    cdp.emit('Network.requestWillBeSent', {
+      frameId: frame.id,
+      loaderId,
+      requestId: loaderId,
+      type: 'Document',
+      request: { url, method },
+      ...(redirect && { redirectResponse: {} }),
+    });
+  }
+  return {
+    port,
+    password,
+    commit,
+    start,
+    request,
+    get source() {
+      return source;
+    },
+    requested(url = submitUrl) {
+      cdp.emit('Page.frameRequestedNavigation', {
+        frameId: frame.id,
+        reason: 'formSubmissionPost',
+        url,
+        disposition: 'currentTab',
+      });
+    },
+    holdSubmissionBindings() {
+      const bindings: Array<() => void> = [];
+      heldSubmission = bindings;
+      return () => {
+        heldSubmission = undefined;
+        assert.equal(bindings.length, 2);
+        for (const deliver of bindings) deliver();
+      };
+    },
+    pauseLoginRead(pause: () => Promise<void>) {
+      beforeLoginActive = pause;
+    },
+  };
+}
+
+async function observe(
+  run: (
+    fixture: ReturnType<typeof sourceBrowser>['source'] & {
+      password: Input;
+      manual: () => boolean;
+      commit: ReturnType<typeof sourceBrowser>['commit'];
+      takeLoginNavigation: (
+        url?: string,
+        method?: 'GET' | 'POST',
+        loader?: string,
+        number?: number,
+      ) => boolean;
+      evidence: Binding[];
+    },
+  ) => void,
+) {
+  const { prepareDomCollector } = await import('../../../core/adapters/browser/collect-dom.ts');
+  const browser = sourceBrowser();
+  browser.commit(sourceUrl, 'original');
+  const evidence: Binding[] = [];
+  const collector = await prepareDomCollector(browser.port, {
+    sourceHost: new URL(sourceUrl).hostname,
+    onLoginSubmission: (entry) => evidence.push(entry),
+  });
   try {
     run({
-      password,
-      dispatch(type, target, isTrusted = true, edit = type === 'input') {
-        const event = edit ? new EditEvent() : {};
-        listeners.get(type)?.(
-          Object.assign(event, { type, target, isTrusted, composedPath: () => [target] }),
-        );
-      },
-      scan,
-      activation,
+      ...browser.source,
+      password: browser.password,
+      commit: browser.commit,
+      evidence,
       manual: () => collector.loginObservations().manualInputSeen,
-      navigate(form, userInitiated, isTrusted = true) {
-        onNavigate?.({
-          sourceElement: form,
-          isTrusted,
-          userInitiated,
-          navigationType: 'push',
-          destination: { sameDocument: false, url: location.href },
-        });
-      },
-      replaceDocument() {
-        events.emit('Page.frameNavigated', {
-          frame: { id: 'root', url: location.href, loaderId: 'replacement' },
-        });
-      },
-      takeLoginNavigation: () => collector.takeLoginNavigation(location.origin),
+      takeLoginNavigation: (url = submitUrl, method = 'POST', loader = 'original', number = 1) =>
+        collector.takeLoginNavigation(url, method, loader, number),
     });
   } finally {
     await collector.close();
@@ -211,38 +402,299 @@ test('косвенные признаки и неподходящие элеме
     dispatch('keydown', password);
     dispatch('input', new Input('text'));
     dispatch('input', new Input('password', '', false));
-    dispatch('input', password, false);
-    dispatch('input', password, true, false);
+    dispatch('input', password, { isTrusted: false });
+    dispatch('input', password, {}, false);
     dispatch('submit', form);
     activation.isActive = true;
     dispatch('submit', form);
     dispatch('click', new Button(form, 'button'));
     dispatch('click', new Button(form, 'submit', false));
     dispatch('click', new Button(form, 'submit', true, true));
-    dispatch('click', new Button(form), false);
+    dispatch('click', new Button(form), { isTrusted: false });
     dispatch('click', new Button(new Form([new Input('text')])));
     assert.equal(manual(), false);
   });
 });
 
-test('перенос требует браузерного действия в исходном документе и расходуется один раз', async () => {
-  await observe(
-    ({ password, dispatch, navigate, replaceDocument, takeLoginNavigation, manual }) => {
-      const form = new Form([password]);
-      dispatch('input', password);
-      navigate(form, false);
+test('свидетельство текущей отправки связано с запросом и расходуется один раз', async () => {
+  await observe(({ form, password, dispatch, navigate, takeLoginNavigation, evidence }) => {
+    const button = new Button(form);
+    dispatch('input', password);
+    dispatch('click', button);
+    dispatch('submit', form, { submitter: button });
+    assert.equal(takeLoginNavigation(), false);
+    navigate(button);
+    assert.deepEqual(
+      evidence.map(({ type }) => type),
+      ['login-submit', 'login-navigation'],
+    );
+    assert.equal(takeLoginNavigation(returnUrl), false);
+    assert.equal(takeLoginNavigation(submitUrl, 'GET'), false);
+    assert.equal(takeLoginNavigation(submitUrl, 'POST', 'previous'), false);
+    assert.equal(takeLoginNavigation(submitUrl, 'POST', 'original', 2), false);
+    assert.equal(takeLoginNavigation(), true);
+    assert.equal(takeLoginNavigation(), false);
+    navigate(button);
+    assert.equal(takeLoginNavigation(), false);
+  });
+});
+
+for (const invalid of [
+  'untrusted',
+  'same-document',
+  'aborted',
+  'canceled-submit',
+  'expired',
+  'replaced',
+] as const) {
+  test(`наблюдатель не переносит свидетельство формы: ${invalid}`, async () => {
+    await observe(({ form, dispatch, navigate, commit, expireTask, takeLoginNavigation }) => {
+      const button = new Button(form);
+      dispatch('click', button);
+      dispatch('submit', form, {
+        submitter: button,
+        defaultPrevented: invalid === 'canceled-submit',
+      });
+      if (invalid === 'expired') expireTask();
+      if (invalid === 'replaced') commit(returnUrl, 'replacement');
+      const navigation = navigate(button, {
+        isTrusted: invalid !== 'untrusted',
+        destination: { sameDocument: invalid === 'same-document', url: submitUrl },
+      });
+      if (invalid === 'aborted') navigation.abort();
       assert.equal(takeLoginNavigation(), false);
-      navigate(form, true, false);
-      assert.equal(takeLoginNavigation(), false);
-      navigate(form, true);
-      assert.equal(takeLoginNavigation(), true);
-      assert.equal(takeLoginNavigation(), false);
-      navigate(form, true);
-      replaceDocument();
-      navigate(form, true);
-      dispatch('input', password);
-      assert.equal(takeLoginNavigation(), false);
-      assert.equal(manual(), false);
+    });
+  });
+}
+
+type CreateKernel = typeof import('../../../core/main.ts').createInstalledKernel;
+
+async function installedBrowser(t: import('node:test').TestContext, createKernel: CreateKernel) {
+  const browser = sourceBrowser();
+  const ownerFrame = {};
+  let ownerRoute: Parameters<OwnerContext['route']>[1];
+  async function ownerRequest(
+    method: 'GET' | 'POST',
+    path: string,
+    body?: string,
+  ): Promise<string | null> {
+    const page: { body: string | null } = { body: null };
+    await ownerRoute({
+      request: () => ({
+        url: () => ownerOrigin + path,
+        method: () => method,
+        frame: () => ownerFrame,
+        isNavigationRequest: () => true,
+        allHeaders: async () => ({
+          origin: ownerOrigin,
+          'content-type': 'application/x-www-form-urlencoded',
+        }),
+        postDataBuffer: () => (body === undefined ? null : Buffer.from(body)),
+      }),
+      async abort() {},
+      async fulfill(response) {
+        assert.equal(response.status, 200);
+        page.body = response.body;
+      },
+    });
+    return page.body;
+  }
+  let owner = true;
+  const runProcess = t.mock.fn(async () => ({
+    started: true as const,
+    finished: new Promise<number>(() => {}),
+    stop() {},
+  }));
+  const directory = await mkdtemp(join(tmpdir(), 'foliome-manual-login-'));
+  const kernel = createKernel({
+    paths: {
+      home: directory,
+      app: directory,
+      data: directory,
+      channel: directory,
+      socket: join(directory, 'socket'),
+      database: join(directory, 'test.sqlite'),
+      sshConfig: join(directory, 'synthetic-ssh-config'),
     },
-  );
+    source: {
+      url: sourceUrl,
+      sessionId: 'session',
+      sourceId: 'source',
+      accessId: 'access',
+      instruction: 'synthetic preparation',
+    },
+    ownerName: 'synthetic-owner',
+    executorUid: 123,
+    configureSocket: async () => assert.fail('socket is replaced by the unit port'),
+    observeMacOS: async () => ({
+      permissions: { home: true, app: true, data: true, channel: true, socket: true },
+      adminMembers: ['root', 'synthetic-owner'],
+      canary: 'refused',
+    }),
+    runProcess,
+    async launchChrome() {
+      const isOwner = owner;
+      owner = false;
+      let connected = true;
+      return {
+        isConnected: () => connected,
+        async close() {
+          connected = false;
+        },
+        async newContext() {
+          return {
+            async close() {},
+            async route(_url, route) {
+              if (isOwner) ownerRoute = route;
+            },
+            async routeWebSocket() {},
+            async newCDPSession() {
+              return browser.port as unknown as import('playwright-core').CDPSession;
+            },
+            async newPage() {
+              const events = new EventEmitter();
+              return {
+                on: events.on.bind(events),
+                mainFrame: () => (isOwner ? ownerFrame : {}),
+                async close() {},
+                async goto() {
+                  if (isOwner) events.emit('load');
+                  else {
+                    browser.start(sourceUrl, 'original');
+                    browser.request(sourceUrl, 'GET', 'original');
+                    browser.commit(sourceUrl, 'original', [browser.password]);
+                  }
+                  return null;
+                },
+              };
+            },
+          };
+        },
+      };
+    },
+  });
+  t.after(async () => {
+    try {
+      const opened = await kernel.catch(() => undefined);
+      await opened?.close();
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+  await (await kernel).openSource();
+  return {
+    ...browser,
+    source: browser.source,
+    workerStarts: () => runProcess.mock.callCount(),
+    async confirmationBody() {
+      const page = await ownerRequest('GET', '/');
+      assert.ok(page);
+      const body = new URLSearchParams();
+      for (const name of ['sessionId', 'nonce']) {
+        const match: RegExpExecArray | null = new RegExp(`name="${name}" value="([^"]+)"`).exec(
+          page,
+        );
+        assert.ok(match?.[1]);
+        body.set(name, match[1]);
+      }
+      return body.toString();
+    },
+    post: (body: string) => ownerRequest('POST', confirmationPath, body),
+  };
+}
+
+function beginFormReturn(
+  browser: Awaited<ReturnType<typeof installedBrowser>>,
+  order: 'observed' | 'dom-first' | 'cdp-first' | 'unconfirmed' = 'observed',
+  request = { url: submitUrl, method: 'POST' },
+) {
+  const release = order === 'cdp-first' ? browser.holdSubmissionBindings() : undefined;
+  const { dispatch, form, navigate } = browser.source;
+  const button = new Button(form);
+  browser.password.value = 'synthetic';
+  dispatch('input', browser.password);
+  if (order !== 'unconfirmed') dispatch('click', button);
+  dispatch('submit', form, { submitter: button });
+  if (order === 'dom-first') navigate();
+  browser.requested();
+  if (order !== 'dom-first') navigate(button);
+  browser.start(submitUrl, 'returned');
+  browser.request(request.url, request.method, 'returned');
+  browser.request(returnUrl, 'GET', 'returned', true);
+  release?.();
+}
+
+const nextTurn = () => new Promise<void>((resolve) => setImmediate(resolve));
+
+test('подтверждение владельца привязано к согласованному переходу и актуальному документу', async (t) => {
+  const system: typeof import('../../../core/adapters/system/darwin.ts') = require('../../../core/adapters/system/darwin.ts');
+  t.mock.method(system, 'openSystemSocket', async () => ({ ok: true, async close() {} }));
+  const {
+    createInstalledKernel,
+  }: typeof import('../../../core/main.ts') = require('../../../core/main.ts');
+
+  for (const order of ['observed', 'dom-first', 'cdp-first'] as const) {
+    await t.test(`один POST владельца после связанной отправки: ${order}`, async (t) => {
+      const browser = await installedBrowser(t, createInstalledKernel);
+      const body = await browser.confirmationBody();
+      beginFormReturn(browser, order);
+      browser.commit(returnUrl, 'returned');
+      const page = await browser.post(body);
+      assert.ok(page);
+      assert.doesNotMatch(page, /Вход завершён, продолжить/);
+      await nextTurn();
+      assert.equal(browser.workerStarts(), 1);
+      assert.equal(await browser.post(body), null);
+      assert.equal(browser.workerStarts(), 1);
+    });
+  }
+
+  for (const invalid of [
+    'unconfirmed',
+    'request-method',
+    'request-address',
+    'wrong-commit',
+    'replaced-commit',
+  ] as const) {
+    await t.test(`POST оставляет допуск закрытым: ${invalid}`, async (t) => {
+      const browser = await installedBrowser(t, createInstalledKernel);
+      const body = await browser.confirmationBody();
+      beginFormReturn(browser, invalid === 'unconfirmed' ? 'unconfirmed' : 'observed', {
+        method: invalid === 'request-method' ? 'GET' : 'POST',
+        url: invalid === 'request-address' ? returnUrl : submitUrl,
+      });
+      browser.commit(returnUrl, invalid === 'wrong-commit' ? 'other' : 'returned');
+      if (invalid === 'replaced-commit') browser.commit(returnUrl, 'replacement');
+      const page = await browser.post(body);
+      assert.ok(page);
+      assert.match(page, /Завершите вход в окне источника/);
+      await nextTurn();
+      assert.equal(browser.workerStarts(), 0);
+    });
+  }
+
+  await t.test('ранний POST не подтверждает документ, вернувшийся во время проверки', async (t) => {
+    const browser = await installedBrowser(t, createInstalledKernel);
+    const body = await browser.confirmationBody();
+    const entered = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    browser.pauseLoginRead(() => {
+      entered.resolve();
+      return resume.promise;
+    });
+    const early = browser.post(body);
+    await Promise.race([
+      entered.promise,
+      early.then(() => assert.fail('POST settled before the current document was checked')),
+    ]);
+    try {
+      beginFormReturn(browser);
+      browser.commit(returnUrl, 'returned');
+    } finally {
+      resume.resolve();
+    }
+    assert.equal(await early, null);
+    await nextTurn();
+    assert.equal(browser.workerStarts(), 0);
+  });
 });
