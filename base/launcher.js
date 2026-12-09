@@ -1134,7 +1134,7 @@ async function restorePrevious(paths, updates, authority, startupFailed) {
   throw Error(failure?.code ?? 'update-failed');
 }
 
-async function recoverOwnerLaunch(paths, updates, handoff, confirm, authorize) {
+async function recoverOwnerLaunch(paths, updates, handoff, confirm, authorize, remember) {
   const { readInstallationRelease } = require('./installation-release.js');
   const { stat } = require('./install-transaction.js');
   const { requireBootEvidence, requireInstalledWorker } = require('./install-platform.js');
@@ -1177,6 +1177,7 @@ async function recoverOwnerLaunch(paths, updates, handoff, confirm, authorize) {
   try {
     const confirmation = await recoveryConfirmation(handoff);
     if (confirmation === undefined) return await checkCompleted();
+    remember?.({ confirmation, handoff, uid: paths.uid });
     const accepted = await confirm(
       'Установка прервана. Восстановить системные файлы? Нужен пароль администратора.',
       'Восстановить',
@@ -1223,7 +1224,14 @@ async function superviseOwner(paths, previousOnly, recovery) {
   const interrupted = saved && parseHandoff(saved);
   if (recovery) {
     if (previousOnly || !interrupted?.password) throw Error('restore-failed');
-    return recoverOwnerLaunch(paths, updates, interrupted, recovery.confirm, recovery.authorize);
+    return recoverOwnerLaunch(
+      paths,
+      updates,
+      interrupted,
+      recovery.confirm,
+      recovery.authorize,
+      recovery.remember,
+    );
   }
   if (interrupted) await recordHandoff(paths, updates, interrupted, 'update-failed');
   if (await stat(rootFence)) throw Error('restore-failed');
@@ -1326,6 +1334,7 @@ async function launchOwner({
   previousOnly = false,
   confirm = confirmDialog,
   authorize = (sha, confirmation) => askAdministrator(sha, undefined, confirmation),
+  rememberRecovery,
 }) {
   const { exclusive } = require('./activation-state.js');
   const { data } = await installedPaths(home, systemRoot);
@@ -1334,7 +1343,8 @@ async function launchOwner({
       home,
       systemRoot,
       supervise: (paths) => superviseOwner(paths, previousOnly),
-      recover: (paths) => superviseOwner(paths, previousOnly, { confirm, authorize }),
+      recover: (paths) =>
+        superviseOwner(paths, previousOnly, { confirm, authorize, remember: rememberRecovery }),
     }),
   );
 }
@@ -1522,6 +1532,32 @@ async function recoverApprovedRelease({ from, sha, version, readArchive, checkBo
   );
 }
 
+// This presentation is partial: initial installation and separately admitted retry
+// have their own confirmation paths and are not represented by this observation.
+async function presentRecoveryOutcome(attempt) {
+  const { recoveryConfirmation, readRecoveryDisplayReceipt } = require('./install-production.js');
+  let message = 'Результат восстановления пока не подтверждён.';
+  while (await confirmDialog(message, 'Проверить ещё раз').catch(() => false)) {
+    message = 'Результат восстановления пока не подтверждён.';
+    try {
+      const pending = await recoveryConfirmation(attempt.handoff);
+      if (pending === attempt.confirmation) {
+        message = 'Ожидается подтверждение результата восстановления.';
+      } else if (pending === undefined) {
+        const outcome = await readRecoveryDisplayReceipt(attempt.confirmation, attempt.uid);
+        if ((await recoveryConfirmation(attempt.handoff)) !== undefined) continue;
+        if (outcome) {
+          const version =
+            outcome === 'target' ? attempt.handoff.version : attempt.handoff.fromVersion;
+          message = `Эта операция завершилась с версией ${version}. Это исторический результат.`;
+        }
+      }
+    } catch {
+      // A missing, changed or unreadable observation remains unconfirmed.
+    }
+  }
+}
+
 module.exports = {
   askAdministrator,
   recoverApprovedRelease,
@@ -1535,6 +1571,7 @@ module.exports = {
 };
 
 if (require.main === module) {
+  let recoveryAttempt;
   void (async () => {
     const previousOnly = process.argv.length === 3 && process.argv[2] === '--previous';
     if (
@@ -1566,7 +1603,13 @@ if (require.main === module) {
     }
     process.umask(0o077);
     const home = os.userInfo().homedir;
-    const relaunch = await launchOwner({ home, previousOnly });
+    const relaunch = await launchOwner({
+      home,
+      previousOnly,
+      rememberRecovery: (attempt) => {
+        recoveryAttempt = attempt;
+      },
+    });
     if (relaunch) {
       const child = spawn(path.join(systemRoot, 'base/launch'), [], {
         cwd: '/',
@@ -1579,9 +1622,14 @@ if (require.main === module) {
       });
       child.once('spawn', () => child.unref());
     }
-  })().catch((error) => {
+  })().catch(async (error) => {
     if (process.platform === 'darwin' && __filename === path.join(systemRoot, 'base/launcher.js')) {
       const code = ownerCode(error);
+      if (code === 'restore-failed' && recoveryAttempt) {
+        await presentRecoveryOutcome(recoveryAttempt);
+        process.exitCode = 1;
+        return;
+      }
       const title =
         code === 'restore-failed'
           ? 'Результат восстановления пока не подтверждён'

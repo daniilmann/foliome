@@ -91,6 +91,7 @@ const authority = path.join(root, 'installation-release.json');
 const admin = path.join(root, '.install');
 const pendingFile = path.join(admin, 'pending.json');
 const transitionResult = path.join(admin, 'transition-result.json');
+const recoveryDisplayFile = path.join(root, 'recovery-display.json');
 const node = path.join(base, 'node');
 const sshDirectory = path.dirname(sshProfile);
 const packages = ['node', 'codex', 'playwrightCore'];
@@ -832,6 +833,69 @@ function transitionConfirmation(handoff, nonce) {
   );
 }
 
+function createRecoveryDisplayReceipt(confirmation, ownerUid, committed) {
+  if (!isDigest(confirmation) || !isOwnerUid(ownerUid) || typeof committed !== 'boolean')
+    throw Error('restore-failed');
+  return {
+    id: hash(JSON.stringify(['foliome-recovery-display-v1', ownerUid, confirmation])),
+    outcome: committed ? 'target' : 'source',
+  };
+}
+
+function matchRecoveryDisplayReceipt(record, confirmation, ownerUid) {
+  if (
+    !isDigest(confirmation) ||
+    !isOwnerUid(ownerUid) ||
+    !record ||
+    typeof record !== 'object' ||
+    Array.isArray(record) ||
+    Object.keys(record).sort().join(',') !== 'id,outcome' ||
+    !isDigest(record.id) ||
+    !['source', 'target'].includes(record.outcome)
+  )
+    return undefined;
+  return record.id === createRecoveryDisplayReceipt(confirmation, ownerUid, true).id
+    ? record.outcome
+    : undefined;
+}
+
+async function readRecoveryDisplayReceipt(confirmation, ownerUid) {
+  try {
+    const record = JSON.parse(await readVerifiedFile(recoveryDisplayFile, 0o644, 1024, true));
+    return matchRecoveryDisplayReceipt(record, confirmation, ownerUid);
+  } catch {
+    return undefined;
+  }
+}
+
+async function publishRecoveryDisplayReceipt(confirmation, ownerUid, committed) {
+  let temporary;
+  let created = false;
+  try {
+    temporary = path.join(root, '.recovery-display-' + randomBytes(16).toString('hex'));
+    await rootParents(root);
+    const handle = await fs.open(temporary, 'wx', 0o600);
+    created = true;
+    try {
+      await handle.writeFile(
+        JSON.stringify(createRecoveryDisplayReceipt(confirmation, ownerUid, committed)),
+      );
+      await handle.chmod(0o644);
+      await trustedFile(temporary, 0o644);
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+    await fs.rename(temporary, recoveryDisplayFile);
+    created = false;
+    await syncDirectory(root);
+  } catch {
+    // This observation cannot change the already verified recovery result.
+  } finally {
+    if (created) await fs.unlink(temporary).catch(() => {});
+  }
+}
+
 async function recoveryConfirmation(handoff) {
   const fence = await readTransitionFence().catch(async (error) => {
     if (error.code !== 'ENOENT' || (await stat(rootFence))) throw error;
@@ -998,6 +1062,7 @@ async function recoverApprovedTransition(journal, fence, pending, request, activ
     await saveTransitionResult({ ...result, phase: 'complete' });
   }
   await clearRootFence();
+  if (nonce !== null) await publishRecoveryDisplayReceipt(confirmation, owner.uid, committed);
 }
 
 async function verifyCompletedRecovery(request) {
@@ -2407,6 +2472,9 @@ module.exports = {
   installApprovedSystem,
   restoreBootBoundary,
   recoveryConfirmation,
+  createRecoveryDisplayReceipt,
+  matchRecoveryDisplayReceipt,
+  readRecoveryDisplayReceipt,
   needsRoot,
   installedRuntime,
   transitionWorkerPlan,
