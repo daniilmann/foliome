@@ -39,17 +39,37 @@ class Input {
   }
 }
 
-class Form {
-  readonly elements: Input[];
-  readonly method = 'post';
-  readonly target = '';
-  readonly action = submitUrl;
-  readonly isConnected = true;
-  readonly ownerDocument?: object;
-  constructor(elements: Input[], ownerDocument?: object) {
-    this.elements = elements;
-    this.ownerDocument = ownerDocument;
-    for (const element of elements) element.form = this;
+class FixtureNode {
+  private readonly document?: object;
+  constructor(document?: object) {
+    this.document = document;
+  }
+  get ownerDocument() {
+    return this.document;
+  }
+  get isConnected() {
+    return true;
+  }
+}
+
+class Form extends FixtureNode {
+  private readonly controls: Input[];
+  constructor(controls: Input[], ownerDocument?: object) {
+    super(ownerDocument);
+    this.controls = controls;
+    for (const element of controls) element.form = this;
+  }
+  get elements() {
+    return this.controls;
+  }
+  get method() {
+    return 'post';
+  }
+  get target() {
+    return '';
+  }
+  get action() {
+    return submitUrl;
   }
 }
 
@@ -113,6 +133,7 @@ function sourceBrowser() {
       HTMLTextAreaElement: class {},
       HTMLButtonElement: Button,
       HTMLFormElement: Form,
+      Node: FixtureNode,
       InputEvent: EditEvent,
       URL,
       navigation: {

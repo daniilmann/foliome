@@ -92,21 +92,28 @@ for (const action of [
                         .join('')
                     : ''
                 }
-                ${['enter', 'blur', 'input', 'script'].includes(action) ? '' : '<button>Continue</button>'}
+                ${['enter', 'blur', 'input', 'script'].includes(action) ? '' : '<button id="sign-in">Continue</button>'}
               </form>
               ${
-                action === 'blur'
-                  ? `<a href="#here">Outside the form</a><script>
+                action === 'repeat by script'
+                  ? `<script>
+                const form = document.querySelector('form');
+                form.addEventListener('submit', () => {
+                  setTimeout(() => form.requestSubmit(), 300);
+                }, { once: true });
+                </script>`
+                  : action === 'blur'
+                    ? `<a href="#here">Outside the form</a><script>
                 document.querySelector('input').addEventListener('blur', event =>
                   event.target.form.requestSubmit());
                 </script>`
-                  : action === 'input'
-                    ? `<script>
+                    : action === 'input'
+                      ? `<script>
                 document.querySelector('input').addEventListener('input', event => {
                   if (event.isTrusted && event.target.validity.valid) event.target.form.requestSubmit();
                 });
                 </script>`
-                    : ''
+                      : ''
               }`,
               };
             if (request.url === `${loginOrigin}/finish` && request.method === 'POST') {
@@ -136,8 +143,7 @@ for (const action of [
               const click = () =>
                 page.mouse.click(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2);
               await Promise.all([click(), firstPost.promise]);
-              if (refusedAction) await page.evaluate(() => document.forms[0].requestSubmit());
-              else await click();
+              if (!refusedAction) await click();
               // Playwright can report ERR_ABORTED for the first, deliberately replaced load.
               await until(
                 () => page.isClosed() || page.url() === `${source}/account`,
@@ -150,7 +156,14 @@ for (const action of [
               else if (action === 'blur') await page.getByRole('link').click();
               else if (action === 'script')
                 await page.evaluate(() => document.forms[0].requestSubmit());
-              else if (action !== 'input') await button.click();
+              else if (action === 'named fields') {
+                const bounds = await page.evaluate(() => {
+                  const rect = document.querySelector('#sign-in')?.getBoundingClientRect();
+                  return rect ? { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 } : null;
+                });
+                assert.ok(bounds, 'the sign-in button is present despite the named fields');
+                await page.mouse.click(bounds.x, bounds.y);
+              } else if (action !== 'input') await button.click();
               await returned;
             }
             assert.equal(posts, repeats ? 2 : 1);
