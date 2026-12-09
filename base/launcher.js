@@ -182,49 +182,58 @@ function releaseArgs(home, tmpdir, node, release) {
   ];
 }
 
-async function launchAcceptedRelease({ home, systemRoot: root, run, supervise }) {
+async function readLaunchSelection({ dbPath, uid }) {
+  const { marker } = require('./activation-state.js');
+  const file = await openFile(dbPath, uid, Number.MAX_SAFE_INTEGER);
+  try {
+    const db = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      const now = await fs.lstat(dbPath);
+      if (now.dev !== file.s.dev || now.ino !== file.s.ino || !now.isFile())
+        throw Error('database');
+      db.exec('PRAGMA trusted_schema = OFF');
+      const state = marker(db);
+      if (!state || !shaPattern.test(state.current)) throw Error('state');
+      return state;
+    } finally {
+      db.close();
+    }
+  } finally {
+    await file.h.close();
+  }
+}
+
+async function launchAcceptedRelease({ home, systemRoot: root, run, supervise, recover }) {
   if (typeof run !== 'function' && typeof supervise !== 'function') throw Error('boundary');
   const { uid, data, releases, accepted, tmpdir, node, dbPath } = await installedPaths(home, root);
   await directory(tmpdir, uid);
-  const { exclusive, marker } = require('./activation-state.js');
+  const { exclusive } = require('./activation-state.js');
+  const paths = { uid, home, data, releases, accepted, tmpdir, node, dbPath };
+  const fenced = async () => {
+    if (!supervise || root !== systemRoot) return false;
+    const { rootFence } = require('./install-production.js');
+    const { stat } = require('./install-transaction.js');
+    return !!(await stat(rootFence));
+  };
+  if (recover && (await fenced())) return recover(paths);
   return exclusive(path.join(data, 'activation.json'), async (withoutLease) => {
-    const paths = { uid, home, data, releases, accepted, tmpdir, node, dbPath, withoutLease };
-    if (supervise && root === systemRoot) {
-      const { rootFence } = require('./install-production.js');
-      const { stat } = require('./install-transaction.js');
-      // A killed SQLite writer may leave a hot journal. The installed recovery
-      // helper must settle it under the owner UID before reading the marker.
-      if (await stat(rootFence)) return supervise(paths);
-    }
-    const file = await openFile(dbPath, uid, Number.MAX_SAFE_INTEGER);
-    try {
-      const db = new DatabaseSync(dbPath, { readOnly: true });
-      let state;
-      try {
-        const now = await fs.lstat(dbPath);
-        if (now.dev !== file.s.dev || now.ino !== file.s.ino || !now.isFile())
-          throw Error('database');
-        db.exec('PRAGMA trusted_schema = OFF');
-        state = marker(db);
-      } finally {
-        db.close();
-      }
-      if (!state || !shaPattern.test(state.current)) throw Error('state');
-      const release = path.join(releases, state.current);
-      if (supervise) return await supervise({ ...paths, state, release });
-      await verifyInventory(
-        release,
-        path.join(accepted, `${state.current}.json`),
-        state.current,
-        uid,
-      );
-      await run('/usr/bin/env', releaseArgs(home, tmpdir, node, release), {
-        stdio: 'ignore',
-        env: {},
-      });
-    } finally {
-      await file.h.close();
-    }
+    // The installed recovery helper must settle a hot SQLite journal before
+    // launcher reads the marker. It may need the activation lease to do so.
+    if (await fenced())
+      return recover ? withoutLease(() => recover(paths)) : supervise({ ...paths, withoutLease });
+    const state = await readLaunchSelection(paths);
+    const release = path.join(releases, state.current);
+    if (supervise) return supervise({ ...paths, withoutLease, state, release });
+    await verifyInventory(
+      release,
+      path.join(accepted, `${state.current}.json`),
+      state.current,
+      uid,
+    );
+    await run('/usr/bin/env', releaseArgs(home, tmpdir, node, release), {
+      stdio: 'ignore',
+      env: {},
+    });
   });
 }
 
@@ -1125,9 +1134,76 @@ async function restorePrevious(paths, updates, authority, startupFailed) {
   throw Error(failure?.code ?? 'update-failed');
 }
 
-async function superviseOwner(paths, previousOnly) {
+async function recoverOwnerLaunch(paths, updates, handoff, confirm, authorize) {
   const { readInstallationRelease } = require('./installation-release.js');
-  const { parseHandoff, rootFence, recoveryConfirmation } = require('./install-production.js');
+  const { stat } = require('./install-transaction.js');
+  const { requireBootEvidence, requireInstalledWorker } = require('./install-platform.js');
+  const {
+    activationCommitted,
+    rootFence,
+    recoveryConfirmation,
+    sameRecoveryHandoff,
+  } = require('./install-production.js');
+  const { sameSelection } = require('./activation-state.js');
+  const { setTimeout: delay } = require('node:timers/promises');
+
+  async function checkCompleted() {
+    const state = await readLaunchSelection(paths);
+    const committed = activationCommitted(state, handoff);
+    const info = await readInstallationRelease();
+    if (
+      (!committed && !sameSelection(state, handoff)) ||
+      info.ownerUid !== paths.uid ||
+      (committed &&
+        (info.sha !== handoff.sha ||
+          info.version !== handoff.version ||
+          (info.transition && !sameRecoveryHandoff(info.transition, handoff))))
+    )
+      throw Error('restore-failed');
+    await requireBootEvidence(info);
+    await requireInstalledWorker(info);
+    const { manifest, files } = await trustedMetadata(paths, state.current);
+    const proof = await releaseProof(paths, updates, state.current, info, files);
+    if (
+      manifest.version !== (committed ? handoff.version : handoff.fromVersion) ||
+      (committed &&
+        ['id', 'runId', 'attempt'].some((key) => proof.workflow[key] !== handoff.workflow[key])) ||
+      (await stat(rootFence))
+    )
+      throw Error('restore-failed');
+    return true;
+  }
+
+  try {
+    const confirmation = await recoveryConfirmation(handoff);
+    if (confirmation === undefined) return await checkCompleted();
+    const accepted = await confirm(
+      'Установка прервана. Восстановить системные файлы? Нужен пароль администратора.',
+      'Восстановить',
+    ).catch(() => false);
+    const current = await recoveryConfirmation(handoff);
+    if (current === undefined) return await checkCompleted();
+    if (current !== confirmation) throw Error('restore-failed');
+    if (accepted) {
+      // The helper waits on the existing system lock within this one request.
+      // If the request ends first, only observe completion of the same attempt.
+      await authorize(handoff.sha, confirmation).catch(() => {});
+    }
+    for (const wait of [0, 100, 200, 400, 800, 1600]) {
+      if (wait) await delay(wait);
+      const pending = await recoveryConfirmation(handoff);
+      if (pending === undefined) return await checkCompleted();
+      if (pending !== confirmation) break;
+    }
+  } catch {
+    throw Error('restore-failed');
+  }
+  throw Error('restore-failed');
+}
+
+async function superviseOwner(paths, previousOnly, recovery) {
+  const { readInstallationRelease } = require('./installation-release.js');
+  const { parseHandoff, rootFence } = require('./install-production.js');
   const { stat } = require('./install-transaction.js');
   const { requireAcl } = require('./install-platform.js');
   for (const directory of [
@@ -1145,19 +1221,9 @@ async function superviseOwner(paths, previousOnly) {
   await requireAcl(path.join(updates, 'rejected'), []);
   const saved = await readRecord(path.join(updates, 'handoff.json'), paths.uid);
   const interrupted = saved && parseHandoff(saved);
-  if (await stat(rootFence)) {
+  if (recovery) {
     if (previousOnly || !interrupted?.password) throw Error('restore-failed');
-    const confirmation = await recoveryConfirmation(interrupted);
-    if (
-      !(await confirmDialog(
-        'Установка прервана. Восстановить системные файлы? Нужен пароль администратора.',
-        'Восстановить',
-      ))
-    )
-      throw Error('restore-failed');
-    await paths.withoutLease(() => askAdministrator(interrupted.sha, undefined, confirmation));
-    if (await stat(rootFence)) throw Error('restore-failed');
-    return true;
+    return recoverOwnerLaunch(paths, updates, interrupted, recovery.confirm, recovery.authorize);
   }
   if (interrupted) await recordHandoff(paths, updates, interrupted, 'update-failed');
   if (await stat(rootFence)) throw Error('restore-failed');
@@ -1253,6 +1319,24 @@ async function superviseOwner(paths, previousOnly) {
     });
   }
   return true;
+}
+
+async function launchOwner({
+  home,
+  previousOnly = false,
+  confirm = confirmDialog,
+  authorize = (sha, confirmation) => askAdministrator(sha, undefined, confirmation),
+}) {
+  const { exclusive } = require('./activation-state.js');
+  const { data } = await installedPaths(home, systemRoot);
+  return exclusive(path.join(data, 'launcher'), () =>
+    launchAcceptedRelease({
+      home,
+      systemRoot,
+      supervise: (paths) => superviseOwner(paths, previousOnly),
+      recover: (paths) => superviseOwner(paths, previousOnly, { confirm, authorize }),
+    }),
+  );
 }
 
 async function recoverApprovedRelease({ from, sha, version, readArchive, checkBoundary, finish }) {
@@ -1442,6 +1526,7 @@ module.exports = {
   askAdministrator,
   recoverApprovedRelease,
   launchAcceptedRelease,
+  launchOwner,
   preflightAcceptedRelease,
   preflightSelection,
   releaseProof,
@@ -1481,16 +1566,7 @@ if (require.main === module) {
     }
     process.umask(0o077);
     const home = os.userInfo().homedir;
-    const { exclusive } = require('./activation-state.js');
-    const paths = await installedPaths(home, systemRoot);
-    // Serialize launcher sessions while the installed root helper holds the activation lease.
-    const relaunch = await exclusive(path.join(paths.data, 'launcher'), () =>
-      launchAcceptedRelease({
-        home,
-        systemRoot,
-        supervise: (paths) => superviseOwner(paths, previousOnly),
-      }),
-    );
+    const relaunch = await launchOwner({ home, previousOnly });
     if (relaunch) {
       const child = spawn(path.join(systemRoot, 'base/launch'), [], {
         cwd: '/',

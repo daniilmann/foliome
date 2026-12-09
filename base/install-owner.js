@@ -518,7 +518,7 @@ async function ownerActivation(mode, paths, migration) {
       const finish = mode === 'finish-activation';
       if ((finish && !selection) || (selection && (selection.sha !== sha || !selection.password)))
         throw Error('owner-authority');
-      return exclusive(lease, () => status(true, selection, finish));
+      return exclusive(lease, () => status(true, selection, finish), true);
     }
     return status(false);
   }

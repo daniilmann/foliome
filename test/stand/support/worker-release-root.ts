@@ -98,11 +98,16 @@ type Payload = { files: { path: string; hash: string; bytes: Buffer; mode: numbe
 const { planInstalledSystemInstall } = require('../../../base/system-install-layout.js') as {
   planInstalledSystemInstall: Planner;
 };
-const { readMarker, commitActivation, exclusive } =
+const { readMarker, commitActivation, exclusive, holdsExclusive } =
   require('../../../base/activation-state.js') as {
     readMarker(file: string, recover?: boolean): State;
     commitActivation(db: DatabaseSync, selection: Handoff, target: string): void;
-    exclusive: (file: string, work: () => Promise<void>) => Promise<void>;
+    holdsExclusive(file: string): boolean;
+    exclusive: <T>(
+      file: string,
+      work: (outside: (work: () => Promise<T>) => Promise<T>) => Promise<T>,
+      retryBusy?: boolean,
+    ) => Promise<T>;
   };
 const { encodeInstallationRelease, initialProofSha256, keySetSha256, receiptDigest } =
   require('../../../base/installation-release.js') as {
@@ -427,17 +432,24 @@ async function rootStand(t: TestContext, realOwner = false) {
   let commits = 0;
   let reads = 0;
   let decisionError: unknown;
+  let bootNumber = 1;
   let currentBoot = boot;
   let atConsole = true;
   let hasLiveEvidence = true;
   let beforePublish: ((file: string) => void) | undefined;
   let afterPublish: ((file: string) => void) | undefined;
   let afterUnlink: ((file: string) => void) | undefined;
+  let beforeOwnerFence: (() => Promise<void>) | undefined;
+  let beforeBootCheck: (() => Promise<void>) | undefined;
+  let onSystemContention: (() => void) | undefined;
   const finishes: Handoff[] = [];
   const bootWrites: string[] = [];
   const ownerAttempts: { selection: Handoff; ready: boolean; error?: string }[] = [];
   const ownerOperations: string[] = [];
   const recoveries: Handoff[] = [];
+  const inventories: string[] = [];
+  let systemContentions = 0;
+  let initialFinishes = 0;
   const ownerContext = new AsyncLocalStorage<{ io?: OwnerIO }>();
 
   async function seedProof(sha: string, previous: string, acceptedInitial = proofSha) {
@@ -454,6 +466,9 @@ async function rootStand(t: TestContext, realOwner = false) {
       );
       assert.equal(release.ok, true);
       files = releaseReceipt(release).files;
+    } else {
+      for (const [file, bytes] of Object.entries(selected.files))
+        await put(join(releases, sha, file), bytes);
     }
     await put(join(data, 'accepted', sha + '.json'), JSON.stringify({ sha, files }));
     await put(
@@ -490,6 +505,7 @@ async function rootStand(t: TestContext, realOwner = false) {
   for (const dir of [
     data,
     updates,
+    join(data, 'tmp'),
     physical(admin),
     physical('/private/etc/pf.anchors'),
     physical('/Library/LaunchDaemons'),
@@ -619,6 +635,7 @@ async function rootStand(t: TestContext, realOwner = false) {
     return handle;
   });
   t.mock.method(fs, 'lstat', async (file: string) => {
+    if (file === fence && ownerContext.getStore()) await beforeOwnerFence?.();
     const stat = await lstat(file);
     const owned =
       file === owner.home ||
@@ -643,8 +660,17 @@ async function rootStand(t: TestContext, realOwner = false) {
     if (file === workerPath) reads++;
     return options ? originals.readFile(physical(file), options) : read(file);
   });
-  t.mock.method(transaction, 'exclusive', (file: string, work: () => Promise<void>) =>
-    exclusive(physical(file), work),
+  t.mock.method(
+    transaction,
+    'exclusive',
+    (file: string, work: Parameters<typeof exclusive>[1], retryBusy?: boolean) => {
+      const lock = physical(file);
+      if (file === join(admin, 'install') && holdsExclusive(lock)) {
+        systemContentions++;
+        onSystemContention?.();
+      }
+      return exclusive(lock, work, retryBusy);
+    },
   );
 
   for (const name of [
@@ -684,6 +710,15 @@ async function rootStand(t: TestContext, realOwner = false) {
     if (expected !== undefined) assert.equal(actual, expected);
     return actual;
   });
+  t.mock.method(
+    platform,
+    'requireInstalledWorker',
+    async (info: { workerDigest?: string; runtime: { planner: string } }) => {
+      if (!info.workerDigest) return;
+      assert.equal(digest(await read(workerPath)), info.workerDigest);
+      assert.equal(digest(await read(join(root, planner))), info.runtime.planner);
+    },
+  );
   t.mock.method(
     platform,
     'readOwnerStage',
@@ -736,6 +771,7 @@ async function rootStand(t: TestContext, realOwner = false) {
   });
   t.mock.method(platform, 'checkLiveBoundary', async () => {
     boundaries++;
+    await beforeBootCheck?.();
     if (!hasLiveEvidence) throw Error('boundary-pf-effects');
     return rules;
   });
@@ -759,12 +795,35 @@ async function rootStand(t: TestContext, realOwner = false) {
   t.mock.method(
     platform,
     'run',
-    async (tool: string, args: string[], options?: { input?: Buffer }) => {
+    async (
+      tool: string,
+      args: string[],
+      options?: { input?: Buffer; uid?: number; gid?: number },
+    ) => {
       if (tool === '/sbin/pfctl' || tool === '/usr/bin/plutil') {
         assert.ok(['-n', '-lint'].includes(args[0]));
         return Buffer.alloc(0);
       }
       assert.equal(tool, node);
+      if (args[1] === '-e') {
+        const [, , , separator, home, uid, gid, sha, mode] = args;
+        assert.deepEqual(
+          [separator, home, uid, gid, options?.uid, options?.gid],
+          ['--', owner.home, String(owner.uid), String(owner.gid), owner.uid, owner.gid],
+        );
+        assert.ok(mode === 'check' || mode === 'digest');
+        inventories.push(sha);
+        const { verifyInventory } = require('../../../base/launcher.js');
+        const files = await ownerContext.run({}, () =>
+          verifyInventory(
+            join(releases, sha),
+            join(data, 'accepted', sha + '.json'),
+            sha,
+            owner.uid,
+          ),
+        );
+        return Buffer.from(mode === 'digest' ? receiptDigest(files) : 'ok');
+      }
       assert.equal(args[1], join(root, 'base/install-owner.js'));
       const [, , mode, sha] = args;
       switch (mode) {
@@ -778,7 +837,9 @@ async function rootStand(t: TestContext, realOwner = false) {
           await originals.rm(dbPath, { force: true });
           break;
         case 'prepare-executor':
+          break;
         case 'finish-initial':
+          initialFinishes++;
           break;
         case 'prepare-initial':
           assert.ok(options?.input);
@@ -881,7 +942,7 @@ async function rootStand(t: TestContext, realOwner = false) {
         await runOwner('activate-update', sha, io);
       } catch (error) {
         if (error instanceof assert.AssertionError) decisionError = error;
-        attempt.error = (error as Error).message;
+        attempt.error = error instanceof Error ? error.message : 'owner transport disconnected';
       } finally {
         try {
           if (operation === 'commit' && state().current === selection.sha) {
@@ -1078,7 +1139,7 @@ async function rootStand(t: TestContext, realOwner = false) {
   }
   async function handoff(sha: string, kind: Handoff['kind'] = 'update', password = true) {
     const source = state();
-    if (realOwner && !(await exists(join(releases, sha)))) await seedProof(sha, source.current);
+    if (!(await exists(join(releases, sha)))) await seedProof(sha, source.current);
     const value = {
       ...source,
       sha,
@@ -1108,7 +1169,7 @@ async function rootStand(t: TestContext, realOwner = false) {
     recover: (sha: string, confirmation: string) =>
       installer.installApprovedSystem(sha, false, undefined, confirmation),
     reboot() {
-      currentBoot = '00000000-0000-0000-0000-000000000002';
+      currentBoot = boot.slice(0, -1) + String(++bootNumber);
       atConsole = false;
     },
     logIn() {
@@ -1125,6 +1186,20 @@ async function rootStand(t: TestContext, realOwner = false) {
     expectedPlan,
     handoff,
     installer,
+    launch(
+      confirm: () => Promise<boolean>,
+      authorize: (sha: string, confirmation: string) => Promise<void>,
+    ) {
+      const { launchOwner } = require('../../../base/launcher.js');
+      return ownerContext.run({}, () =>
+        launchOwner({
+          home: owner.home,
+          confirm,
+          authorize: (sha: string, confirmation: string) =>
+            ownerContext.exit(() => authorize(sha, confirmation)),
+        }),
+      ) as Promise<boolean>;
+    },
     pending,
     fence,
     authority,
@@ -1152,6 +1227,9 @@ async function rootStand(t: TestContext, realOwner = false) {
       ownerOperations,
       recoveries,
       finishes,
+      inventories,
+      systemContentions,
+      initialFinishes,
     }),
     hooks(hooks: {
       initial?: () => Promise<void>;
@@ -1163,6 +1241,9 @@ async function rootStand(t: TestContext, realOwner = false) {
       beforePublish?: (file: string) => void;
       afterPublish?: (file: string) => void;
       afterUnlink?: (file: string) => void;
+      beforeOwnerFence?: () => Promise<void>;
+      beforeBootCheck?: () => Promise<void>;
+      onSystemContention?: () => void;
     }) {
       seeInitial = hooks.initial;
       seeDecision = hooks.before;
@@ -1173,6 +1254,9 @@ async function rootStand(t: TestContext, realOwner = false) {
       beforePublish = hooks.beforePublish;
       afterPublish = hooks.afterPublish;
       afterUnlink = hooks.afterUnlink;
+      beforeOwnerFence = hooks.beforeOwnerFence;
+      beforeBootCheck = hooks.beforeBootCheck;
+      onSystemContention = hooks.onSystemContention;
     },
   };
 }

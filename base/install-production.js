@@ -529,7 +529,7 @@ const inventoryLimit = 1024 * 1024;
 const inventoryProbe = `
   const fs = require('node:fs/promises');
   const path = require('node:path');
-  const [home, uidText, gidText, sha] = process.argv.slice(1);
+  const [home, uidText, gidText, sha, digest] = process.argv.slice(1);
   const uid = Number(uidText);
   const gid = Number(gidText);
   async function observe() {
@@ -549,25 +549,45 @@ const inventoryProbe = `
       if (!entry.isDirectory() || entry.uid !== uid || (entry.mode & mask))
         throw Error('inventory-path');
     }
-    const { verifyInventory } = require(path.join(path.dirname(process.execPath), 'launcher.js'));
+    const base = path.dirname(process.execPath);
+    const { verifyInventory } = require(path.join(base, 'launcher.js'));
     const files = await verifyInventory(path.join(releases, sha), path.join(accepted, sha + '.json'), sha, uid);
-    process.stdout.write(JSON.stringify(files));
+    if (digest === 'digest') {
+      const { receiptDigest } = require(path.join(base, 'installation-release.js'));
+      process.stdout.write(receiptDigest(files));
+    } else process.stdout.write('ok');
   }
   observe().catch(() => { process.exitCode = 1; });
 `;
 
 async function verifyRecoveryInventory(owner, sha, expected) {
-  if (!shaPattern.test(sha) || !/^[a-f0-9]{64}$/.test(expected)) throw Error('receipt');
+  if (!shaPattern.test(sha) || (expected !== undefined && !isDigest(expected)))
+    throw Error('receipt');
   await rootParents(base);
   await trustedFile(node, 0o755);
   await trustedFile(path.join(base, 'launcher.js'), 0o644);
+  if (expected !== undefined) await trustedFile(path.join(base, 'installation-release.js'), 0o644);
   const { home, uid, gid } = owner;
   const observed = await run(
     node,
-    ['--disable-sigusr1', '-e', inventoryProbe, '--', home, String(uid), String(gid), sha],
+    [
+      '--disable-sigusr1',
+      '-e',
+      inventoryProbe,
+      '--',
+      home,
+      String(uid),
+      String(gid),
+      sha,
+      expected === undefined ? 'check' : 'digest',
+    ],
     { uid, gid, limit: inventoryLimit, timeout: 15000 },
-  );
-  if (receiptDigest(JSON.parse(observed.toString('utf8'))) !== expected) throw Error('receipt');
+  ).catch((error) => {
+    if (expected !== undefined) throw error;
+    throw Error('restore-failed');
+  });
+  if (observed.toString('utf8') !== (expected ?? 'ok'))
+    throw Error(expected === undefined ? 'restore-failed' : 'receipt');
 }
 
 function readRecoveryOwnerData(owner, relative, limit) {
@@ -719,8 +739,6 @@ async function verifySettledTransition(owner, selection, committed, binding, leg
     }
   } else if (binding) {
     if ((await authorityDigest()) !== binding.sourceReceipt) throw Error('restore-failed');
-    if (!info.workerDigest && hash(await readSystemWorker(workerPath)) !== binding.sourceWorker)
-      throw Error('restore-failed');
   } else if (
     !legacyJournal ||
     !fromOriginalApplication(selection) ||
@@ -733,16 +751,37 @@ async function verifySettledTransition(owner, selection, committed, binding, leg
   ) {
     throw Error('restore-failed');
   }
-  return verifyTransitionFiles(owner, info);
+  const worker = await verifyTransitionFiles(owner, info, true);
+  if (!committed && binding && !info.workerDigest && worker !== binding.sourceWorker)
+    throw Error('restore-failed');
+  return { info, worker };
 }
 
-async function verifyTransitionFiles(owner, info) {
+async function verifyTransitionFiles(owner, info, legacyWorker = false) {
   const agent = await localExecutor(owner);
   if (agent.uid !== info.executorUid || agent.guid !== info.executorGuid)
     throw Error('restore-failed');
   await checkInstalledRuntime(info);
-  await checkApprovedBootFiles(info);
-  return info;
+  const { keys } = await checkApprovedBootFiles(info);
+  if (!legacyWorker || info.workerDigest) return info.workerDigest;
+  if (info.runtime?.planner !== legacyPlanner) throw Error('restore-failed');
+  // The installed receipt selects the system plan. SQLite may select a
+  // different application SHA, including on the original supported pair.
+  const host = await verifyHostKey(hostFile);
+  const planned = planInstalledSystemInstall({
+    owner,
+    agent,
+    keys: { ...keys, host },
+    sha: info.sha,
+  });
+  if (!planned.ok) throw Error('restore-failed');
+  const generated = plannedWorker(planned.plan).content.includes(directSetting)
+    ? 'direct'
+    : 'legacy';
+  const worker = plannedWorker(transitionWorkerPlan(planned.plan, generated, 'legacy'));
+  if (!(await readSystemWorker(worker.path)).equals(Buffer.from(worker.content)))
+    throw Error('restore-failed');
+  return hash(worker.content);
 }
 
 async function authorityDigest() {
@@ -754,7 +793,12 @@ async function readTransitionFence() {
   await trustedFile(rootFence, 0o644);
   if ((await fs.lstat(rootFence)).size === 0) return null;
   const record = JSON.parse(await readVerifiedFile(rootFence, 0o644, 8192));
-  if (record?.boot === true && Object.keys(record).length === 1) return record;
+  if (
+    record?.boot === true &&
+    (Object.keys(record).length === 1 ||
+      (Object.keys(record).length === 2 && isDigest(record.initialReceipt)))
+  )
+    return record;
   if (
     !isOwnerUid(record?.ownerUid) ||
     (record.nonce === null
@@ -789,8 +833,11 @@ function transitionConfirmation(handoff, nonce) {
 }
 
 async function recoveryConfirmation(handoff) {
-  const fence = await readTransitionFence();
-  if (fence === undefined || fence?.boot || (fence && !sameRecoveryHandoff(fence.handoff, handoff)))
+  const fence = await readTransitionFence().catch(async (error) => {
+    if (error.code !== 'ENOENT' || (await stat(rootFence))) throw error;
+  });
+  if (fence === undefined) return;
+  if (fence?.boot || (fence && !sameRecoveryHandoff(fence.handoff, handoff)))
     throw Error('restore-failed');
   return transitionConfirmation(handoff, fence?.nonce ?? null);
 }
@@ -872,10 +919,10 @@ async function verifyTransitionResult(owner, result) {
   if (
     info.ownerUid !== owner.uid ||
     result.receipt !== (await authorityDigest()) ||
-    result.worker !== hash(await readSystemWorker(workerPath))
+    result.worker !== (await verifyTransitionFiles(owner, info, true))
   )
     throw Error('restore-failed');
-  return verifyTransitionFiles(owner, info);
+  return info;
 }
 
 async function recoverApprovedTransition(journal, fence, pending, request, activation) {
@@ -904,26 +951,28 @@ async function recoverApprovedTransition(journal, fence, pending, request, activ
     handoff,
   );
   if (result && result.committed !== committed) throw Error('restore-failed');
+  await verifyRecoveryInventory(owner, committed ? handoff.sha : handoff.current);
 
   let info;
   async function observeSettledPair() {
     if (result) {
       info = await verifyTransitionResult(owner, result);
     } else {
-      info = await verifySettledTransition(
+      const settled = await verifySettledTransition(
         owner,
         handoff,
         committed,
         fence,
         !fence && !!journalHandoff,
       );
+      info = settled.info;
       result = {
         handoff,
         nonce,
         ownerUid: owner.uid,
         committed,
         receipt: await authorityDigest(),
-        worker: hash(await readSystemWorker(workerPath)),
+        worker: settled.worker,
         phase: 'settled',
       };
       await saveTransitionResult(result);
@@ -964,6 +1013,7 @@ async function verifyCompletedRecovery(request) {
   const owner = await transitionOwner(result, null);
   const state = await activationStatus(owner, request.sha);
   if (activationDecision(state, result.handoff) !== result.committed) throw Error('restore-failed');
+  await verifyRecoveryInventory(owner, state.current);
   await requireBootEvidence(await verifyTransitionResult(owner, result));
 }
 
@@ -996,16 +1046,28 @@ async function settleSystem(journal, resolve = recoverActivation, keepFence = fa
           info.ownerUid !== initial.ownerUid
         )
           throw Error('restore-failed');
+        const fence = await readTransitionFence();
+        const initialReceipt = await authorityDigest();
+        if (fence?.initialReceipt === initialReceipt) return;
+        if (fence !== null) throw Error('restore-failed');
         const owner = await installedOwner(initial.ownerUid);
         const agent = await localExecutor(owner);
         if (info.executorUid !== agent.uid || info.executorGuid !== agent.guid)
           throw Error('restore-failed');
         await asUser(owner, 'finish-initial', initial.sha);
         await executorInstaller(admin).finish(info, agent);
+        await publishRootFence({ boot: true, initialReceipt }, true);
       },
       activation,
     );
-    if (!keepFence) await clearRootFence();
+    if (!keepFence) {
+      const fence = await readTransitionFence();
+      if (fence?.initialReceipt) {
+        if (fence.initialReceipt !== (await authorityDigest())) throw Error('restore-failed');
+        await requireBootEvidence(await readInstallationRelease());
+      }
+      await clearRootFence();
+    }
   } catch {
     throw Error('restore-failed');
   }
@@ -1570,7 +1632,7 @@ async function checkApprovedBootFiles(info) {
     throw Error('boundary-ssh');
   const config = await readVerifiedFile(pfFile, 0o644, 65536);
   if (hash(config) !== info.pfDigest) throw Error('boundary-pf');
-  return new TextDecoder('utf-8', { fatal: true }).decode(config);
+  return { config: new TextDecoder('utf-8', { fatal: true }).decode(config), keys };
 }
 
 async function waitForSystemPf() {
@@ -1596,7 +1658,7 @@ async function restoreApprovedBootEvidence(tx, info) {
   const boot = await bootId();
   const helper = await readPfHelper(pfHelperFile, 0o755);
   if (hash(helper) !== runtime.pfHelper) throw Error('boundary-base');
-  const config = await checkApprovedBootFiles(info);
+  const { config } = await checkApprovedBootFiles(info);
   if (info.workerDigest) await checkInstalledRuntime(info);
   await lintProfiles();
   await checkSshContexts();
@@ -1629,7 +1691,8 @@ async function restoreBootBoundary() {
   if (!dirMode(await stat(admin), 0, 0o700, 0)) throw Error('boundary-entry');
   await requireAcl(admin, []);
   await trustedFile(path.join(admin, 'install.lease.sqlite'), 0o600);
-  await exclusive(path.join(admin, 'install'), async () => {
+  const withSystemLease = (work) => exclusive(path.join(admin, 'install'), work, true);
+  await withSystemLease(async () => {
     const journal = installationJournal(admin, authorize, swapDirectories);
     const fence = await readTransitionFence();
     const pending = await readPending();
@@ -1640,8 +1703,26 @@ async function restoreBootBoundary() {
     if (pending?.activation !== undefined || (fence === null && !pending?.initial))
       throw Error('restore-failed');
     if (pending && fence === undefined) throw Error('restore-failed');
+    if (fence?.initialReceipt && fence.initialReceipt !== (await authorityDigest()))
+      throw Error('restore-failed');
+    if (fence?.initialReceipt && pending?.initial && !pending.committed)
+      throw Error('restore-failed');
     if (pending) await settleSystem(journal, undefined, true);
-    if (!fence) await publishRootFence({ boot: true }, fence === null);
+    const settledFence = await readTransitionFence();
+    if (settledFence === null) throw Error('restore-failed');
+    if (!settledFence) {
+      // Another holder may have already verified this pair for this boot.
+      try {
+        const info = await readInstallationRelease();
+        if ((await stat(bootEvidence)) && (await requireBootEvidence(info, true))) {
+          await verifyTransitionFiles(await installedOwner(info.ownerUid), info);
+          return;
+        }
+      } catch {
+        // Establish the fence before handling a missing or inconsistent pair.
+      }
+      await publishRootFence({ boot: true });
+    }
     const info = await readInstallationRelease();
     await verifyTransitionFiles(await installedOwner(info.ownerUid), info);
     await ensureBootEvidence(journal, info);
@@ -2190,7 +2271,9 @@ async function installApprovedSystem(sha, initialInstall, recovery, confirmation
   if (!dirMode(await fs.lstat(admin), 0, 0o700, 0)) throw Error('boundary-entry');
   await requireAcl(admin, []);
   if (!initialInstall) await trustedFile(path.join(admin, 'install.lease.sqlite'), 0o600);
-  await exclusive(path.join(admin, 'install'), async () => {
+  const withSystemLease = (work) =>
+    exclusive(path.join(admin, 'install'), work, confirmation !== undefined);
+  await withSystemLease(async () => {
     const journal = installationJournal(admin, authorize, swapDirectories);
     const recovering = !!(await stat(rootFence));
     if (confirmation !== undefined) {
@@ -2201,6 +2284,14 @@ async function installApprovedSystem(sha, initialInstall, recovery, confirmation
       else await recoverApprovedTransition(journal, fence, await readPending(), request);
       return;
     }
+    if (
+      initialInstall &&
+      recovering &&
+      (await readTransitionFence()) === null &&
+      !(await readPending())?.initial &&
+      (await approvedState())
+    )
+      throw Error('restore-failed');
     if (!initialInstall && !recovery) {
       if (recovering || (await stat(pendingFile))) throw Error('restore-failed');
       const owner = await localOwner();
@@ -2208,7 +2299,7 @@ async function installApprovedSystem(sha, initialInstall, recovery, confirmation
       if (handoff.sha !== sha || !handoff.password) throw Error('boundary-state');
       const state = await activationStatus(owner, sha);
       if (activationCommitted(state, handoff)) {
-        const info = await verifySettledTransition(owner, handoff, true);
+        const { info } = await verifySettledTransition(owner, handoff, true);
         await requireBootEvidence(info);
         return;
       }

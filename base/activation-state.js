@@ -3,10 +3,11 @@
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const { DatabaseSync } = require('node:sqlite');
+const { setTimeout: delay } = require('node:timers/promises');
 const locks = new Map();
 const shaPattern = /^[a-f0-9]{40}$/;
 
-async function exclusive(file, work) {
+async function exclusive(file, work, retryBusy = false) {
   const key = path.resolve(file);
   let db;
   async function acquire() {
@@ -45,7 +46,19 @@ async function exclusive(file, work) {
       locks.delete(key);
     }
   }
-  await acquire();
+  async function takeLease() {
+    for (const wait of retryBusy ? [50, 100, 200, 400, 800, 1600, 3200] : []) {
+      try {
+        await acquire();
+        return;
+      } catch (error) {
+        if (error.message !== 'busy' && error.errcode !== 5) throw error;
+      }
+      await delay(wait);
+    }
+    await acquire();
+  }
+  await takeLease();
   try {
     return await work(async (outside) => {
       if (!db) throw Error('lease');
@@ -53,7 +66,7 @@ async function exclusive(file, work) {
       try {
         return await outside();
       } finally {
-        await acquire();
+        await takeLease();
       }
     });
   } finally {
