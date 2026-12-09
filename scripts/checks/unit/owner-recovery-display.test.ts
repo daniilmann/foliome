@@ -73,7 +73,7 @@ const {
   readRecoveryOutcome: (
     attempt: Attempt,
     ports: {
-      currentConfirmation: (handoff: Attempt['handoff']) => Promise<string | undefined>;
+      currentConfirmation: (handoff: Attempt['handoff']) => Promise<string | null | undefined>;
       readReceipt: (confirmation: string, uid: number) => Promise<Status>;
     },
   ) => Promise<Status>;
@@ -302,5 +302,219 @@ test('unavailable or unreadable observations never establish a recovery result',
       }),
       undefined,
     );
+  }
+});
+
+type DisplayHandoff = {
+  kind: 'update';
+  sha: string;
+  current: string;
+  previous: string | null;
+  version: string;
+  fromVersion: string;
+  workflow: { id: number; runId: number; attempt: number };
+  password: boolean;
+};
+type DisplayFence =
+  | undefined
+  | null
+  | { boot: true }
+  | { ownerUid: number; handoff: DisplayHandoff; nonce: string | null; sourceReceipt?: string };
+const {
+  readRecoveryDisplayConfirmation,
+}: {
+  readRecoveryDisplayConfirmation: (
+    handoff: DisplayHandoff,
+    uid: number,
+    ports: { readFence: () => Promise<DisplayFence> },
+  ) => Promise<string | null | undefined>;
+} = require('../../../base/install-production.js');
+
+const displayHandoff: DisplayHandoff = {
+  kind: 'update',
+  sha: 'b'.repeat(40),
+  current: 'c'.repeat(40),
+  previous: 'd'.repeat(40),
+  version: '2.0.0',
+  fromVersion: '1.0.0',
+  workflow: { id: 1, runId: 2, attempt: 1 },
+  password: true,
+};
+const nonce = 'e'.repeat(64);
+const displayFence = {
+  ownerUid,
+  handoff: displayHandoff,
+  nonce,
+  sourceReceipt: 'f'.repeat(64),
+};
+
+test('keeps admission closed for stale boot evidence or a mismatched recovery pair', async (t) => {
+  const read = (fence: DisplayFence) =>
+    readRecoveryDisplayConfirmation(displayHandoff, ownerUid, { readFence: async () => fence });
+  await t.test('absence is distinct from an empty or boot fence', async () => {
+    assert.equal(await read(undefined), undefined);
+    assert.equal(await read(null), null);
+    assert.equal(await read({ boot: true }), null);
+  });
+  await t.test('legacy null nonce and mismatched identities are unbound', async () => {
+    assert.equal(await read({ ownerUid, handoff: displayHandoff, nonce: null }), null);
+    assert.equal(await read({ ...displayFence, ownerUid: ownerUid + 1 }), null);
+    assert.equal(
+      await read({ ...displayFence, handoff: { ...displayHandoff, sha: '1'.repeat(40) } }),
+      null,
+    );
+    assert.equal(
+      await read({
+        ...displayFence,
+        handoff: { ...displayHandoff, workflow: { id: 1, runId: 2, attempt: 2 } },
+      }),
+      null,
+    );
+  });
+  await t.test('an unreadable fence is unavailable', async () => {
+    assert.equal(
+      await readRecoveryDisplayConfirmation(displayHandoff, ownerUid, {
+        readFence: async () => {
+          throw Error('unreadable');
+        },
+      }),
+      null,
+    );
+  });
+  await t.test('a matching modern fence binds the full handoff and nonce', async () => {
+    const { createHash }: typeof import('node:crypto') = require('node:crypto');
+    const { kind, sha, current, previous, version, fromVersion, workflow, password } =
+      displayHandoff;
+    const expected = createHash('sha256')
+      .update(
+        JSON.stringify([
+          nonce,
+          kind,
+          sha,
+          current,
+          previous,
+          version,
+          fromVersion,
+          workflow.id,
+          workflow.runId,
+          workflow.attempt,
+          password,
+        ]),
+      )
+      .digest('hex');
+    const actual = await read(displayFence);
+    assert.match(actual ?? '', /^[a-f0-9]{64}$/);
+    assert.equal(actual, expected);
+  });
+});
+
+type RetryCard = {
+  kind: string;
+  sha: string;
+  from: string;
+  to: string;
+  checks: string;
+  boundary: boolean;
+  password: boolean;
+  notes: string;
+  node: string[];
+  codex: string[];
+  playwright: string[];
+};
+type SavedResult = { code: string; sha: string; retrySha?: string };
+const {
+  releaseCardWithRetry,
+}: {
+  releaseCardWithRetry: (
+    card: RetryCard,
+    result: SavedResult | undefined,
+    currentSha: string,
+  ) => RetryCard & { retry?: true };
+} = require('../../../base/launcher.js');
+const retryCard: RetryCard = {
+  kind: 'update',
+  sha: displayHandoff.sha,
+  from: '1.0.0',
+  to: '2.0.0',
+  checks: 'pinned',
+  boundary: false,
+  password: true,
+  notes: 'Synthetic release',
+  node: ['26.13.1', '26.13.1'],
+  codex: ['1.0.0', '1.0.0'],
+  playwright: ['1.0.0', '1.0.0'],
+};
+const canceled: SavedResult = {
+  code: 'admin-canceled',
+  sha: displayHandoff.current,
+  retrySha: retryCard.sha,
+};
+
+test('retries only the exact pending pair and repeats committed state safely', async (t) => {
+  await t.test('marks the exact canceled update', () => {
+    assert.deepEqual(releaseCardWithRetry(retryCard, canceled, displayHandoff.current), {
+      ...retryCard,
+      retry: true,
+    });
+    assert.equal(Object.hasOwn(retryCard, 'retry'), false);
+  });
+  await t.test('leaves other cards and results unchanged', () => {
+    const cases: [RetryCard, SavedResult | undefined, string][] = [
+      [{ ...retryCard, kind: 'previous' }, canceled, displayHandoff.current],
+      [{ ...retryCard, sha: '1'.repeat(40) }, canceled, displayHandoff.current],
+      [retryCard, canceled, '2'.repeat(40)],
+      [{ ...retryCard, sha: displayHandoff.current }, canceled, displayHandoff.current],
+      [retryCard, undefined, displayHandoff.current],
+      [retryCard, { ...canceled, code: 'updated' }, displayHandoff.current],
+      [retryCard, { ...canceled, retrySha: undefined }, displayHandoff.current],
+    ];
+    for (const [card, result, current] of cases)
+      assert.deepEqual(releaseCardWithRetry(card, result, current), card);
+  });
+});
+
+test('cancels administrator confirmation without applying either update', async () => {
+  const { createHash }: typeof import('node:crypto') = require('node:crypto');
+  const { kind, sha, current, previous, version, fromVersion, workflow, password } = displayHandoff;
+  const oldConfirmation = createHash('sha256')
+    .update(
+      JSON.stringify([
+        null,
+        kind,
+        sha,
+        current,
+        previous,
+        version,
+        fromVersion,
+        workflow.id,
+        workflow.runId,
+        workflow.attempt,
+        password,
+      ]),
+    )
+    .digest('hex');
+  for (const fence of [null, { ownerUid, handoff: displayHandoff, nonce: null }] as const) {
+    let receiptReads = 0;
+    assert.equal(
+      await readRecoveryDisplayConfirmation(displayHandoff, ownerUid, {
+        readFence: async () => fence,
+      }),
+      null,
+    );
+    const status = await readRecoveryOutcome(
+      { confirmation: oldConfirmation, uid: ownerUid, handoff: displayHandoff },
+      {
+        currentConfirmation: async () =>
+          readRecoveryDisplayConfirmation(displayHandoff, ownerUid, {
+            readFence: async () => fence,
+          }),
+        readReceipt: async () => {
+          receiptReads++;
+          return 'target';
+        },
+      },
+    );
+    assert.equal(status, undefined);
+    assert.equal(receiptReads, 0);
   }
 });
