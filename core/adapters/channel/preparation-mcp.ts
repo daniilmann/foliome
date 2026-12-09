@@ -1,5 +1,6 @@
 type RequestId = string | number;
-type ReadArgs = { snapshotNumber: number; nodeNumber: number; options?: { deep?: boolean } };
+type ReadTarget = { snapshotNumber: number; nodeNumber: number };
+type ReadArgs = ReadTarget & { options?: { deep?: boolean } };
 const failureCodes = [
   'blocked',
   'internal',
@@ -41,7 +42,10 @@ type Ports = {
   readText(
     args: ReadArgs,
   ): Promise<Failure | (Failure & ProtectedSnapshot) | (SnapshotResult & { text: string })>;
-  unsupported?(category: 'unsupported'): Promise<Failure | void>;
+  unsupported?(
+    category: 'unsupported',
+    target?: ReadTarget & { method: 'readText' | 'other' },
+  ): Promise<Failure | (Failure & ProtectedSnapshot) | void>;
 };
 export declare const createPreparationMcp: typeof create;
 declare const exports: { createPreparationMcp: typeof create };
@@ -52,6 +56,7 @@ const STATE = { code: -32002, message: 'Server not initialized' };
 const INTERNAL = { code: -32603, message: 'Internal error' };
 const failureCodeSet: ReadonlySet<string> = new Set(failureCodes);
 const verdictCodeSet: ReadonlySet<string> = new Set([
+  'unsupported',
   'stale',
   'unclassified',
   'blocked-payment',
@@ -62,6 +67,14 @@ const verdictCodeSet: ReadonlySet<string> = new Set([
   'hidden',
   'disabled',
   'foreign-frame',
+]);
+// These cabinet methods have a node target but are disabled on this surface.
+const unsupportedNodeMethods: ReadonlySet<string> = new Set([
+  'click',
+  'domClick',
+  'setReadonlyDate',
+  'readOptions',
+  'waitForText',
 ]);
 const imageCodeSet: ReadonlySet<string> = new Set(['login-step', 'unstable', 'limit', 'error']);
 const numberSchema = { type: 'integer', minimum: 1, maximum: Number.MAX_SAFE_INTEGER };
@@ -181,6 +194,23 @@ function validVersion(value: unknown): boolean {
   const date = new Date(`${value}T00:00:00Z`);
   return !Number.isNaN(date.getTime()) && date.toISOString().slice(0, 10) === value;
 }
+function readTarget(args: unknown): ReadTarget | undefined {
+  if (
+    !fields(args, ['snapshotNumber', 'nodeNumber', 'options'], ['snapshotNumber', 'nodeNumber']) ||
+    !positive(args.snapshotNumber) ||
+    !positive(args.nodeNumber)
+  )
+    return undefined;
+  return { snapshotNumber: args.snapshotNumber, nodeNumber: args.nodeNumber };
+}
+function refusal(result: Failure | (Failure & ProtectedSnapshot), withSnapshot: boolean) {
+  const code = failureCodeSet.has(result.code) ? result.code : 'internal';
+  const next =
+    withSnapshot && verdictCodeSet.has(code) && 'snapshot' in result && 'image' in result
+      ? snapshotContent(result.snapshot, result.image)
+      : null;
+  return { content: [{ type: 'text', text: code }, ...(next ?? [])], isError: true };
+}
 function create(ports: Ports) {
   let state: 'new' | 'initializing' | 'ready' = 'new';
   return async (message: unknown): Promise<unknown> => {
@@ -257,58 +287,45 @@ function create(ports: Ports) {
         !validToolMetadata(p, message.method)
       )
         return error(INVALID);
-      if (p.name !== 'current_task' && p.name !== 'snapshot' && p.name !== 'readText') {
-        const result = await ports.unsupported?.('unsupported');
-        if (result && !result.ok && result.code === 'protocol-unavailable')
-          return reply({ content: [{ type: 'text', text: result.code }], isError: true });
-        return error(METHOD);
-      }
       const args = Object.hasOwn(p, 'arguments') ? p.arguments : {};
-      if (
-        !fields(
-          args,
-          p.name === 'readText' ? ['snapshotNumber', 'nodeNumber', 'options'] : [],
-          p.name === 'readText' ? ['snapshotNumber', 'nodeNumber'] : [],
-        )
-      )
-        return error(INVALID);
+      if (!object(args)) return error(INVALID);
       let result:
         | Awaited<ReturnType<Ports['getTask']>>
         | Awaited<ReturnType<Ports['getSnapshot']>>
         | Awaited<ReturnType<Ports['readText']>>;
-      if (p.name === 'current_task') result = await ports.getTask();
-      else if (p.name === 'snapshot') result = await ports.getSnapshot();
-      else if (p.name === 'readText') {
-        if (
-          !positive(args.snapshotNumber) ||
-          !positive(args.nodeNumber) ||
-          (Object.hasOwn(args, 'options') &&
-            (!fields(args.options, ['deep']) ||
-              (Object.hasOwn(args.options, 'deep') && typeof args.options.deep !== 'boolean')))
-        )
-          return error(INVALID);
-        const safe: ReadArgs = { snapshotNumber: args.snapshotNumber, nodeNumber: args.nodeNumber };
-        if (Object.hasOwn(args, 'options'))
-          safe.options = Object.hasOwn(args.options as object, 'deep')
-            ? { deep: (args.options as { deep: boolean }).deep }
-            : {};
+      if (p.name === 'current_task' || p.name === 'snapshot') {
+        if (!fields(args, [])) return error(INVALID);
+        result = await (p.name === 'current_task' ? ports.getTask() : ports.getSnapshot());
+      } else if (p.name === 'readText') {
+        const safe: ReadArgs | undefined = readTarget(args);
+        if (!safe) return error(INVALID);
+        if (Object.hasOwn(args, 'options')) {
+          const options = args.options;
+          if (!object(options) || !fields(options, Object.keys(options))) return error(INVALID);
+          const hasDeep = Object.hasOwn(options, 'deep');
+          if (hasDeep && typeof options.deep !== 'boolean') return error(INVALID);
+          if (!fields(options, ['deep'])) {
+            const denied = await ports.unsupported?.('unsupported', {
+              ...safe,
+              method: 'readText',
+            });
+            return denied ? reply(refusal(denied, true)) : error(INVALID);
+          }
+          safe.options = hasDeep ? { deep: options.deep as boolean } : {};
+        }
         result = await ports.readText(safe);
-      } else return error(METHOD);
-      if (!object(result) || (result.ok !== true && result.ok !== false)) return error(INTERNAL);
-      if (!result.ok) {
-        const code = failureCodeSet.has(result.code) ? result.code : 'internal';
-        const next =
-          p.name === 'readText' &&
-          verdictCodeSet.has(code) &&
-          'snapshot' in result &&
-          'image' in result
-            ? snapshotContent(result.snapshot, result.image)
-            : null;
-        return reply({
-          content: [{ type: 'text', text: code }, ...(next ?? [])],
-          isError: true,
-        });
+      } else if (unsupportedNodeMethods.has(p.name)) {
+        const target = readTarget(args);
+        if (!target || (Object.hasOwn(args, 'options') && !object(args.options)))
+          return error(INVALID);
+        const denied = await ports.unsupported?.('unsupported', { ...target, method: 'other' });
+        return denied ? reply(refusal(denied, true)) : error(METHOD);
+      } else {
+        const denied = await ports.unsupported?.('unsupported');
+        return denied ? reply(refusal(denied, false)) : error(METHOD);
       }
+      if (!object(result) || (result.ok !== true && result.ok !== false)) return error(INTERNAL);
+      if (!result.ok) return reply(refusal(result, p.name === 'readText'));
       const content: Content[] = [];
       if (p.name === 'current_task') {
         if (!('task' in result)) return error(INTERNAL);

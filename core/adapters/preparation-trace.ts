@@ -52,7 +52,7 @@ const compatibility = {
   'source-page': stage,
   'source-network': stage,
   'source-collector': stage,
-  'source-navigation': stage,
+  'source-navigation': { ...stage, failed: ['internal', 'timeout', 'http-error', 'tls-error'] },
   'source-response': {
     ok: ['http-1xx', 'http-2xx', 'http-3xx', 'http-4xx', 'http-5xx', 'http-other'],
     failed: ['request-failed'],
@@ -108,9 +108,23 @@ const compatibility = {
   'worker-launch': { ...stage, failed: ['internal', 'refused'] },
   'worker-exit': {
     closed: noReason,
-    failed: ['nonzero-exit', 'exit-unknown', 'exit-before-call', 'exit-before-read', 'unavailable'],
+    failed: [
+      'nonzero-exit',
+      'exit-unknown',
+      'exit-before-call',
+      'exit-only-denied',
+      'exit-before-read',
+      'unavailable',
+    ],
   },
   'channel-open': { ok: noReason },
+  'channel-discovery': { ok: noReason, refused: ['invalid-params', 'not-initialized', 'internal'] },
+  'read-verdict': { ok: noReason, failed: ['protocol-unavailable'] },
+  'read-effect': { ok: noReason, refused: ['stale'], failed: ['internal'] },
+  'read-outcome': { ok: noReason, failed: ['protocol-unavailable'] },
+  'read-snapshot': { ok: noReason, failed: ['internal', 'protocol-unavailable', 'limit'] },
+  'read-send': { ok: noReason, pending: noReason, failed: ['unavailable'] },
+  'session-revoke': { closed: noReason },
   current_task: { start: noReason, ok: noReason, refused: toolRefusals.current_task },
   snapshot: { start: noReason, ok: noReason, refused: toolRefusals.snapshot },
   readText: { start: noReason, ok: noReason, refused: toolRefusals.readText },
@@ -133,7 +147,23 @@ export type Trace = Readonly<{
   reason?: Reason;
   elapsedMs?: number;
   exitCode?: number;
+  attempted?: number;
+  denied?: number;
+  delivered?: number;
 }>;
+const fieldsAllowed = new Set([
+  'level',
+  'code',
+  'operation',
+  'outcome',
+  'reason',
+  'elapsedMs',
+  'exitCode',
+  'attempted',
+  'denied',
+  'delivered',
+]);
+const counterFields = ['attempted', 'denied', 'delivered'] as const;
 function compatible(operation: keyof typeof compatibility, outcome: unknown, reason: unknown) {
   const outcomes: Compatibility = compatibility[operation];
   return (
@@ -150,21 +180,49 @@ function coherentExit(outcome: unknown, reason: unknown, exitCode: unknown): boo
   return exitCode === 0;
 }
 
+function coherentCounters(fields: PropertyDescriptorMap, operation: unknown, reason: unknown) {
+  if (!counterFields.some((key) => Object.hasOwn(fields, key))) return true;
+  if (operation !== 'worker-exit' || !counterFields.every((key) => Object.hasOwn(fields, key)))
+    return false;
+  const { attempted, denied, delivered } = fields;
+  const attempts = attempted.value;
+  const denials = denied.value;
+  if (
+    !Number.isSafeInteger(attempts) ||
+    !Number.isSafeInteger(denials) ||
+    attempts < 0 ||
+    denials < 0 ||
+    denials > attempts ||
+    delivered.value !== 0
+  )
+    return false;
+  if (reason === 'exit-before-call') return attempts === 0;
+  if (reason === 'exit-only-denied') return attempts > 0 && denials === attempts;
+  return reason === 'exit-before-read' && attempts > denials;
+}
+
 function validate(value: unknown): Trace | undefined {
   if (!value || typeof value !== 'object') return undefined;
   const fields = Object.getOwnPropertyDescriptors(value);
   if (
     Reflect.ownKeys(fields).some(
       (key) =>
-        typeof key !== 'string' ||
-        !['level', 'code', 'operation', 'outcome', 'reason', 'elapsedMs', 'exitCode'].includes(
-          key,
-        ) ||
-        !Object.hasOwn(fields[key], 'value'),
+        typeof key !== 'string' || !fieldsAllowed.has(key) || !Object.hasOwn(fields[key], 'value'),
     )
   )
     return undefined;
-  const { level, code, operation, outcome, reason, elapsedMs, exitCode } = Object.fromEntries(
+  const {
+    level,
+    code,
+    operation,
+    outcome,
+    reason,
+    elapsedMs,
+    exitCode,
+    attempted,
+    denied,
+    delivered,
+  } = Object.fromEntries(
     Object.entries(fields).map(([key, descriptor]) => [key, descriptor.value]),
   );
   if (
@@ -182,7 +240,8 @@ function validate(value: unknown): Trace | undefined {
         !Number.isInteger(exitCode) ||
         exitCode < 0 ||
         exitCode > 255)) ||
-    (operation === 'worker-exit' && !coherentExit(outcome, reason, exitCode))
+    (operation === 'worker-exit' && !coherentExit(outcome, reason, exitCode)) ||
+    !coherentCounters(fields, operation, reason)
   )
     return undefined;
   return {
@@ -193,6 +252,7 @@ function validate(value: unknown): Trace | undefined {
     ...(reason !== undefined ? { reason } : {}),
     ...(elapsedMs !== undefined ? { elapsedMs } : {}),
     ...(exitCode !== undefined ? { exitCode } : {}),
+    ...(attempted !== undefined ? { attempted, denied, delivered } : {}),
   } as Trace;
 }
 export declare const validatePreparationTrace: typeof validate;

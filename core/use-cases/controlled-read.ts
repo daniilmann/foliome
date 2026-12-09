@@ -33,6 +33,19 @@ type SnapshotResult =
       binding?: { snapshotNumber: number; candidates: Target[] };
     }
   | { ok: false; code: 'internal' | 'protocol-unavailable' | 'session-revoked' };
+export type ReadObservation =
+  | {
+      operation: 'read-verdict' | 'read-effect' | 'read-outcome' | 'read-snapshot';
+      outcome: 'ok';
+    }
+  | {
+      operation: 'read-verdict' | 'read-outcome';
+      outcome: 'failed';
+      reason: 'protocol-unavailable';
+    }
+  | { operation: 'read-effect'; outcome: 'refused'; reason: 'stale' }
+  | { operation: 'read-effect' | 'read-snapshot'; outcome: 'failed'; reason: 'internal' }
+  | { operation: 'read-snapshot'; outcome: 'failed'; reason: 'protocol-unavailable' | 'limit' };
 type Ports = {
   getSession(): Session | undefined;
   collectTarget: ((snapshot: number) => Promise<Observation>) & {
@@ -48,6 +61,7 @@ type Ports = {
   onProtocolUnavailable(sessionId: string): void | Promise<void>;
   denialBudget?: { record(sessionId: string, kind: DenialBudget): boolean };
   revokeSession?(sessionId: string): void | Promise<void>;
+  observe?(event: ReadObservation): void;
   protocol: {
     appendVerdict(value: {
       sessionId: string;
@@ -85,6 +99,13 @@ function positive(value: unknown): value is number {
 
 function create(ports: Ports) {
   let inFlight = false;
+  const observe = (event: ReadObservation) => {
+    try {
+      ports.observe?.(event);
+    } catch {
+      // The technical log does not control the decision or effect.
+    }
+  };
   async function read(command: unknown, beforeSnapshot: Observation) {
     if (inFlight) return { ok: false as const, code: 'session-unavailable' as const };
     inFlight = true;
@@ -161,7 +182,8 @@ function create(ports: Ports) {
           verdict = { ok: false, code: 'stale' };
         if ('budget' in prior && verdict.ok) verdict = { ok: false, code: 'stale' };
       }
-      const unavailable = async () => {
+      const unavailable = async (operation: 'read-verdict' | 'read-outcome' | 'read-snapshot') => {
+        observe({ operation, outcome: 'failed', reason: 'protocol-unavailable' });
         try {
           if (active()) await ports.onProtocolUnavailable(session.sessionId);
         } catch {
@@ -202,13 +224,14 @@ function create(ports: Ports) {
       try {
         verdictId = await appendVerdict(verdict.ok ? 'allowed' : 'blocked', reason);
       } catch {
-        return await unavailable();
+        return await unavailable('read-verdict');
       }
+      observe({ operation: 'read-verdict', outcome: 'ok' });
       if (!active()) return { ok: false as const, code: 'session-revoked' as const };
       if ('budget' in verdict) {
         if (ports.getSession()?.snapshotNumber !== snapshotNumber)
           return { ok: false as const, code: 'stale' as const };
-        if (!ports.denialBudget || !ports.revokeSession) return await unavailable();
+        if (!ports.denialBudget || !ports.revokeSession) return await unavailable('read-verdict');
         try {
           if (ports.denialBudget.record(session.sessionId, verdict.budget)) {
             await appendVerdict('blocked', 'limit');
@@ -216,7 +239,7 @@ function create(ports: Ports) {
             return { ok: false as const, code: verdict.code };
           }
         } catch {
-          return await unavailable();
+          return await unavailable('read-verdict');
         }
       }
       let text: string | undefined;
@@ -248,46 +271,62 @@ function create(ports: Ports) {
         } catch {
           status = 'internal';
         }
+        observe(
+          status === 'ok'
+            ? { operation: 'read-effect', outcome: 'ok' }
+            : status === 'stale'
+              ? { operation: 'read-effect', outcome: 'refused', reason: status }
+              : { operation: 'read-effect', outcome: 'failed', reason: status },
+        );
         if (!active()) return { ok: false as const, code: 'session-revoked' as const };
         try {
           const pending = ports.protocol.appendOutcome({ verdictId, status });
-          if (protocolFailure(pending)) return await unavailable();
+          if (protocolFailure(pending)) return await unavailable('read-outcome');
           const value = await pending;
-          if (protocolFailure(value)) return await unavailable();
+          if (protocolFailure(value)) return await unavailable('read-outcome');
         } catch {
-          return await unavailable();
+          return await unavailable('read-outcome');
         }
+        observe({ operation: 'read-outcome', outcome: 'ok' });
         if (!active()) return { ok: false as const, code: 'session-revoked' as const };
         if (status !== 'ok' || text === undefined)
           return { ok: false as const, code: status === 'ok' ? ('internal' as const) : status };
       }
-      if (!Number.isSafeInteger(snapshotNumber + 1))
+      if (!Number.isSafeInteger(snapshotNumber + 1)) {
+        observe({ operation: 'read-snapshot', outcome: 'failed', reason: 'limit' });
         return { ok: false as const, code: 'limit' as const };
+      }
+      const snapshotFailure = () => {
+        observe({ operation: 'read-snapshot', outcome: 'failed', reason: 'internal' });
+        return { ok: false as const, code: 'internal' as const };
+      };
       let snapshot: SnapshotResult;
       try {
         const pending = ports.captureSnapshot(snapshotNumber + 1);
-        if (protocolFailure(pending)) return await unavailable();
+        if (protocolFailure(pending)) return await unavailable('read-snapshot');
         snapshot = await pending;
       } catch (error) {
-        if (protocolFailure(error)) return await unavailable();
-        return { ok: false as const, code: 'internal' as const };
+        if (protocolFailure(error)) return await unavailable('read-snapshot');
+        return snapshotFailure();
       }
       if (!active()) return { ok: false as const, code: 'session-revoked' as const };
       if (!snapshot.ok) {
-        if (snapshot.code === 'protocol-unavailable') return await unavailable();
-        return { ok: false as const, code: snapshot.code };
+        if (snapshot.code === 'protocol-unavailable') return await unavailable('read-snapshot');
+        return snapshot.code === 'internal'
+          ? snapshotFailure()
+          : { ok: false as const, code: snapshot.code };
       }
-      if (snapshot.snapshot.snapshot !== snapshotNumber + 1)
-        return { ok: false as const, code: 'internal' as const };
+      if (snapshot.snapshot.snapshot !== snapshotNumber + 1) return snapshotFailure();
       try {
         const persisted = ports.persistSnapshot(snapshot);
-        if (protocolFailure(persisted)) return await unavailable();
+        if (protocolFailure(persisted)) return await unavailable('read-snapshot');
         const persistedResult = await persisted;
-        if (protocolFailure(persistedResult)) return await unavailable();
+        if (protocolFailure(persistedResult)) return await unavailable('read-snapshot');
       } catch (error) {
-        if (protocolFailure(error)) return await unavailable();
-        return { ok: false as const, code: 'internal' as const };
+        if (protocolFailure(error)) return await unavailable('read-snapshot');
+        return snapshotFailure();
       }
+      observe({ operation: 'read-snapshot', outcome: 'ok' });
       if (!active()) return { ok: false as const, code: 'session-revoked' as const };
       if (!verdict.ok)
         return {

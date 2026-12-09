@@ -42,6 +42,7 @@ type OwnerPage = Parameters<typeof attachOwnerWindow>[0]['page'];
 type Page = OwnerPage & {
   close(): Promise<void>;
   on(event: 'close', listener: () => void): unknown;
+  goto(url: string, options?: { timeout: number }): Promise<unknown>;
 };
 type Context = OwnerContext & {
   newPage(): Promise<Page>;
@@ -91,6 +92,72 @@ type Options = {
 
 function elapsed(startedAt: number) {
   return { elapsedMs: Math.floor(performance.now() - startedAt) };
+}
+
+const navigationDeadlineMs = 5000;
+const tlsFailures = new Set([
+  'net::ERR_SSL_PROTOCOL_ERROR',
+  'net::ERR_SSL_VERSION_OR_CIPHER_MISMATCH',
+  'net::ERR_SSL_CLIENT_AUTH_CERT_NEEDED',
+  'net::ERR_CERT_COMMON_NAME_INVALID',
+  'net::ERR_CERT_DATE_INVALID',
+  'net::ERR_CERT_AUTHORITY_INVALID',
+  'net::ERR_CERT_REVOKED',
+  'net::ERR_CERT_INVALID',
+]);
+
+type ToolOperation = keyof typeof toolTraceRefusals;
+type McpReply = {
+  error?: { code?: unknown };
+  result?: { content?: unknown; tools?: unknown; isError?: boolean };
+};
+const contentLengths = { current_task: 1, snapshot: 2, readText: 3 } as const;
+
+function isToolText(part: unknown): part is { type: 'text'; text: string } {
+  return (
+    !!part &&
+    typeof part === 'object' &&
+    'type' in part &&
+    part.type === 'text' &&
+    'text' in part &&
+    typeof part.text === 'string'
+  );
+}
+
+function completeToolContent(operation: ToolOperation, content: readonly unknown[] | undefined) {
+  if (content?.length !== contentLengths[operation] || !isToolText(content[0])) return false;
+  if (operation === 'current_task') return true;
+  const image = content.at(-1);
+  return (
+    (operation !== 'readText' || isToolText(content[1])) &&
+    (isToolText(image) ||
+      (!!image &&
+        typeof image === 'object' &&
+        'type' in image &&
+        image.type === 'image' &&
+        'mimeType' in image &&
+        image.mimeType === 'image/png' &&
+        'data' in image &&
+        typeof image.data === 'string' &&
+        image.data.length > 0))
+  );
+}
+
+function rpcRefusal(response: McpReply | undefined) {
+  switch (response?.error?.code) {
+    case -32601:
+      return 'method-not-found';
+    case -32602:
+      return 'invalid-params';
+    case -32002:
+      return 'not-initialized';
+    default:
+      return undefined;
+  }
+}
+
+function newReadProgress() {
+  return { attempted: 0, denied: 0, pendingWrites: 0, sent: false, writeUnobserved: false };
 }
 
 async function createInstalled(options: Options) {
@@ -148,13 +215,9 @@ async function createInstalled(options: Options) {
       /* Diagnostics cannot change the operation. */
     }
   }
-  let eligibleCall = false;
-  let successfulRead = false;
-  let progressGeneration = generation;
+  let progress = newReadProgress();
   function startLogSession(sessionId: string) {
-    eligibleCall = false;
-    successfulRead = false;
-    progressGeneration = generation;
+    progress = newReadProgress();
     // Protocol validation remains authoritative for identifiers from installation configuration.
     if (!/^[A-Za-z0-9_-]{1,128}$/.test(sessionId)) return;
     log.beginSession(sessionId);
@@ -197,45 +260,83 @@ async function createInstalled(options: Options) {
       const token = generation;
       const handler = runtime!.createHandler();
       if (!closed && token === generation) trace({ operation: 'channel-open', outcome: 'ok' });
-      return async (request) => {
-        const name = request.method === 'tools/call' ? request.params?.name : undefined;
-        const operation =
+      const current = () => !closed && token === generation;
+      return async (request, control) => {
+        const toolCall = request.method === 'tools/call';
+        const name = toolCall ? request.params?.name : undefined;
+        const operation: ToolOperation | undefined =
           name === 'current_task' || name === 'snapshot' || name === 'readText' ? name : undefined;
-        if (operation && !closed && token === generation) trace({ operation, outcome: 'start' });
+        if (operation && current()) {
+          progress.attempted++;
+          trace({ operation, outcome: 'start' });
+        }
         const startedAt = performance.now();
         const response = await handler(request);
-        const timing = elapsed(startedAt);
-        if (operation && !closed && token === generation) {
-          const result = response as
-            { error?: unknown; result?: { isError?: boolean } } | undefined;
-          const ok = !!result?.result && !result.error && result.result.isError !== true;
-          if (ok) {
-            if (progressGeneration !== token) {
-              eligibleCall = false;
-              successfulRead = false;
-              progressGeneration = token;
-            }
-            eligibleCall = true;
-            if (operation === 'readText') successfulRead = true;
-          }
-          const failure = result as
-            { error?: { code?: unknown }; result?: { content?: { text?: unknown }[] } } | undefined;
-          const denial = failure?.result?.content?.[0]?.text;
+        const packet = response as McpReply | undefined;
+        const content = Array.isArray(packet?.result?.content) ? packet.result.content : undefined;
+        if (
+          toolCall &&
+          packet?.result &&
+          (packet.result.isError !== true || (content?.length ?? 0) > 1)
+        ) {
+          control.beforeWrite = (reply) => {
+            if (current() && runtime!.canPublish()) return reply;
+            control.onWrite?.('unavailable');
+            control.onWrite = undefined;
+            return {
+              jsonrpc: '2.0',
+              id: request.id,
+              result: {
+                content: [{ type: 'text', text: 'session-revoked' }],
+                isError: true,
+              },
+            };
+          };
+        }
+        if (!current()) return response;
+        const rpcReason = rpcRefusal(packet);
+        if (request.method === 'tools/list') {
+          const tools = packet?.result?.tools;
+          if (Array.isArray(tools) && tools.length === 3 && !packet?.error)
+            trace({ operation: 'channel-discovery', outcome: 'ok' });
+          else
+            trace({
+              operation: 'channel-discovery',
+              outcome: 'refused',
+              reason: rpcReason === 'method-not-found' ? 'internal' : (rpcReason ?? 'internal'),
+            });
+        }
+        if (!operation) return response;
+        const ok =
+          !packet?.error &&
+          packet?.result?.isError !== true &&
+          completeToolContent(operation, content);
+        if (!ok) {
+          if (rpcReason || packet?.result?.isError === true) progress.denied++;
+          const first: unknown = content?.[0];
           const reason =
-            toolTraceRefusals[operation].find((code) => code === denial) ??
-            (failure?.error?.code === -32602
-              ? 'invalid-params'
-              : failure?.error?.code === -32601
-                ? 'method-not-found'
-                : failure?.error?.code === -32002
-                  ? 'not-initialized'
-                  : 'internal');
-          trace({
-            operation,
-            outcome: ok ? 'ok' : 'refused',
-            ...(!ok ? { reason } : {}),
-            ...timing,
-          });
+            (packet?.result?.isError === true && isToolText(first)
+              ? toolTraceRefusals[operation].find((code) => code === first.text)
+              : undefined) ??
+            rpcReason ??
+            'internal';
+          trace({ operation, outcome: 'refused', reason, ...elapsed(startedAt) });
+        } else {
+          trace({ operation, outcome: 'ok', ...elapsed(startedAt) });
+          if (operation === 'readText') {
+            control.onWrite = (observation) => {
+              if (!current()) return;
+              progress.pendingWrites--;
+              if (observation === 'sent') progress.sent = true;
+              if (observation === 'unobserved') progress.writeUnobserved = true;
+              trace(
+                observation === 'unavailable'
+                  ? { operation: 'read-send', outcome: 'failed', reason: 'unavailable' }
+                  : { operation: 'read-send', outcome: observation === 'sent' ? 'ok' : 'pending' },
+              );
+            };
+            progress.pendingWrites++;
+          }
         }
         return response;
       };
@@ -260,6 +361,7 @@ async function createInstalled(options: Options) {
   }
   function closeSource(): Promise<void> {
     if (closingSource) return closingSource;
+    trace({ operation: 'session-revoke', outcome: 'closed' });
     generation++;
     log.endSession();
     running = false;
@@ -391,6 +493,7 @@ async function createInstalled(options: Options) {
             trace({ operation: openingStage, outcome: 'ok', ...elapsed(startedAt) });
         };
         let stageStartedAt = startStage('source-chrome');
+        let openingFailure: 'internal' | 'timeout' | 'http-error' | 'tls-error' = 'internal';
         try {
           sourceBrowser = await options.launchChrome();
           completeStage(stageStartedAt);
@@ -434,6 +537,20 @@ async function createInstalled(options: Options) {
             stopWorker();
             void runtime?.closeSource().catch(() => {});
           };
+          let openingNavigation = true;
+          function sourceLoadFailed(reason: 'http-error' | 'tls-error' | 'timeout') {
+            const code = {
+              'http-error': 'source-http-error',
+              'tls-error': 'source-tls-error',
+              timeout: 'source-navigation-timeout',
+            } as const;
+            if (openingNavigation) {
+              if (openingFailure === 'internal') {
+                openingFailure = reason;
+                recordFailure(code[reason]);
+              }
+            } else revokeSource(code[reason]);
+          }
           page.on('close', () => revokeSource('source-window-closed'));
           stageStartedAt = startStage('source-network');
           await sourceContext.route('**/*', async (route) => {
@@ -636,6 +753,7 @@ async function createInstalled(options: Options) {
                           ? 'http-5xx'
                           : 'http-other';
               trace({ operation: 'source-response', outcome: 'ok', reason });
+              if (status >= 400 && status < 600) sourceLoadFailed('http-error');
             } catch {
               /* Frame or response is no longer available. */
             }
@@ -643,22 +761,43 @@ async function createInstalled(options: Options) {
           events.on('requestfailed', ((request: {
             isNavigationRequest(): boolean;
             frame(): unknown;
+            failure(): { errorText: string } | null;
           }) => {
             if (closed || generation !== token) return;
             try {
-              if (request.isNavigationRequest() && request.frame() === page.mainFrame())
+              if (request.isNavigationRequest() && request.frame() === page.mainFrame()) {
                 trace({
                   operation: 'source-response',
                   outcome: 'failed',
                   reason: 'request-failed',
                 });
+                const code = request.failure()?.errorText;
+                if (code && tlsFailures.has(code)) sourceLoadFailed('tls-error');
+                else if (code === 'net::ERR_TIMED_OUT' || code === 'net::ERR_CONNECTION_TIMED_OUT')
+                  sourceLoadFailed('timeout');
+              }
             } catch {
               /* Frame is no longer available. */
             }
           }) as (value: never) => void);
           stageStartedAt = startStage('source-navigation');
-          await page.goto(url.href);
+          let deadline: ReturnType<typeof setTimeout> | undefined;
+          try {
+            await Promise.race([
+              page.goto(url.href, { timeout: 0 }),
+              new Promise<never>((_, reject) => {
+                deadline = setTimeout(() => {
+                  sourceLoadFailed('timeout');
+                  reject(new Error('source-navigation-timeout'));
+                }, navigationDeadlineMs);
+              }),
+            ]);
+          } finally {
+            clearTimeout(deadline);
+          }
           check();
+          if (openingFailure !== 'internal') throw new Error('source-navigation-failed');
+          openingNavigation = false;
           completeStage(stageStartedAt);
         } catch (error) {
           if (generation === token) {
@@ -666,7 +805,7 @@ async function createInstalled(options: Options) {
               {
                 operation: openingStage,
                 outcome: 'failed',
-                reason: 'internal',
+                reason: openingFailure,
                 ...elapsed(stageStartedAt),
               },
               true,
@@ -696,6 +835,7 @@ async function createInstalled(options: Options) {
         sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
         executorRunning: () => running && !closed,
         protocolUnavailable,
+        observeRead: trace,
         actionDenialLimit() {
           log.write({ level: 'error', code: 'action-denial-limit' });
           window?.setStatus('limit');
@@ -893,19 +1033,30 @@ async function createInstalled(options: Options) {
                 if (worker !== started || closed || token !== generation) return;
                 const valid =
                   typeof code === 'number' && Number.isInteger(code) && code >= 0 && code <= 255;
-                const read = progressGeneration === token && successfulRead;
-                const called = progressGeneration === token && eligibleCall;
-                const failed = code !== 0 || !read;
+                // A stream write observes only transmission. A clean process exit is neutral
+                // if transmission was observed or its result was unavailable to the kernel.
+                const { attempted, denied, sent, writeUnobserved, pendingWrites } = progress;
+                const withoutRead = !sent && !writeUnobserved && pendingWrites === 0;
+                const incomplete = code === 0 && withoutRead;
+                const failed = code !== 0 || incomplete;
+                const reason =
+                  code !== 0
+                    ? valid
+                      ? 'nonzero-exit'
+                      : 'exit-unknown'
+                    : !incomplete
+                      ? undefined
+                      : attempted === 0
+                        ? 'exit-before-call'
+                        : attempted === denied
+                          ? 'exit-only-denied'
+                          : 'exit-before-read';
                 trace(
                   {
                     operation: 'worker-exit',
                     outcome: failed ? 'failed' : 'closed',
                     ...(valid ? { exitCode: code } : {}),
-                    ...(code !== 0
-                      ? { reason: valid ? 'nonzero-exit' : 'exit-unknown' }
-                      : !read
-                        ? { reason: called ? 'exit-before-read' : 'exit-before-call' }
-                        : {}),
+                    ...(reason ? { reason } : {}),
                   },
                   failed,
                 );

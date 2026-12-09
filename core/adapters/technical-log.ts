@@ -389,11 +389,7 @@ function create({ directory, now, onUnavailable }: Options) {
     current = undefined;
     session.ring.length = 0;
     if (maintenance === session) maintenance = undefined;
-    // A queued error keeps its context for the asynchronous flush after revocation.
-    const lastError = queue.findLastIndex(
-      (item) => item.session === session && item.level === 'error',
-    );
-    queue = queue.filter((item, index) => item.session !== session || index <= lastError);
+    // Queued entries already passed the level check and are bound to their original session.
   }
 
   return {

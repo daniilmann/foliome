@@ -3,6 +3,7 @@ import type { prepareDomCollector } from './adapters/browser/collect-dom.ts';
 import type { createActionProtocol, LogProtocolEvent } from './adapters/store/action-protocol.ts';
 import type { createTextSnapshotStore } from './adapters/store/text-snapshot-store.ts';
 import type { DenialBudget } from './domain/action-verdict.ts';
+import type { ReadObservation } from './use-cases/controlled-read.ts';
 const { captureCabinetSnapshot } =
   require('./adapters/browser/capture-snapshot.ts') as typeof import('./adapters/browser/capture-snapshot.ts');
 const { createPreparationMcp } =
@@ -33,6 +34,7 @@ type Ports = {
   executorRunning(): boolean;
   protocolUnavailable?(): void;
   actionDenialLimit?(): void;
+  observeRead?(event: ReadObservation): void;
 };
 type Scope = { sessionId: string; sourceId: string; accessId: string; instruction: string };
 type Session = {
@@ -308,8 +310,102 @@ function create(ports: Ports, scope: Scope) {
       }
       return pinned && active(pinned) ? pinned : undefined;
     };
+    async function controlledRead(command: {
+      method: 'readText' | 'other';
+      actionClass: 'read' | 'unknown';
+      snapshotNumber: number;
+      nodeNumber: number;
+      options?: { deep?: boolean } | { unsupported: true };
+    }) {
+      const session = get();
+      if (!session || session.busy || !session.observation) return unavailable();
+      session.busy = true;
+      try {
+        const collectTarget = Object.assign(
+          async (n: number) => ({
+            ...(await ports.browser.observeTargets(n)),
+            sessionId: session.sessionId,
+            sourceId: scope.sourceId,
+            accessId: scope.accessId,
+          }),
+          {
+            read: (
+              n: number,
+              node: number,
+              proof: { identity: string; descriptor: string },
+              deep?: boolean,
+            ) => ports.browser.readObservedTarget(n, node, proof, deep),
+          },
+        );
+        const reader = createControlledRead({
+          getSession: () =>
+            active(session)
+              ? {
+                  ...scope,
+                  sessionId: session.sessionId,
+                  sessionActive: true,
+                  loginStep: !session.confirmed,
+                  snapshotNumber: session.number,
+                }
+              : undefined,
+          collectTarget,
+          captureSnapshot: (n) => capture(session, n),
+          persistSnapshot: async (result) => {
+            await persist(session, result);
+          },
+          protocol: ports.protocol,
+          observe(event) {
+            if (current === session) ports.observeRead?.(event);
+          },
+          onProtocolUnavailable: () => revokeForProtocol(session),
+          denialBudget: {
+            record(id, kind) {
+              if (id !== session.sessionId || !active(session) || !session.denials)
+                throw new Error('session-unavailable');
+              const maximum = kind === 'hard' ? 3 : 10;
+              return ++session.denials[kind] === maximum;
+            },
+          },
+          revokeSession: (id) => {
+            if (id === session.sessionId) return revoke(session, ports.actionDenialLimit);
+          },
+        });
+        const result = await reader.read(command, session.observation);
+        changed();
+        if (!result.ok) {
+          if (
+            'snapshot' in result &&
+            result.snapshot &&
+            (!active(session) || result.snapshot.snapshot !== session.number)
+          )
+            return { ok: false as const, code: 'session-revoked' as const };
+          return result;
+        }
+        if (!active(session)) return { ok: false as const, code: 'session-revoked' as const };
+        return {
+          ok: true as const,
+          text: result.data.text ?? '',
+          snapshot: result.data.snapshot,
+          image: result.data.image,
+        };
+      } catch {
+        return { ok: false as const, code: 'internal' as const };
+      } finally {
+        session.busy = false;
+      }
+    }
     return createPreparationMcp({
-      async unsupported() {
+      async unsupported(_category, target) {
+        if (target) {
+          const result = await controlledRead({
+            ...target,
+            ...(target.method === 'readText'
+              ? { actionClass: 'read', options: { unsupported: true } }
+              : { actionClass: 'unknown' }),
+          });
+          return result.ok ? { ok: false as const, code: 'internal' as const } : result;
+        }
+
         const session = get();
         if (!session || !session.observation || session.number < 1) return;
         try {
@@ -345,83 +441,8 @@ function create(ports: Ports, scope: Scope) {
         const session = get();
         return session ? snapshot(session) : unavailable();
       },
-      async readText(args) {
-        const session = get();
-        if (!session || session.busy || !session.observation) return unavailable();
-        session.busy = true;
-        try {
-          const collectTarget = Object.assign(
-            async (n: number) => ({
-              ...(await ports.browser.observeTargets(n)),
-              sessionId: session.sessionId,
-              sourceId: scope.sourceId,
-              accessId: scope.accessId,
-            }),
-            {
-              read: (
-                n: number,
-                node: number,
-                proof: { identity: string; descriptor: string },
-                deep?: boolean,
-              ) => ports.browser.readObservedTarget(n, node, proof, deep),
-            },
-          );
-          const reader = createControlledRead({
-            getSession: () =>
-              active(session)
-                ? {
-                    ...scope,
-                    sessionId: session.sessionId,
-                    sessionActive: true,
-                    loginStep: !session.confirmed,
-                    snapshotNumber: session.number,
-                  }
-                : undefined,
-            collectTarget,
-            captureSnapshot: (n) => capture(session, n),
-            persistSnapshot: async (result) => {
-              await persist(session, result);
-            },
-            protocol: ports.protocol,
-            onProtocolUnavailable: () => revokeForProtocol(session),
-            denialBudget: {
-              record(id, kind) {
-                if (id !== session.sessionId || !active(session) || !session.denials)
-                  throw new Error('session-unavailable');
-                const maximum = kind === 'hard' ? 3 : 10;
-                return ++session.denials[kind] === maximum;
-              },
-            },
-            revokeSession: (id) => {
-              if (id === session.sessionId) return revoke(session, ports.actionDenialLimit);
-            },
-          });
-          const result = await reader.read(
-            { method: 'readText', actionClass: 'read', ...args },
-            session.observation,
-          );
-          changed();
-          if (!result.ok) {
-            if (
-              'snapshot' in result &&
-              result.snapshot &&
-              (!active(session) || result.snapshot.snapshot !== session.number)
-            )
-              return { ok: false as const, code: 'session-revoked' as const };
-            return result;
-          }
-          if (!active(session)) return { ok: false as const, code: 'session-revoked' as const };
-          return {
-            ok: true as const,
-            text: result.data.text ?? '',
-            snapshot: result.data.snapshot,
-            image: result.data.image,
-          };
-        } catch {
-          return { ok: false as const, code: 'internal' as const };
-        } finally {
-          session.busy = false;
-        }
+      readText(args) {
+        return controlledRead({ method: 'readText', actionClass: 'read', ...args });
       },
     });
   }
@@ -432,6 +453,7 @@ function create(ports: Ports, scope: Scope) {
     confirmLogin,
     observeSnapshot,
     createHandler,
+    canPublish: () => !!current && active(current),
     rows,
     logEvents: () => ports.protocol.listLogEvents(),
     recordLogUnavailable,

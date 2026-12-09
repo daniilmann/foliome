@@ -2421,6 +2421,7 @@ async function prepare(
             size += written;
             truncated = written < Buffer.byteLength(chunk);
           });
+          if (!filtered.ok) return { ok: false, code: 'internal' };
           const { candidates } = projectTargets(result, filtered);
           const matches = candidates.filter((candidate) => candidate.nodeNumber === nodeNumber);
           const target = matches[0];

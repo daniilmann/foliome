@@ -35,13 +35,19 @@ type Request = {
   method: string;
   params?: Record<string, unknown>;
 };
+type WriteObservation = 'sent' | 'unavailable' | 'unobserved';
+type ResponseControl = {
+  beforeWrite?: (response: unknown) => unknown;
+  onWrite?: (observation: WriteObservation) => void;
+};
+type Handler = (request: Request, control: ResponseControl) => unknown | Promise<unknown>;
 
 type Options = {
   expectedUid: number;
   maxLineBytes: number;
   peerUid?: (socket: Socket) => Promise<number>;
-  onRequest?: (request: Request) => unknown | Promise<unknown>;
-  createHandler?: () => (request: Request) => unknown | Promise<unknown>;
+  onRequest?: Handler;
+  createHandler?: () => Handler;
   onDenied: (code: string) => void;
 };
 
@@ -101,6 +107,30 @@ function parseRequest(bytes: Buffer): Request {
     throw new Error('format');
   }
   return object as Request;
+}
+
+function observeWrite(
+  socket: Socket,
+  line: Buffer,
+  observe: NonNullable<ResponseControl['onWrite']>,
+) {
+  let observed = false;
+  const finish = (status: WriteObservation) => {
+    if (observed) return;
+    observed = true;
+    socket.off('close', closed);
+    observe(status);
+  };
+  const closed = () => finish('unobserved');
+  socket.once('close', closed);
+  try {
+    const written = socket.write(line, (error) => finish(error ? 'unavailable' : 'sent'));
+    if (socket.destroyed) finish('unavailable');
+    return written;
+  } catch (error) {
+    finish('unavailable');
+    throw error;
+  }
 }
 
 function create(options: Options): Server {
@@ -171,13 +201,27 @@ function create(options: Options): Server {
             pending = pending
               .then(async () => {
                 if (closed) return;
-                const response = await handler(request);
-                if (closed || response === undefined) return;
-                const serialized = JSON.stringify(response);
-                if (serialized === undefined) throw new Error('response');
-                const line = Buffer.from(`${serialized}\n`);
-                if (line.length > MAX_RESPONSE_BYTES) throw new Error('response');
-                if (!socket.write(line)) {
+                const control: ResponseControl = {};
+                let response = await handler(request, control);
+                if (closed || response === undefined) {
+                  control.onWrite?.('unavailable');
+                  return;
+                }
+                let line: Buffer;
+                try {
+                  if (control.beforeWrite) response = control.beforeWrite(response);
+                  const serialized = JSON.stringify(response);
+                  if (serialized === undefined) throw new Error('response');
+                  line = Buffer.from(`${serialized}\n`);
+                  if (line.length > MAX_RESPONSE_BYTES) throw new Error('response');
+                } catch (error) {
+                  control.onWrite?.('unavailable');
+                  throw error;
+                }
+                const written = control.onWrite
+                  ? observeWrite(socket, line, control.onWrite)
+                  : socket.write(line);
+                if (!written && !socket.destroyed) {
                   await new Promise<void>((resolve) => {
                     const done = () => {
                       socket.off('drain', done);
