@@ -2,7 +2,10 @@
 
 const { realpathSync } = require('node:fs');
 const { relative } = require('node:path');
-const wrapperMismatch = { state: 'FAIL', reason: 'archived-cli-output-wrapper-mismatch' };
+const responseFaults = new Map([
+  ['archive-cli-output-wrapper-mismatch', 'archived-cli-output-wrapper-mismatch'],
+  ['archive-cli-response-mismatch', 'archived-cli-response-mismatch'],
+]);
 
 function failure(error) {
   const cause = error?.cause;
@@ -31,11 +34,6 @@ function failure(error) {
     };
   }
   if (
-    cause?.code === 'ERR_ASSERTION' &&
-    message === 'archived CLI response mismatch: typed HTTP output for prior call'
-  )
-    return wrapperMismatch;
-  if (
     /(?:^|\n)BLOCKED:|^source-url$/.test(message) ||
     ['ENOENT', 'EPERM', 'EACCES', 'EADDRINUSE', 'ENOSPC'].includes(cause?.code)
   )
@@ -50,13 +48,14 @@ function failure(error) {
 function observe(branch, message) {
   if (!message.startsWith('checkpoint=')) return;
   const value = message.slice('checkpoint='.length);
+  const reason = responseFaults.get(value);
   if (
-    value === 'archive-cli-output-wrapper-mismatch' &&
+    reason &&
     branch.expected.some(
       (event) => event.kind === 'output' || (event.kind === 'runtime' && event.shape === 'legacy'),
     )
   )
-    branch.wrapperMismatch = true;
+    branch.responseFault ??= { state: 'FAIL', reason };
   if (branch.expected.some((event) => event.kind === 'checkpoint' && event.value === value))
     branch.checkpoints.push(value);
   const binary = /^(arm64-(node|codex)-executable) sha256=([a-f0-9]{64}) size=([1-9]\d{0,8})$/.exec(
@@ -229,7 +228,7 @@ module.exports = async function* (events) {
     binaries,
     catalogs,
     outputs,
-    wrapperMismatch: mismatched,
+    responseFault,
   }) => ({
     name,
     count,
@@ -241,7 +240,7 @@ module.exports = async function* (events) {
     binaries,
     catalogs,
     outputs,
-    ...(mismatched && wrapperMismatch),
+    ...responseFault,
   });
   yield JSON.stringify({
     root: clean(root),

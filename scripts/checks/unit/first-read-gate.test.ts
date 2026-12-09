@@ -348,27 +348,63 @@ async function reporterContract(t: import('node:test').TestContext) {
     );
     assert.ok(!JSON.stringify(result).includes('private'));
   }
+  const findings = ['output-wrapper-mismatch', 'response-mismatch'] as const;
+  for (const [label, error, fixtureReason] of [
+    ['interruption', 'BLOCKED: archived CLI was interrupted', 'fixture-unavailable'],
+    ['cleanup', 'private cleanup detail', 'fixture-execution-error'],
+  ] as const) {
+    for (const finding of [...findings, undefined]) {
+      await t.test(label + ' with ' + (finding ?? 'fixture failure only'), async () => {
+        await fs.writeFile(
+          join(dir, file),
+          `
+          const { test } = require('node:test');
+          test('selected', async (t) => {
+            await t.test('declarations in tools', (t) => {
+              ${finding ? `t.diagnostic('checkpoint=archive-cli-${finding}');` : ''}
+              t.diagnostic('checkpoint=archive-cli-response-mismatch private request detail');
+              throw Error(${JSON.stringify(error)});
+            });
+            await t.test('fixture cleanup', () => { throw Error('private cleanup report'); });
+          });
+        `,
+        );
+        const result = await testCase(
+          dir,
+          ['6.3', 'cli-mcp', file, 'selected'],
+          environment(dir),
+          t.signal,
+        );
+        const branch = result.metadata.subcases.find(
+          ({ name }) => name === 'declarations in tools',
+        );
+        const reason = finding ? 'archived-cli-' + finding : fixtureReason;
+        assert.equal(branch?.state, finding ? 'FAIL' : 'BLOCKED');
+        assert.equal(branch.reason, reason);
+        assert.equal(result.actual, finding ? 'test-failed' : undefined);
+        assert.equal(result.reason, reason);
+        assert.ok(!JSON.stringify(result).includes('private'));
+      });
+    }
+  }
+
   await fs.writeFile(
     join(dir, file),
     `
     const { test } = require('node:test');
     test('selected', async (t) => {
-      await t.test('declarations in tools', (t) => {
-        t.diagnostic('checkpoint=archive-cli-output-wrapper-mismatch');
-        throw Error('BLOCKED: private cleanup detail');
+      await t.test('navigation deadline', (t) => {
+        ${findings.map((finding) => `t.diagnostic('checkpoint=archive-cli-${finding}');`).join('\n')}
+        throw Error('private browser fixture detail');
       });
     });
   `,
   );
-  const mismatch = await testCase(
-    dir,
-    ['6.3', 'cli-mcp', file, 'selected'],
-    environment(dir),
-    t.signal,
-  );
-  assert.equal(mismatch.actual, 'test-failed');
-  assert.equal(mismatch.reason, 'archived-cli-output-wrapper-mismatch');
-  assert.ok(!JSON.stringify(mismatch).includes('private'));
+  const unrelated = await testCase(dir, row, environment(dir), t.signal);
+  const navigation = unrelated.metadata.subcases.find(({ name }) => name === 'navigation deadline');
+  assert.equal(navigation?.state, 'BLOCKED');
+  assert.equal(navigation.reason, 'fixture-execution-error');
+  assert.ok(!JSON.stringify(unrelated).includes('private'));
 
   await fs.writeFile(
     join(dir, file),

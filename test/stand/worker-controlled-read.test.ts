@@ -213,7 +213,7 @@ function fixtureRequest(
   });
 }
 
-test('requires the direct Responses output wrapper even with matching MCP content', async () => {
+test('requires the direct Responses output wrapper even with matching MCP content', async (t) => {
   const content = 'Synthetic task receipt';
   const wire: Wire[] = [
     {
@@ -230,36 +230,89 @@ test('requires the direct Responses output wrapper even with matching MCP conten
     type: 'function',
     name: 'mcp__foliome__' + name,
   }));
-  for (const type of ['function_call_output', 'custom_tool_call_output', 'tool_search_output']) {
-    const diagnostics: string[] = [];
-    const fixture = archiveResponses('tools', wire, (message) => diagnostics.push(message));
-    assert.equal((await fixtureRequest(fixture, tools, [])).status, 200);
-    const valid = type === 'function_call_output';
-    assert.equal(
-      (await fixtureRequest(fixture, tools, [{ type, call_id: 'fixture_call_1', output: content }]))
-        .status,
-      valid ? 200 : 500,
-    );
-    assert.equal(fixture.receipts.length, valid ? 1 : 0);
-    assert.deepEqual(
-      fixture.verdict().fault,
-      valid ? undefined : { stage: 'typed HTTP output for prior call', product: true },
-    );
-    if (valid) {
-      assert.equal(await fixture.checkExit(Promise.resolve(0)), 0);
-      assert.deepEqual(diagnostics, []);
-    } else {
-      const mismatch = /^archived CLI response mismatch: typed HTTP output for prior call$/;
-      await assert.rejects(fixture.checkExit(Promise.resolve(null)), { message: mismatch });
-      await assert.rejects(fixture.checkExit(Promise.reject(Error('late cleanup'))), {
-        message: mismatch,
-      });
-      assert.deepEqual(diagnostics, ['checkpoint=archive-cli-output-wrapper-mismatch']);
-    }
+  for (const [label, type, output, stage, diagnostic] of [
+    ['valid', 'function_call_output', content],
+    [
+      'custom wrapper',
+      'custom_tool_call_output',
+      content,
+      'typed HTTP output for prior call',
+      'output-wrapper-mismatch',
+    ],
+    [
+      'search wrapper',
+      'tool_search_output',
+      content,
+      'typed HTTP output for prior call',
+      'output-wrapper-mismatch',
+    ],
+    [
+      'unrelated content',
+      'function_call_output',
+      'A different synthetic receipt',
+      'provider received protected MCP content',
+      'response-mismatch',
+    ],
+  ] as const) {
+    await t.test(label, async () => {
+      const diagnostics: string[] = [];
+      const fixture = archiveResponses('tools', wire, (message) => diagnostics.push(message));
+      assert.equal((await fixtureRequest(fixture, tools, [])).status, 200);
+      const valid = stage === undefined;
+      assert.equal(
+        (await fixtureRequest(fixture, tools, [{ type, call_id: 'fixture_call_1', output }]))
+          .status,
+        valid ? 200 : 500,
+      );
+      assert.equal(fixture.receipts.length, valid ? 1 : 0);
+      if (valid) {
+        assert.equal(fixture.verdict().fault, undefined);
+        assert.equal(await fixture.checkExit(Promise.resolve(0)), 0);
+        assert.deepEqual(diagnostics, []);
+      } else {
+        assert.equal(fixture.verdict().fault?.product, true);
+        await preservesResponseMismatch(fixture, stage);
+        assert.deepEqual(diagnostics, ['checkpoint=archive-cli-' + diagnostic]);
+      }
+    });
   }
+  await t.test('missing reference content is a fixture failure', async () => {
+    const diagnostics: string[] = [];
+    const wireWithoutContent = wire.map(({ request }) => ({
+      request,
+      reply: { jsonrpc: '2.0', id: request.id },
+    }));
+    const fixture = archiveResponses('tools', wireWithoutContent, (message) =>
+      diagnostics.push(message),
+    );
+    assert.equal((await fixtureRequest(fixture, tools, [])).status, 200);
+    assert.equal(
+      (
+        await fixtureRequest(fixture, tools, [
+          { type: 'function_call_output', call_id: 'fixture_call_1', output: content },
+        ])
+      ).status,
+      500,
+    );
+    assert.equal(fixture.verdict().fault?.product, false);
+    await assert.rejects(fixture.checkExit(Promise.resolve(0)), {
+      message: /^BLOCKED:/,
+    });
+    assert.deepEqual(diagnostics, []);
+  });
 });
 
-test('requires a linked tool search result containing the requested Foliome function', async () => {
+async function preservesResponseMismatch(
+  fixture: ReturnType<typeof archiveResponses>,
+  stage: string,
+) {
+  const mismatch = { message: 'archived CLI response mismatch: ' + stage };
+  await assert.rejects(fixture.checkExit(Promise.resolve(0)), mismatch);
+  await assert.rejects(fixture.checkExit(Promise.resolve(null)), mismatch);
+  await assert.rejects(fixture.checkExit(Promise.reject(Error('late cleanup'))), mismatch);
+}
+
+test('requires a linked tool search result containing the requested Foliome function', async (t) => {
   const tool = {
     type: 'function',
     name: 'current_task',
@@ -268,30 +321,58 @@ test('requires a linked tool search result containing the requested Foliome func
   };
   const namespace = { type: 'namespace', name: 'mcp__foliome', tools: [tool] };
   const lookup = [{ type: 'tool_search' }];
-  for (const [result, valid] of [
-    [{ tools: [namespace] }, true],
-    [{ tools: [] }, false],
-    [{ tools: [{ ...namespace, tools: [{ ...tool, name: 'snapshot' }] }] }, false],
-    [{ tools: [namespace], call_id: 'unrelated' }, false],
-    [{ tools: [namespace], execution: 'server' }, false],
+  const searchStage = 'matching HTTP tool search result for prior call';
+  for (const [label, result, stage] of [
+    ['valid', { tools: [namespace] }],
+    ['empty tools', { tools: [] }, searchStage],
+    [
+      'wrong function',
+      { tools: [{ ...namespace, tools: [{ ...tool, name: 'snapshot' }] }] },
+      searchStage,
+    ],
+    [
+      'wrong call ID',
+      { tools: [namespace], call_id: 'unrelated' },
+      'linked HTTP output for prior call',
+    ],
+    ['wrong execution', { tools: [namespace], execution: 'server' }, searchStage],
   ] as const) {
-    const fixture = archiveResponses('tools', []);
-    const emitted = await fixtureRequest(fixture, lookup, []);
-    assert.equal(emitted.status, 200);
-    assert.match(emitted.reply, /"type":"tool_search_call","call_id":"fixture_call_1"/);
-    const returned = await fixtureRequest(fixture, lookup, [
-      {
-        type: 'tool_search_output',
-        call_id: 'fixture_call_1',
-        execution: 'client',
-        status: 'completed',
-        ...result,
-      },
-    ]);
-    assert.equal(returned.status, valid ? 200 : 500);
-    assert.equal(fixture.verdict().searchReceipts, valid ? 1 : 0);
-    assert.equal(fixture.receipts.length, 0);
-    if (valid) assert.match(returned.reply, /"type":"function_call".*"name":"current_task"/);
+    await t.test(label, async () => {
+      const diagnostics: string[] = [];
+      const fixture = archiveResponses('tools', [], (message) => diagnostics.push(message));
+      const emitted = await fixtureRequest(fixture, lookup, []);
+      assert.equal(emitted.status, 200);
+      assert.match(emitted.reply, /"type":"tool_search_call","call_id":"fixture_call_1"/);
+      const returned = await fixtureRequest(fixture, lookup, [
+        {
+          type: 'tool_search_output',
+          call_id: 'fixture_call_1',
+          execution: 'client',
+          status: 'completed',
+          ...result,
+        },
+      ]);
+      const valid = stage === undefined;
+      assert.equal(returned.status, valid ? 200 : 500);
+      assert.equal(fixture.verdict().searchReceipts, valid ? 1 : 0);
+      assert.equal(fixture.receipts.length, 0);
+      if (valid) {
+        assert.match(returned.reply, /"type":"function_call".*"name":"current_task"/);
+        assert.equal(fixture.verdict().fault, undefined);
+        assert.equal(await fixture.checkExit(Promise.resolve(0)), 0);
+        await assert.rejects(fixture.checkExit(Promise.resolve(null)), {
+          message: 'BLOCKED: archived CLI was interrupted',
+        });
+        await assert.rejects(fixture.checkExit(Promise.reject(Error('late cleanup'))), {
+          message: 'late cleanup',
+        });
+        assert.deepEqual(diagnostics, []);
+      } else {
+        assert.equal(fixture.verdict().fault?.product, true);
+        await preservesResponseMismatch(fixture, stage);
+        assert.deepEqual(diagnostics, ['checkpoint=archive-cli-response-mismatch']);
+      }
+    });
   }
 });
 

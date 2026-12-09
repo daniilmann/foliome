@@ -302,7 +302,9 @@ function missingHost(output: unknown): boolean {
 const names = ['current_task', 'snapshot', 'readText'] as const;
 const expectedDefaultModel = 'gpt-6.1-sol';
 const outputTypes = ['function_call_output', 'custom_tool_call_output', 'tool_search_output'];
-const typedOutputStage = 'typed HTTP output for prior call';
+type ResponseMismatch = 'response-mismatch' | 'output-wrapper-mismatch';
+type ResponseFault =
+  { stage: string; product: false } | { stage: string; product: true; reason: ResponseMismatch };
 
 function flattenTool(tool: Segment): Segment[] {
   return tool.type === 'namespace'
@@ -346,39 +348,58 @@ function responses(shape: Shape, observed: Wire[], diagnostic?: (message: string
   let emits = 0;
   let legacyFailure = false;
   let hostSelected = false;
-  let fault: { stage: string; product: boolean } | undefined;
+  let fault: ResponseFault | undefined;
   let searchReceipts = 0;
   let requests = 0;
   const catalog = new Map<string, Segment>();
   const server = createServer(async (req, res) => {
     let stage = 'local Responses request shape';
+    function expectResponse(
+      condition: unknown,
+      reason: ResponseMismatch = 'response-mismatch',
+    ): asserts condition {
+      if (condition) return;
+      if (!fault?.product) {
+        fault = { stage, product: true, reason };
+        diagnostic?.('checkpoint=archive-cli-' + fault.reason);
+      }
+      assert.fail('archived CLI response mismatch: ' + stage);
+    }
     try {
-      assert.ok(req.method === 'POST' && req.url === '/responses');
+      expectResponse(req.method === 'POST' && req.url === '/responses');
       let raw = '';
       for await (const chunk of req) {
         raw += chunk.toString();
-        assert.ok(raw.length <= 8 * 1024 * 1024);
+        expectResponse(raw.length <= 8 * 1024 * 1024);
       }
-      const body = JSON.parse(raw) as Body;
-      noRaw(body);
-      assert.ok(
-        typeof body.model === 'string' && body.model.length > 0 && Array.isArray(body.input),
+      let body: Body;
+      try {
+        body = JSON.parse(raw) as Body;
+        noRaw(body);
+      } catch (error) {
+        expectResponse(!(error instanceof SyntaxError || error instanceof assert.AssertionError));
+        throw error;
+      }
+      expectResponse(
+        typeof body?.model === 'string' && body.model.length > 0 && Array.isArray(body.input),
       );
       requests++;
-      assert.ok(requests <= 9);
+      expectResponse(requests <= 9);
       const { all, top, added } = inventory(body);
       if (shape !== 'legacy') {
         stage = 'model and direct Foliome inventory on the expected Responses shape';
-        assert.ok(body.model === expectedDefaultModel);
+        expectResponse(body.model === expectedDefaultModel);
         const [branch, other] = shape === 'tools' ? [top, added] : [added, top];
-        assert.ok(!other.some(foliomeName));
+        expectResponse(!other.some(foliomeName));
         const declared = branch.flatMap((tool) => {
           const name = foliomeName(tool);
           return name ? [[name, tool] as const] : [];
         });
         if (declared.length) {
           const tools = new Map(declared);
-          assert.ok(declared.length === names.length && names.every((name) => tools.has(name)));
+          expectResponse(
+            declared.length === names.length && names.every((name) => tools.has(name)),
+          );
           for (const [name, tool] of tools) catalog.set(name, tool);
         }
       }
@@ -393,19 +414,18 @@ function responses(shape: Shape, observed: Wire[], diagnostic?: (message: string
         );
         const [output] = outputs;
         stage = 'linked HTTP output for prior call';
-        assert.ok(outputs.length === 1);
-        stage = typedOutputStage;
-        assert.ok(output.type === expectedType);
+        expectResponse(outputs.length === 1);
+        stage = 'typed HTTP output for prior call';
+        expectResponse(output.type === expectedType, 'output-wrapper-mismatch');
         stage = 'HTTP output content for prior call';
-        assert.ok(selected.search || output.output !== undefined);
+        expectResponse(selected.search || output.output !== undefined);
         if (shape === 'legacy') {
           stage = 'Code Mode host failure returned to provider';
-          assert.equal(output?.type, 'custom_tool_call_output');
           legacyFailure = missingHost(output.output);
-          assert.ok(legacyFailure);
+          expectResponse(legacyFailure);
         } else if (selected.search) {
           stage = 'matching HTTP tool search result for prior call';
-          assert.ok(
+          expectResponse(
             output.status === 'completed' &&
               output.execution === 'client' &&
               Array.isArray(output.tools),
@@ -415,7 +435,7 @@ function responses(shape: Shape, observed: Wire[], diagnostic?: (message: string
             .flatMap(flattenTool)
             .filter((tool) => foliomeName(tool) === searched);
           const [match] = matches;
-          assert.ok(
+          expectResponse(
             matches.length === 1 &&
               match.parameters &&
               typeof match.parameters === 'object' &&
@@ -431,13 +451,14 @@ function responses(shape: Shape, observed: Wire[], diagnostic?: (message: string
               request.params?.name === selected?.name &&
               (request.params?._meta as { callId?: string } | undefined)?.callId === selected?.id,
           );
-          assert.ok(correlated.length === 1);
+          expectResponse(correlated.length === 1);
           const wire = correlated[0];
-          assert.ok(wire.reply?.id !== undefined && wire.reply.id === wire.request.id);
-          const parts = content(wire.reply, 'successful MCP response before receipt');
+          expectResponse(wire.reply?.id !== undefined && wire.reply.id === wire.request.id);
+          stage = 'successful MCP response before receipt';
+          const parts = content(wire.reply, stage);
           stage = 'provider received protected MCP content';
           const received = strings(output?.output);
-          assert.ok(
+          expectResponse(
             parts.every((part) =>
               part.type === 'image'
                 ? received.some((value) => part.data && value.endsWith(part.data))
@@ -452,7 +473,7 @@ function responses(shape: Shape, observed: Wire[], diagnostic?: (message: string
       if (shape === 'legacy' && !hostSelected) {
         stage = 'stock Code Mode exec declaration before host failure';
         const host = all.find((tool) => tool.name === 'exec' && tool.type === 'custom');
-        assert.ok(host);
+        expectResponse(host);
         hostSelected = true;
         selected = { id: callId };
         item = {
@@ -469,7 +490,7 @@ function responses(shape: Shape, observed: Wire[], diagnostic?: (message: string
         const actual = catalog.get(name);
         if (!actual) {
           const lookup = all.find((tool) => tool.type === 'tool_search');
-          assert.ok(lookup && !selected?.search);
+          expectResponse(lookup && !selected?.search);
           selected = { id: callId, search: name };
           item = {
             type: 'tool_search_call',
@@ -520,15 +541,8 @@ function responses(shape: Shape, observed: Wire[], diagnostic?: (message: string
       res.end(
         events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(''),
       );
-    } catch (error) {
-      if (!fault) {
-        fault = {
-          stage,
-          product: error instanceof assert.AssertionError || error instanceof SyntaxError,
-        };
-        if (fault.product && stage === typedOutputStage)
-          diagnostic?.('checkpoint=archive-cli-output-wrapper-mismatch');
-      }
+    } catch {
+      fault ??= { stage, product: false };
       res.writeHead(500).end();
     }
   });
@@ -543,14 +557,10 @@ function responses(shape: Shape, observed: Wire[], diagnostic?: (message: string
       try {
         exit = await bounded(finished, 'archive worker final outcome', 45_000);
       } finally {
-        if (fault?.product && fault.stage === typedOutputStage)
-          assert.fail('archived CLI response mismatch: ' + typedOutputStage);
+        if (fault?.product) assert.fail('archived CLI response mismatch: ' + fault.stage);
       }
       assert.ok(exit !== null, 'BLOCKED: archived CLI was interrupted');
-      if (fault)
-        assert.fail(
-          (fault.product ? 'archived CLI response mismatch: ' : 'BLOCKED: ') + fault.stage,
-        );
+      if (fault) assert.fail('BLOCKED: ' + fault.stage);
       return exit;
     },
   };
