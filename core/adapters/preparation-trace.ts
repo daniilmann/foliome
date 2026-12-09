@@ -52,7 +52,17 @@ const compatibility = {
   'source-page': stage,
   'source-network': stage,
   'source-collector': stage,
-  'source-navigation': { ...stage, failed: ['internal', 'timeout', 'http-error', 'tls-error'] },
+  'source-navigation': {
+    ...stage,
+    failed: [
+      'internal',
+      'timeout',
+      'http-error',
+      'tls-error',
+      'unexpected-origin',
+      'request-failed',
+    ],
+  },
   'source-response': {
     ok: ['http-1xx', 'http-2xx', 'http-3xx', 'http-4xx', 'http-5xx', 'http-other'],
     failed: ['request-failed'],
@@ -122,7 +132,16 @@ const compatibility = {
   'read-verdict': { ok: noReason, failed: ['protocol-unavailable'] },
   'read-effect': { ok: noReason, refused: ['stale'], failed: ['internal'] },
   'read-outcome': { ok: noReason, failed: ['protocol-unavailable'] },
-  'read-snapshot': { ok: noReason, failed: ['internal', 'protocol-unavailable', 'limit'] },
+  'read-snapshot': {
+    ok: noReason,
+    failed: [
+      'snapshot-build',
+      'snapshot-filter',
+      'snapshot-store',
+      'protocol-unavailable',
+      'limit',
+    ],
+  },
   'read-send': { ok: noReason, pending: noReason, failed: ['unavailable'] },
   'session-revoke': { closed: noReason },
   current_task: { start: noReason, ok: noReason, refused: toolRefusals.current_task },

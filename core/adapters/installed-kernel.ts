@@ -4,6 +4,8 @@ import type { Socket } from 'node:net';
 import type { createPreparationRuntime } from '../main.ts';
 import type { prepareDomCollector } from './browser/collect-dom.ts';
 import type { attachOwnerWindow } from './ui/owner-window.ts';
+const { parseInstalledSourceUrl } =
+  require('../domain/installed-config.ts') as typeof import('../domain/installed-config.ts');
 
 const { connectInstalledOwnerUpdates } =
   require('./update/install.ts') as typeof import('./update/install.ts');
@@ -42,7 +44,7 @@ type OwnerPage = Parameters<typeof attachOwnerWindow>[0]['page'];
 type Page = OwnerPage & {
   close(): Promise<void>;
   on(event: 'close', listener: () => void): unknown;
-  goto(url: string, options?: { timeout: number }): Promise<unknown>;
+  goto(url: string, options?: { timeout: number; waitUntil: 'commit' }): Promise<unknown>;
 };
 type Context = OwnerContext & {
   newPage(): Promise<Page>;
@@ -95,6 +97,14 @@ function elapsed(startedAt: number) {
 }
 
 const navigationDeadlineMs = 5000;
+const navigationFailures = {
+  'http-error': 'source-http-error',
+  'tls-error': 'source-tls-error',
+  timeout: 'source-navigation-timeout',
+  'unexpected-origin': 'source-origin-refused',
+  'request-failed': 'source-load-failed',
+} as const satisfies Record<string, PreparationFailure>;
+type NavigationFailure = keyof typeof navigationFailures;
 const tlsFailures = new Set([
   'net::ERR_SSL_PROTOCOL_ERROR',
   'net::ERR_SSL_VERSION_OR_CIPHER_MISMATCH',
@@ -157,13 +167,20 @@ function rpcRefusal(response: McpReply | undefined) {
 }
 
 function newReadProgress() {
-  return { attempted: 0, denied: 0, pendingWrites: 0, sent: false, writeUnobserved: false };
+  return {
+    attempted: 0,
+    denied: 0,
+    pendingWrites: 0,
+    sent: false,
+    writeUnobserved: false,
+    failure: undefined as
+      'snapshot-build' | 'snapshot-filter' | 'snapshot-store' | 'read-send-failed' | undefined,
+  };
 }
 
 async function createInstalled(options: Options) {
-  const url = new URL(options.source.url);
-  if (url.protocol !== 'https:' || url.username || url.password || url.hash)
-    throw new Error('source-url');
+  const url = parseInstalledSourceUrl(options.source.url);
+  if (!url) throw new Error('source-url');
   const loginOrigin = parseLoginOrigin(options.loginOrigin, url.origin);
   for (const value of Object.values(options.paths)) {
     if (!path.isAbsolute(value) || path.normalize(value) !== value || value.includes('\0'))
@@ -187,6 +204,8 @@ async function createInstalled(options: Options) {
     closed = false,
     generation = 0;
   let finishLogin: Collector['finishLoginObservation'] | undefined;
+  let clearSourceNavigation: (() => void) | undefined;
+  let sourceNavigationPending = () => false;
   let preparationBusy = false;
   let releaseHandoff = false;
   let releasingSha: string | undefined;
@@ -225,6 +244,12 @@ async function createInstalled(options: Options) {
   }
   startLogSession(options.source.sessionId);
   const sockets = new Set<Socket>();
+  const pendingProtectedWrites = new Set<() => void>();
+  function revokeChannel() {
+    generation++;
+    for (const cancel of pendingProtectedWrites) cancel();
+    pendingProtectedWrites.clear();
+  }
   function stopWorker() {
     const old = worker;
     worker = undefined;
@@ -256,44 +281,51 @@ async function createInstalled(options: Options) {
       }
       log.write({ level: 'warn', code: 'channel-denied' });
     },
-    createHandler: () => {
+    bindConnection: () => {
+      const accepted = generation;
+      return () => !closed && accepted === generation;
+    },
+    createHandler: (socket) => {
       const token = generation;
       const handler = runtime!.createHandler();
       if (!closed && token === generation) trace({ operation: 'channel-open', outcome: 'ok' });
       const current = () => !closed && token === generation;
       return async (request, control) => {
         const toolCall = request.method === 'tools/call';
+        const sessionError = (code: 'session-unavailable' | 'session-revoked') => ({
+          jsonrpc: '2.0',
+          id: request.id,
+          result: { content: [{ type: 'text', text: code }], isError: true },
+        });
         const name = toolCall ? request.params?.name : undefined;
         const operation: ToolOperation | undefined =
           name === 'current_task' || name === 'snapshot' || name === 'readText' ? name : undefined;
         if (operation && current()) {
-          progress.attempted++;
+          progress.attempted = Math.min(Number.MAX_SAFE_INTEGER, progress.attempted + 1);
           trace({ operation, outcome: 'start' });
         }
         const startedAt = performance.now();
         const response = await handler(request);
         const packet = response as McpReply | undefined;
         const content = Array.isArray(packet?.result?.content) ? packet.result.content : undefined;
-        if (
+        const protectedReply =
           toolCall &&
           packet?.result &&
-          (packet.result.isError !== true || (content?.length ?? 0) > 1)
-        ) {
+          (packet.result.isError !== true || (content?.length ?? 0) > 1);
+        const cancelWrite = () => socket.destroy();
+        if (protectedReply && current()) {
           control.beforeWrite = (reply) => {
-            if (current() && runtime!.canPublish()) return reply;
+            if (current() && runtime!.canPublish()) {
+              pendingProtectedWrites.add(cancelWrite);
+              return reply;
+            }
             control.onWrite?.('unavailable');
             control.onWrite = undefined;
-            return {
-              jsonrpc: '2.0',
-              id: request.id,
-              result: {
-                content: [{ type: 'text', text: 'session-revoked' }],
-                isError: true,
-              },
-            };
+            return sessionError('session-revoked');
           };
+          control.onWrite = () => pendingProtectedWrites.delete(cancelWrite);
         }
-        if (!current()) return response;
+        if (!current()) return protectedReply ? sessionError('session-revoked') : response;
         const rpcReason = rpcRefusal(packet);
         if (request.method === 'tools/list') {
           const tools = packet?.result?.tools;
@@ -306,13 +338,19 @@ async function createInstalled(options: Options) {
               reason: rpcReason === 'method-not-found' ? 'internal' : (rpcReason ?? 'internal'),
             });
         }
-        if (!operation) return response;
+        if (!operation) {
+          const first = content?.[0];
+          if (toolCall && (rpcReason || (isToolText(first) && first.text === 'unsupported'))) {
+            progress.attempted = Math.min(Number.MAX_SAFE_INTEGER, progress.attempted + 1);
+            progress.denied = Math.min(progress.attempted, progress.denied + 1);
+          }
+          return response;
+        }
         const ok =
           !packet?.error &&
           packet?.result?.isError !== true &&
           completeToolContent(operation, content);
         if (!ok) {
-          if (rpcReason || packet?.result?.isError === true) progress.denied++;
           const first: unknown = content?.[0];
           const reason =
             (packet?.result?.isError === true && isToolText(first)
@@ -320,15 +358,23 @@ async function createInstalled(options: Options) {
               : undefined) ??
             rpcReason ??
             'internal';
+          if (
+            reason !== 'internal' &&
+            reason !== 'protocol-unavailable' &&
+            reason !== 'session-revoked'
+          )
+            progress.denied = Math.min(progress.attempted, progress.denied + 1);
           trace({ operation, outcome: 'refused', reason, ...elapsed(startedAt) });
         } else {
           trace({ operation, outcome: 'ok', ...elapsed(startedAt) });
           if (operation === 'readText') {
             control.onWrite = (observation) => {
+              pendingProtectedWrites.delete(cancelWrite);
               if (!current()) return;
               progress.pendingWrites--;
               if (observation === 'sent') progress.sent = true;
               if (observation === 'unobserved') progress.writeUnobserved = true;
+              if (observation === 'unavailable') progress.failure = 'read-send-failed';
               trace(
                 observation === 'unavailable'
                   ? { operation: 'read-send', outcome: 'failed', reason: 'unavailable' }
@@ -362,7 +408,10 @@ async function createInstalled(options: Options) {
   function closeSource(): Promise<void> {
     if (closingSource) return closingSource;
     trace({ operation: 'session-revoke', outcome: 'closed' });
-    generation++;
+    revokeChannel();
+    clearSourceNavigation?.();
+    clearSourceNavigation = undefined;
+    sourceNavigationPending = () => false;
     log.endSession();
     running = false;
     stopWorker();
@@ -417,7 +466,7 @@ async function createInstalled(options: Options) {
     if (closePromise) return closePromise;
     closed = true;
     clearInterval(retentionTimer);
-    generation++;
+    revokeChannel();
     running = false;
     stopWorker();
     closePromise = (async () => {
@@ -431,6 +480,7 @@ async function createInstalled(options: Options) {
         () => true,
         () => false,
       );
+      await runtime?.drainReads();
       await log.drain();
       for (const socket of sockets) socket.destroy();
       await channelClose?.();
@@ -493,7 +543,7 @@ async function createInstalled(options: Options) {
             trace({ operation: openingStage, outcome: 'ok', ...elapsed(startedAt) });
         };
         let stageStartedAt = startStage('source-chrome');
-        let openingFailure: 'internal' | 'timeout' | 'http-error' | 'tls-error' = 'internal';
+        let openingFailure: 'internal' | NavigationFailure = 'internal';
         try {
           sourceBrowser = await options.launchChrome();
           completeStage(stageStartedAt);
@@ -533,23 +583,25 @@ async function createInstalled(options: Options) {
             recordFailure(code);
             if (closed || generation !== token) return;
             running = false;
-            generation++;
+            revokeChannel();
             stopWorker();
             void runtime?.closeSource().catch(() => {});
           };
           let openingNavigation = true;
-          function sourceLoadFailed(reason: 'http-error' | 'tls-error' | 'timeout') {
-            const code = {
-              'http-error': 'source-http-error',
-              'tls-error': 'source-tls-error',
-              timeout: 'source-navigation-timeout',
-            } as const;
+          let rejectOpening: (() => void) | undefined;
+          function sourceLoadFailed(reason: NavigationFailure) {
+            if (closed || generation !== token) return;
+            clearSourceNavigation?.();
             if (openingNavigation) {
               if (openingFailure === 'internal') {
                 openingFailure = reason;
-                recordFailure(code[reason]);
+                recordFailure(navigationFailures[reason]);
+                rejectOpening?.();
               }
-            } else revokeSource(code[reason]);
+            } else {
+              trace({ operation: 'source-navigation', outcome: 'failed', reason }, true);
+              revokeSource(navigationFailures[reason]);
+            }
           }
           page.on('close', () => revokeSource('source-window-closed'));
           stageStartedAt = startStage('source-network');
@@ -613,32 +665,155 @@ async function createInstalled(options: Options) {
           check();
           completeStage(stageStartedAt);
           const localCollector = collector;
+          const { frameTree } = await network.send('Page.getFrameTree');
+          const frameId = frameTree.frame.id;
+          let navigation:
+            | {
+                loaderId: string;
+                requestId?: string;
+                allowed: boolean;
+                committed: boolean;
+                fromLoginAction: boolean;
+              }
+            | undefined;
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          let requestedNavigation: { url: string; form: boolean } | undefined;
+          const clearDeadline = () => {
+            clearTimeout(timer);
+            timer = undefined;
+          };
+          clearSourceNavigation = () => {
+            clearDeadline();
+            navigation = undefined;
+          };
+          sourceNavigationPending = () => timer !== undefined;
+          const sourceCurrent = () => !closed && generation === token;
+          const startDeadline = () => {
+            clearDeadline();
+            timer = setTimeout(
+              () =>
+                sourceLoadFailed(navigation?.allowed === false ? 'unexpected-origin' : 'timeout'),
+              navigationDeadlineMs,
+            );
+          };
+          const beginNavigation = (loaderId: string): NonNullable<typeof navigation> => {
+            const started = { loaderId, allowed: true, committed: false, fromLoginAction: false };
+            navigation = started;
+            startDeadline();
+            return started;
+          };
+          network.on('Page.frameRequestedNavigation', (event) => {
+            if (event.frameId !== frameId || !sourceCurrent()) return;
+            requestedNavigation = {
+              url: event.url,
+              form: event.reason === 'formSubmissionGet' || event.reason === 'formSubmissionPost',
+            };
+            if (event.reason !== 'scriptInitiated' && !requestedNavigation.form)
+              requestedNavigation = undefined;
+          });
+          network.on('Page.frameStartedNavigating', (event) => {
+            if (
+              event.frameId === frameId &&
+              sourceCurrent() &&
+              event.navigationType !== 'sameDocument' &&
+              event.navigationType !== 'historySameDocument' &&
+              navigation?.loaderId !== event.loaderId
+            )
+              beginNavigation(event.loaderId);
+          });
+          network.on('Network.requestWillBeSent', (event) => {
+            if (event.type !== 'Document' || event.frameId !== frameId || !sourceCurrent()) return;
+            const destination = httpsRequestOrigin(event.request.url);
+            const allowed =
+              destination !== undefined &&
+              allowsSourceDocument(destination, url.origin, true, loginPolicy);
+            const current =
+              navigation?.loaderId === event.loaderId
+                ? navigation
+                : beginNavigation(event.loaderId);
+            if (!current.requestId) {
+              current.fromLoginAction =
+                requestedNavigation?.url === event.request.url &&
+                (requestedNavigation.form || event.hasUserGesture === true);
+              requestedNavigation = undefined;
+              if (!current.fromLoginAction) localCollector.resetManualInput();
+            }
+            current.requestId = event.requestId;
+            current.allowed = allowed;
+          });
+          network.on('Page.frameNavigated', ({ frame }) => {
+            if (frame.id !== frameId || frame.parentId || !sourceCurrent()) return;
+            if (navigation?.loaderId === frame.loaderId) {
+              navigation.committed = true;
+              clearDeadline();
+            }
+            if (navigation?.loaderId !== frame.loaderId || !navigation.fromLoginAction)
+              localCollector.resetManualInput();
+            requestedNavigation = undefined;
+          });
+          network.on('Network.responseReceived', (event) => {
+            if (navigation?.requestId !== event.requestId || !sourceCurrent()) return;
+            const status = event.response.status;
+            const reason =
+              status >= 100 && status < 200
+                ? 'http-1xx'
+                : status >= 200 && status < 300
+                  ? 'http-2xx'
+                  : status >= 300 && status < 400
+                    ? 'http-3xx'
+                    : status >= 400 && status < 500
+                      ? 'http-4xx'
+                      : status >= 500 && status < 600
+                        ? 'http-5xx'
+                        : 'http-other';
+            trace({ operation: 'source-response', outcome: 'ok', reason });
+            if (status >= 400 && status < 600) sourceLoadFailed('http-error');
+          });
+          network.on('Network.loadingFailed', (event) => {
+            if (
+              navigation?.requestId !== event.requestId ||
+              navigation.committed ||
+              !sourceCurrent()
+            )
+              return;
+            trace({ operation: 'source-response', outcome: 'failed', reason: 'request-failed' });
+            const code = event.errorText;
+            if (!navigation.allowed) sourceLoadFailed('unexpected-origin');
+            else if (tlsFailures.has(code)) sourceLoadFailed('tls-error');
+            else if (code === 'net::ERR_TIMED_OUT' || code === 'net::ERR_CONNECTION_TIMED_OUT')
+              sourceLoadFailed('timeout');
+            else if (code !== 'net::ERR_ABORTED') sourceLoadFailed('request-failed');
+          });
+          await network.send('Network.enable');
+          check();
           finishLogin = () => {
+            if (sourceNavigationPending()) return Promise.resolve('login-pending');
             const startedAt = performance.now();
             let policyMismatch = false;
             return localCollector
               .finishLoginObservation(
-                loginPolicy &&
-                  (async (document) => {
-                    check();
-                    manualLogin = false;
-                    const { frameTree } = await network.send('Page.getFrameTree');
-                    const frame = frameTree?.frame;
-                    if (
-                      frame?.id !== document.frameId ||
-                      frame.loaderId !== document.loaderId ||
-                      frame.url !== document.url
-                    ) {
-                      policyMismatch = true;
-                      throw new Error('session-unavailable');
-                    }
-                    const { root } = await network.send('DOM.getDocument', { depth: 0 });
-                    if (root?.nodeType !== 9 || root.backendNodeId !== document.backendNodeId) {
-                      policyMismatch = true;
-                      throw new Error('session-unavailable');
-                    }
-                    check();
-                  }),
+                async (document) => {
+                  check();
+                  if (sourceNavigationPending()) throw new Error('session-unavailable');
+                  manualLogin = false;
+                  const { frameTree } = await network.send('Page.getFrameTree');
+                  const frame = frameTree?.frame;
+                  if (
+                    frame?.id !== document.frameId ||
+                    frame.loaderId !== document.loaderId ||
+                    frame.url !== document.url
+                  ) {
+                    policyMismatch = true;
+                    throw new Error('session-unavailable');
+                  }
+                  const { root } = await network.send('DOM.getDocument', { depth: 0 });
+                  if (root?.nodeType !== 9 || root.backendNodeId !== document.backendNodeId) {
+                    policyMismatch = true;
+                    throw new Error('session-unavailable');
+                  }
+                  check();
+                  if (sourceNavigationPending()) throw new Error('session-unavailable');
+                },
                 (code) => {
                   recordFailure(code);
                 },
@@ -731,69 +906,20 @@ async function createInstalled(options: Options) {
             }
             if (method !== 'GET') write('non-get-request', method, request.url());
           }) as (value: never) => void);
-          events.on('response', ((response: {
-            request(): { isNavigationRequest(): boolean; frame(): unknown };
-            status(): number;
-          }) => {
-            if (closed || generation !== token) return;
-            try {
-              const request = response.request();
-              if (!request.isNavigationRequest() || request.frame() !== page.mainFrame()) return;
-              const status = response.status();
-              const reason =
-                status >= 100 && status < 200
-                  ? 'http-1xx'
-                  : status >= 200 && status < 300
-                    ? 'http-2xx'
-                    : status >= 300 && status < 400
-                      ? 'http-3xx'
-                      : status >= 400 && status < 500
-                        ? 'http-4xx'
-                        : status >= 500 && status < 600
-                          ? 'http-5xx'
-                          : 'http-other';
-              trace({ operation: 'source-response', outcome: 'ok', reason });
-              if (status >= 400 && status < 600) sourceLoadFailed('http-error');
-            } catch {
-              /* Frame or response is no longer available. */
-            }
-          }) as (value: never) => void);
-          events.on('requestfailed', ((request: {
-            isNavigationRequest(): boolean;
-            frame(): unknown;
-            failure(): { errorText: string } | null;
-          }) => {
-            if (closed || generation !== token) return;
-            try {
-              if (request.isNavigationRequest() && request.frame() === page.mainFrame()) {
-                trace({
-                  operation: 'source-response',
-                  outcome: 'failed',
-                  reason: 'request-failed',
-                });
-                const code = request.failure()?.errorText;
-                if (code && tlsFailures.has(code)) sourceLoadFailed('tls-error');
-                else if (code === 'net::ERR_TIMED_OUT' || code === 'net::ERR_CONNECTION_TIMED_OUT')
-                  sourceLoadFailed('timeout');
-              }
-            } catch {
-              /* Frame is no longer available. */
-            }
-          }) as (value: never) => void);
           stageStartedAt = startStage('source-navigation');
-          let deadline: ReturnType<typeof setTimeout> | undefined;
+          startDeadline();
           try {
             await Promise.race([
-              page.goto(url.href, { timeout: 0 }),
               new Promise<never>((_, reject) => {
-                deadline = setTimeout(() => {
-                  sourceLoadFailed('timeout');
-                  reject(new Error('source-navigation-timeout'));
-                }, navigationDeadlineMs);
+                rejectOpening = () => reject(new Error('source-navigation-failed'));
               }),
+              page.goto(url.href, { timeout: 0, waitUntil: 'commit' }),
             ]);
+          } catch (error) {
+            if (openingFailure === 'internal') sourceLoadFailed('request-failed');
+            throw error;
           } finally {
-            clearTimeout(deadline);
+            rejectOpening = undefined;
           }
           check();
           if (openingFailure !== 'internal') throw new Error('source-navigation-failed');
@@ -833,9 +959,21 @@ async function createInstalled(options: Options) {
         store,
         now,
         sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
-        executorRunning: () => running && !closed,
+        executorRunning: () => running && !closed && !sourceNavigationPending(),
+        channelGeneration: () => generation,
         protocolUnavailable,
-        observeRead: trace,
+        observeRead(event) {
+          if (event.operation === 'read-snapshot') {
+            if (event.outcome === 'ok') progress.failure = undefined;
+            else if (
+              event.reason === 'snapshot-build' ||
+              event.reason === 'snapshot-filter' ||
+              event.reason === 'snapshot-store'
+            )
+              progress.failure = event.reason;
+          }
+          trace(event);
+        },
         actionDenialLimit() {
           log.write({ level: 'error', code: 'action-denial-limit' });
           window?.setStatus('limit');
@@ -1007,95 +1145,66 @@ async function createInstalled(options: Options) {
             },
             { sshConfigPath: options.paths.sshConfig },
           );
+          const finishWorker = (code: number | null) => {
+            if (closed || token !== generation) return;
+            const valid =
+              typeof code === 'number' && Number.isInteger(code) && code >= 0 && code <= 255;
+            // A socket write reports transmission. A clean exit is neutral if transmission
+            // was observed or the kernel could not determine the write outcome.
+            const { attempted, denied, sent, writeUnobserved, pendingWrites, failure } = progress;
+            const incomplete = code === 0 && !sent && !writeUnobserved && pendingWrites === 0;
+            const failed = code !== 0 || incomplete;
+            const reason =
+              code !== 0
+                ? valid
+                  ? 'nonzero-exit'
+                  : 'exit-unknown'
+                : !incomplete
+                  ? undefined
+                  : attempted === 0
+                    ? 'exit-before-call'
+                    : attempted === denied
+                      ? 'exit-only-denied'
+                      : 'exit-before-read';
+            trace(
+              {
+                operation: 'worker-exit',
+                outcome: failed ? 'failed' : 'closed',
+                ...(valid ? { exitCode: code } : {}),
+                ...(reason ? { reason } : {}),
+                ...(incomplete ? { attempted, denied, delivered: 0 } : {}),
+              },
+              failed,
+            );
+            worker = undefined;
+            running = false;
+            if (failed)
+              window?.setStatus(code !== 0 ? 'worker-exit-failed' : (failure ?? 'read-incomplete'));
+            void runtime?.closeSource().catch(() => {});
+          };
           if (result.ok && 'worker' in result) {
             const started = result.worker;
-            void started.finished.then(
-              () => {
-                workers--;
-              },
-              () => {
-                workers--;
-              },
-            );
+            const finished = (code: number | null) => {
+              workers--;
+              if (worker === started) finishWorker(code);
+            };
+            void started.finished.then(finished, () => finished(null));
             if (closed || token !== generation) {
               try {
                 await started.stop();
               } catch {
                 /* Withdrawn worker. */
               }
-              void started.finished.catch(() => {});
               return;
             }
             worker = started;
             running = true;
-            void started.finished.then(
-              (code) => {
-                if (worker !== started || closed || token !== generation) return;
-                const valid =
-                  typeof code === 'number' && Number.isInteger(code) && code >= 0 && code <= 255;
-                // A stream write observes only transmission. A clean process exit is neutral
-                // if transmission was observed or its result was unavailable to the kernel.
-                const { attempted, denied, sent, writeUnobserved, pendingWrites } = progress;
-                const withoutRead = !sent && !writeUnobserved && pendingWrites === 0;
-                const incomplete = code === 0 && withoutRead;
-                const failed = code !== 0 || incomplete;
-                const reason =
-                  code !== 0
-                    ? valid
-                      ? 'nonzero-exit'
-                      : 'exit-unknown'
-                    : !incomplete
-                      ? undefined
-                      : attempted === 0
-                        ? 'exit-before-call'
-                        : attempted === denied
-                          ? 'exit-only-denied'
-                          : 'exit-before-read';
-                trace(
-                  {
-                    operation: 'worker-exit',
-                    outcome: failed ? 'failed' : 'closed',
-                    ...(valid ? { exitCode: code } : {}),
-                    ...(reason ? { reason } : {}),
-                  },
-                  failed,
-                );
-                worker = undefined;
-                running = false;
-                if (failed) window?.setStatus('executor-launch');
-                void runtime?.closeSource().catch(() => {});
-              },
-              () => {
-                if (worker !== started || closed || token !== generation) return;
-                trace(
-                  { operation: 'worker-exit', outcome: 'failed', reason: 'exit-unknown' },
-                  true,
-                );
-                worker = undefined;
-                running = false;
-                window?.setStatus('executor-launch');
-                void runtime?.closeSource().catch(() => {});
-              },
-            );
           } else {
             workers--;
-            if (!closed && token === generation) {
-              if (result.ok) {
-                const code = result.exitCode;
-                trace(
-                  {
-                    operation: 'worker-exit',
-                    outcome: 'failed',
-                    ...(typeof code === 'number' ? { exitCode: code } : {}),
-                    reason:
-                      code === null ? 'exit-unknown' : code === 0 ? 'unavailable' : 'nonzero-exit',
-                  },
-                  true,
-                );
-              } else {
-                trace({ operation: 'worker-launch', outcome: 'failed', reason: 'refused' }, true);
-              }
-              window?.setStatus(result.ok ? 'executor-launch' : result.code);
+            if (result.ok) finishWorker(result.exitCode);
+            else if (!closed && token === generation) {
+              trace({ operation: 'worker-launch', outcome: 'failed', reason: 'refused' }, true);
+              window?.setStatus(result.code);
             }
           }
         })().catch(() => {

@@ -46,6 +46,7 @@ type Ports = Readonly<{
   now: () => number;
   sleep: (ms: number) => Promise<void>;
   recordDeviation: (entry: Deviation) => Promise<void>;
+  reportFilterFailure?: () => void;
 }>;
 type Filtered = Extract<ReturnType<typeof filterTextSnapshot>, { ok: true }>['snapshot'];
 type Image =
@@ -98,6 +99,7 @@ async function captureViewport(
 
 class Deadline extends Error {}
 class SessionRevoked extends Error {}
+class FilterFailure extends Error {}
 
 async function bounded<T>(call: () => Promise<T>, ms: number): Promise<T> {
   if (!Number.isFinite(ms) || ms <= 0) throw new Deadline();
@@ -222,8 +224,13 @@ async function capture(
   const filter = (frame: TextFrame) => {
     if (!currentSession()) throw new SessionRevoked();
     if (remaining() <= 0) throw new Deadline();
-    const result = filterTextSnapshot(frame.facts);
-    if (!result.ok) throw new Error('internal');
+    let result: ReturnType<typeof filterTextSnapshot>;
+    try {
+      result = filterTextSnapshot(frame.facts);
+    } catch {
+      throw new FilterFailure();
+    }
+    if (!result.ok) throw new FilterFailure();
     const binding = structuredClone(frame.binding);
     if (
       binding === undefined
@@ -383,6 +390,10 @@ async function capture(
   } catch (error) {
     try {
       if (error instanceof SessionRevoked || !currentSession()) return revoked();
+      if (error instanceof FilterFailure) {
+        ports.reportFilterFailure?.();
+        return { ok: false, code: 'internal' };
+      }
       if (collectingText) return { ok: false, code: 'internal' };
       return await fail(error instanceof Deadline ? 'unstable' : 'error');
     } catch {

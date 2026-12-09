@@ -29,10 +29,16 @@ function isSource(value: unknown): value is Source {
 
 function parseSource(value: unknown): Source {
   if (!isSource(value)) throw Error('owner-config');
-  const url = new URL(value.url);
-  if (url.protocol !== 'https:' || !url.hostname || url.username || url.password || url.hash)
-    throw Error('owner-config');
+  if (!sourceUrl(value.url)) throw Error('owner-config');
   return value;
+}
+
+function sourceUrl(raw: string): URL | undefined {
+  if (/[\u0000-\u001f\u007f]/.test(raw)) return;
+  const authority = /^https:\/\/([^/?#\\]+)(?:[/?#]|$)/i.exec(raw)?.[1];
+  if (!authority || authority.includes('@')) return;
+  const url = URL.parse(raw);
+  if (url?.protocol === 'https:' && url.hostname && !url.port && !url.hash) return url;
 }
 
 function parse(value: unknown): { source: Source; executorUid: number } {
@@ -48,9 +54,12 @@ function parse(value: unknown): { source: Source; executorUid: number } {
 
 export declare const parseInstalledConfig: typeof parse;
 export declare const parseInstalledSource: typeof parseSource;
+export declare const parseInstalledSourceUrl: typeof sourceUrl;
 declare const exports: {
   parseInstalledConfig: typeof parse;
   parseInstalledSource: typeof parseSource;
+  parseInstalledSourceUrl: typeof sourceUrl;
 };
 exports.parseInstalledConfig = parse;
 exports.parseInstalledSource = parseSource;
+exports.parseInstalledSourceUrl = sourceUrl;

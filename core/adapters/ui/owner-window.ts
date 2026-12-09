@@ -180,7 +180,16 @@ async function attach({
     return `<section><h2>${card.kind === 'previous' ? 'Предыдущая версия' : 'Обновление'}</h2><p>Версия v${text(card.from)} → v${text(card.to)}</p>${warnings}<p>Нужен пароль администратора: ${card.password ? 'да' : 'нет'}.</p><p>Переутверждать версии источников не нужно.</p>${engaged || opening ? '<p>Доступно после завершения подготовки.</p>' : ''}<p>Node.js ${card.node.map(text).join(' → ')} · Codex ${card.codex.map(text).join(' → ')} · playwright-core ${card.playwright.map(text).join(' → ')}</p>${card.notes ? `<p>Примечание разработчика</p><pre>${text(card.notes)}</pre>` : ''}${form}</section>`;
   }
 
-  const failureText: Record<PreparationFailure, string> = {
+  const failureText: Record<
+    | PreparationFailure
+    | 'worker-exit-failed'
+    | 'read-incomplete'
+    | 'snapshot-build'
+    | 'snapshot-filter'
+    | 'snapshot-store'
+    | 'read-send-failed',
+    string
+  > = {
     'source-frame-changed': 'Документ источника изменился. Подготовка остановлена.',
     'source-target-unsupported':
       'Обнаружен неподдерживаемый элемент браузера. Подготовка остановлена.',
@@ -191,6 +200,8 @@ async function attach({
     'source-navigation-timeout': 'Страница источника не загрузилась в срок.',
     'source-http-error': 'Источник ответил ошибкой HTTP.',
     'source-tls-error': 'Не удалось установить защищённое соединение с источником.',
+    'source-origin-refused': 'Переход за пределы согласованного источника отклонён.',
+    'source-load-failed': 'Не удалось загрузить документ источника.',
     'login-document-check':
       'Не удалось проверить документ при подтверждении входа. Подготовка остановлена.',
     'login-structure-check':
@@ -200,6 +211,12 @@ async function attach({
     'login-policy-check':
       'Не удалось завершить проверку доступа при подтверждении входа. Подготовка остановлена.',
     'login-observation-failed': 'Не удалось завершить наблюдение входа. Подготовка остановлена.',
+    'worker-exit-failed': 'Запущенный исполнитель завершился с ошибкой.',
+    'read-incomplete': 'Исполнитель завершился до отправки результата чтения.',
+    'snapshot-build': 'Не удалось построить новый снимок.',
+    'snapshot-filter': 'Не удалось проверить новый снимок.',
+    'snapshot-store': 'Не удалось сохранить новый снимок.',
+    'read-send-failed': 'Не удалось отправить результат чтения.',
   };
 
   function render(): string {
@@ -211,7 +228,7 @@ async function attach({
           : ''
         : `${loginPending ? '<p>Завершите вход в окне источника и продолжите.</p>' : ''}<form method="post" action="${endpoint}"><input type="hidden" name="sessionId" value="${escapeAttribute(pending.sessionId)}"><input type="hidden" name="nonce" value="${escapeAttribute(pending.nonce)}"><button type="submit">Вход завершён, продолжить</button></form>`;
     const explanation = Object.hasOwn(failureText, status)
-      ? failureText[status as PreparationFailure]
+      ? failureText[status as keyof typeof failureText]
       : '';
     const diagnostics = onLogLevel ? `<a href="${logLevelEndpoint}">Технический журнал</a>` : '';
     return `<!doctype html><html lang="ru"><head><meta charset="utf-8"><title>Протокол</title></head><body>${table}${form}<p>${escapeAttribute(explanation)}</p><p>${escapeAttribute(status)}</p><p>${escapeAttribute(releaseStatus)}</p>${[...releases.values()].map(renderRelease).join('')}${diagnostics}</body></html>`;

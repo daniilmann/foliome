@@ -8,6 +8,8 @@ const preparationFailureCodes = [
   'source-navigation-timeout',
   'source-http-error',
   'source-tls-error',
+  'source-origin-refused',
+  'source-load-failed',
   'login-document-check',
   'login-structure-check',
   'login-snapshot-check',

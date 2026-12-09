@@ -47,7 +47,8 @@ type Options = {
   maxLineBytes: number;
   peerUid?: (socket: Socket) => Promise<number>;
   onRequest?: Handler;
-  createHandler?: () => Handler;
+  createHandler?: (socket: Socket) => Handler;
+  bindConnection?: () => () => boolean;
   onDenied: (code: string) => void;
 };
 
@@ -144,6 +145,7 @@ function create(options: Options): Server {
     (typeof options.onRequest !== 'function' && typeof options.createHandler !== 'function') ||
     (options.onRequest !== undefined && typeof options.onRequest !== 'function') ||
     (options.createHandler !== undefined && typeof options.createHandler !== 'function') ||
+    (options.bindConnection !== undefined && typeof options.bindConnection !== 'function') ||
     typeof options.onDenied !== 'function' ||
     (options.peerUid !== undefined && typeof options.peerUid !== 'function')
   )
@@ -153,12 +155,13 @@ function create(options: Options): Server {
     let closed = false;
     let buffered = Buffer.alloc(0);
     let pending = Promise.resolve();
+    const active = options.bindConnection?.();
     const deny = (code: string) => {
       if (closed) return;
       closed = true;
       socket.destroy();
       try {
-        options.onDenied(code);
+        if (!active || active()) options.onDenied(code);
       } catch {
         /* Denial reporting cannot reopen the channel. */
       }
@@ -174,9 +177,14 @@ function create(options: Options): Server {
       .then((uid) => {
         if (closed) return;
         if (!Number.isSafeInteger(uid) || uid !== options.expectedUid) return deny('peerUid');
+        if (active && !active()) {
+          closed = true;
+          socket.destroy();
+          return;
+        }
         let handler: Options['onRequest'];
         try {
-          handler = options.createHandler ? options.createHandler() : options.onRequest;
+          handler = options.createHandler ? options.createHandler(socket) : options.onRequest;
         } catch {
           return deny('handler');
         }

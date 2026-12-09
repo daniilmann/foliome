@@ -32,6 +32,7 @@ type Ports = {
   now(): number;
   sleep(ms: number): Promise<void>;
   executorRunning(): boolean;
+  channelGeneration?(): number;
   protocolUnavailable?(): void;
   actionDenialLimit?(): void;
   observeRead?(event: ReadObservation): void;
@@ -45,7 +46,7 @@ type Session = {
   busy: boolean;
   denials?: Record<DenialBudget, number>;
   observation?: Awaited<ReturnType<Collector['observeTargets']>> &
-    Pick<Scope, 'sessionId' | 'sourceId' | 'accessId'>;
+    Pick<Scope, 'sessionId' | 'sourceId' | 'accessId'> & { consumed?: boolean };
 };
 export declare const createPreparationRuntime: typeof create;
 declare const exports: {
@@ -54,6 +55,7 @@ declare const exports: {
 };
 
 function create(ports: Ports, scope: Scope) {
+  const pendingReads = new Set<Promise<unknown>>();
   const listeners = new Set<() => void>();
   const changed = () => {
     for (const listener of listeners) {
@@ -197,11 +199,12 @@ function create(ports: Ports, scope: Scope) {
   function active(session: Session) {
     return current === session && session.ready && session.confirmed && ports.executorRunning();
   }
-  async function capture(session: Session, number: number) {
+  async function capture(session: Session, number: number, reportFilterFailure?: () => void) {
     return captureCabinetSnapshot(
       {
         collect: (reportText) => ports.browser.collectFrame(number, reportText),
         requireBinding: true,
+        reportFilterFailure,
         capturePng: (viewport) => ports.browser.capturePng(viewport),
         now: ports.now,
         sleep: ports.sleep,
@@ -297,9 +300,10 @@ function create(ports: Ports, scope: Scope) {
   function createHandler() {
     let pinned: Session | undefined = current;
     const expectedEpoch = current ? epoch : epoch + 1;
+    const channelGeneration = ports.channelGeneration?.();
     let revoked = !current && lifecyclePending;
     const get = () => {
-      if (revoked || epoch > expectedEpoch) {
+      if (revoked || epoch > expectedEpoch || ports.channelGeneration?.() !== channelGeneration) {
         revoked = true;
         return undefined;
       }
@@ -339,7 +343,7 @@ function create(ports: Ports, scope: Scope) {
         );
         const reader = createControlledRead({
           getSession: () =>
-            active(session)
+            get() === session
               ? {
                   ...scope,
                   sessionId: session.sessionId,
@@ -349,7 +353,10 @@ function create(ports: Ports, scope: Scope) {
                 }
               : undefined,
           collectTarget,
-          captureSnapshot: (n) => capture(session, n),
+          captureSnapshot: (n, report) => capture(session, n, () => report('snapshot-filter')),
+          consumeSnapshot(n) {
+            if (session.observation?.snapshotNumber === n) session.observation.consumed = true;
+          },
           persistSnapshot: async (result) => {
             await persist(session, result);
           },
@@ -370,7 +377,9 @@ function create(ports: Ports, scope: Scope) {
             if (id === session.sessionId) return revoke(session, ports.actionDenialLimit);
           },
         });
-        const result = await reader.read(command, session.observation);
+        const pending = reader.read(command, session.observation);
+        pendingReads.add(pending);
+        const result = await pending.finally(() => pendingReads.delete(pending));
         changed();
         if (!result.ok) {
           if (
@@ -450,6 +459,7 @@ function create(ports: Ports, scope: Scope) {
     open,
     closeSource,
     shutdown: closeSource,
+    drainReads: () => Promise.allSettled(pendingReads),
     confirmLogin,
     observeSnapshot,
     createHandler,

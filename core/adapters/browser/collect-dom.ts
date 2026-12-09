@@ -2069,7 +2069,7 @@ async function prepare(
         return await loginBounded(async () => {
           const response = await cdp.send('Page.getFrameTree');
           if (!record(response)) fail('frame-mismatch');
-          const includeLoader = finish && loginOrigin !== undefined;
+          const includeLoader = finish && (loginOrigin !== undefined || finalize !== undefined);
           reason = 'frame-mismatch';
           const initial = tree(response.frameTree, includeLoader);
           reason = 'transport';
@@ -2346,6 +2346,9 @@ async function prepare(
       loginObservations() {
         if (closed) throw new Error('internal');
         return { manualInputSeen, hasKnownSecret: history.size > 0 || overflow };
+      },
+      resetManualInput() {
+        manualInputSeen = false;
       },
       async checkpointLogin() {
         if (closed || overflow) throw new Error('internal');

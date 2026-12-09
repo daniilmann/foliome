@@ -72,7 +72,6 @@ const verdictCodeSet: ReadonlySet<string> = new Set([
 const unsupportedNodeMethods: ReadonlySet<string> = new Set([
   'click',
   'domClick',
-  'setReadonlyDate',
   'readOptions',
   'waitForText',
 ]);
@@ -170,6 +169,31 @@ function validToolMetadata(
 }
 function positive(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
+}
+function validTimeout(value: unknown): boolean {
+  return value === 0 || positive(value);
+}
+function validNodeOptions(method: string, args: Record<string, unknown>): boolean {
+  const options = Object.hasOwn(args, 'options') ? args.options : {};
+  if (method === 'click')
+    return (
+      fields(options, ['timeout']) &&
+      (!Object.hasOwn(options, 'timeout') || validTimeout(options.timeout))
+    );
+  if (method !== 'waitForText') return fields(options, []);
+  return (
+    fields(options, ['anyOf', 'minLength', 'notExactly', 'timeout']) &&
+    (Object.hasOwn(options, 'anyOf') ||
+      Object.hasOwn(options, 'minLength') ||
+      Object.hasOwn(options, 'notExactly')) &&
+    (!Object.hasOwn(options, 'timeout') || validTimeout(options.timeout)) &&
+    (!Object.hasOwn(options, 'minLength') || validTimeout(options.minLength)) &&
+    (!Object.hasOwn(options, 'notExactly') || typeof options.notExactly === 'string') &&
+    (!Object.hasOwn(options, 'anyOf') ||
+      (Array.isArray(options.anyOf) &&
+        options.anyOf.length > 0 &&
+        options.anyOf.every((value: unknown) => typeof value === 'string')))
+  );
 }
 type Content = { type: string; text?: string; mimeType?: string; data?: string };
 function snapshotContent(snapshot: unknown, image: unknown): Content[] | null {
@@ -301,10 +325,11 @@ function create(ports: Ports) {
         if (!safe) return error(INVALID);
         if (Object.hasOwn(args, 'options')) {
           const options = args.options;
-          if (!object(options) || !fields(options, Object.keys(options))) return error(INVALID);
+          if (!fields(options, ['deep', 'timeout'])) return error(INVALID);
           const hasDeep = Object.hasOwn(options, 'deep');
           if (hasDeep && typeof options.deep !== 'boolean') return error(INVALID);
-          if (!fields(options, ['deep'])) {
+          if (Object.hasOwn(options, 'timeout')) {
+            if (!validTimeout(options.timeout)) return error(INVALID);
             const denied = await ports.unsupported?.('unsupported', {
               ...safe,
               method: 'readText',
@@ -316,8 +341,7 @@ function create(ports: Ports) {
         result = await ports.readText(safe);
       } else if (unsupportedNodeMethods.has(p.name)) {
         const target = readTarget(args);
-        if (!target || (Object.hasOwn(args, 'options') && !object(args.options)))
-          return error(INVALID);
+        if (!target || !validNodeOptions(p.name, args)) return error(INVALID);
         const denied = await ports.unsupported?.('unsupported', { ...target, method: 'other' });
         return denied ? reply(refusal(denied, true)) : error(METHOD);
       } else {
