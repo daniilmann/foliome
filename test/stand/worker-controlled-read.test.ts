@@ -14,6 +14,7 @@ const {
   rawMarker,
   reads,
   refused,
+  savedSnapshot,
   savedSnapshots,
   select,
   signal,
@@ -73,9 +74,12 @@ async function nativeCase(t: TestContext, shape: 'tools' | 'additional_tools' | 
       );
       const receipts = await worker.check();
       const rows = reads(fixture.paths.database);
+      await until(() => source.isClosed(), 'archive worker exit closes its source');
+      refused(await (await fixture.connect()).call('snapshot'), 'session-unavailable');
       if (shape === 'legacy') {
         assert.equal(rows.length, 0, 'legacy control must have no read effect');
         assert.equal(savedSnapshots(fixture.paths.database).length, 0);
+        assert.deepEqual(fixture.events, []);
         t.diagnostic('checkpoint=legacy-host-refusal');
         return;
       }
@@ -83,26 +87,27 @@ async function nativeCase(t: TestContext, shape: 'tools' | 'additional_tools' | 
       const initial = receipts[1].wire.reply?.result?.content?.[0]?.text;
       const args = select(initial);
       const successor = protectedResult(wire.reply!, args.snapshotNumber);
+      const before = savedSnapshot(fixture.paths.database, initial);
+      const after = savedSnapshot(fixture.paths.database, wire.reply?.result?.content?.[1]?.text);
       const [row] = rows;
       assert.ok(
         rows.length === 1 &&
           row.session_id === fixture.scope.sessionId &&
           row.decision === 'allowed' &&
           row.status === 'ok' &&
-          row.snapshot_number === args.snapshotNumber &&
+          row.snapshot_number === before.snapshot_number &&
           row.node_number === args.nodeNumber,
         'HTTP receipt must match durable verdict and outcome',
       );
-      const [before, after] = savedSnapshots(fixture.paths.database).filter(
-        (snapshot) => snapshot.session_id === row.session_id,
+      assert.deepEqual(
+        savedSnapshots(fixture.paths.database).filter(
+          (entry) => entry.session_id === row.session_id,
+        ),
+        [before, after],
       );
-      assert.ok(
-        before?.snapshot_number === args.snapshotNumber &&
-          before.snapshot_json === initial &&
-          after?.snapshot_number === successor.snapshot &&
-          after.snapshot_json === wire.reply?.result?.content?.[1]?.text,
-        'HTTP receipts must match both saved snapshots',
-      );
+      assert.equal(after.rowid, successor.snapshot);
+      assert.equal(after.snapshot_number, Number(before.snapshot_number) + 1);
+      assert.deepEqual(fixture.events, ['effect-start', 'effect']);
       const matching = fixture.ownerPage.locator('tbody tr').filter({
         has: fixture.ownerPage.getByRole('cell', {
           name: new Date(Number(row.at_ms)).toISOString(),
@@ -113,7 +118,7 @@ async function nativeCase(t: TestContext, shape: 'tools' | 'additional_tools' | 
         const cells = await matching.getByRole('cell').allTextContents();
         return (
           cells[4] === 'readText' &&
-          cells[5] === String(args.snapshotNumber) &&
+          cells[5] === String(row.snapshot_number) &&
           cells[6] === String(args.nodeNumber) &&
           cells.at(-2) === 'allowed' &&
           cells.at(-1) === 'ok'
@@ -126,8 +131,6 @@ async function nativeCase(t: TestContext, shape: 'tools' | 'additional_tools' | 
             .isVisible(),
         'archive worker exit revokes source',
       );
-      assert.ok(source.isClosed(), 'archive worker exit closes its source');
-      refused(await (await fixture.connect()).call('snapshot'), 'session-unavailable');
       t.diagnostic(`checkpoint=archive-mcp-receipt-projection-revocation shape=${shape}`);
     },
   );
@@ -148,10 +151,9 @@ test('reproduces the original hostless code mode failure', matrix, async (t) => 
   );
 });
 
-async function incomplete(file: string, reason: string, closed?: () => boolean) {
+async function incomplete(file: string, reason: 'exit-before-call' | 'exit-before-read') {
   await until(
-    async () =>
-      (await traces(file)).some((row) => row.operation === 'worker-exit') || closed?.() === true,
+    async () => (await traces(file)).some((row) => row.operation === 'worker-exit'),
     'worker-exit checkpoint',
   );
   const exits = (await traces(file)).filter((row) => row.operation === 'worker-exit');
@@ -159,9 +161,14 @@ async function incomplete(file: string, reason: string, closed?: () => boolean) 
     exits.length === 1 &&
       exits[0].exitCode === 0 &&
       exits[0].outcome === 'failed' &&
-      exits[0].reason === reason,
+      exits[0].reason === reason &&
+      exits[0].delivered === 0,
     'worker exit zero without receipt must have the expected closed incomplete reason',
   );
+}
+
+async function incompleteWindow(page: import('playwright-core').Page) {
+  await page.getByText('read-incomplete', { exact: true }).waitFor();
 }
 
 test('reports text only exit zero and discovery only as incomplete', matrix, async (t) => {
@@ -214,10 +221,7 @@ test('reports text only exit zero and discovery only as incomplete', matrix, asy
         );
         assert.equal(reads(fixture.paths.database).length, 0);
         assert.equal(savedSnapshots(fixture.paths.database).length, 0);
-        await until(
-          () => fixture.ownerPage.getByText('executor-launch', { exact: true }).isVisible(),
-          'owner sees incomplete read',
-        );
+        await incompleteWindow(fixture.ownerPage);
       },
     );
   });
@@ -238,6 +242,7 @@ test('reports text only exit zero and discovery only as incomplete', matrix, asy
       assert.equal(fixture.wire.filter(({ request }) => request.method === 'tools/call').length, 0);
       fixture.processExits[0].resolve(0);
       await incomplete(fixture.paths.data, 'exit-before-call');
+      await incompleteWindow(fixture.ownerPage);
       assert.equal(reads(fixture.paths.database).length, 0);
       assert.equal(savedSnapshots(fixture.paths.database).length, 0);
     });
@@ -308,7 +313,7 @@ test('reports empty malformed and denied mcp results as incomplete', matrix, asy
             pending = client.start(
               'readText',
               stage === 'denied MCP result'
-                ? { ...args, snapshotNumber: args.snapshotNumber + 1 }
+                ? { ...args, snapshotNumber: Number.MAX_SAFE_INTEGER }
                 : args,
               stage === 'invalid call metadata' ? { sessionId: 'invalid' } : undefined,
             );
@@ -341,8 +346,9 @@ test('reports empty malformed and denied mcp results as incomplete', matrix, asy
           await incomplete(
             fixture.paths.data,
             stage === 'empty tools list' ? 'exit-before-call' : 'exit-before-read',
-            readCount ? () => page.isClosed() : undefined,
           );
+          await incompleteWindow(fixture.ownerPage);
+          await until(() => page.isClosed(), 'source closed after incomplete worker exit');
         },
       );
     });
@@ -473,7 +479,8 @@ test('correlates protected receipt durable records owner row and revocation', ma
       },
     },
     async (fixture) => {
-      let coordinates: { snapshotNumber: number; nodeNumber: number } | undefined;
+      let coordinates: { snapshotNumber: unknown; nodeNumber: number } | undefined;
+      let prior: ReturnType<typeof select> | undefined;
       const seen = new Set<unknown>();
       for (let index = 0; index < 2; index++) {
         await fixture.ready();
@@ -485,10 +492,32 @@ test('correlates protected receipt durable records owner row and revocation', ma
           'current snapshot from trusted Chrome',
         );
         const args = select(before[0]?.text);
+        const initial = savedSnapshot(fixture.paths.database, before[0]?.text);
+        const local = { snapshotNumber: initial.snapshot_number, nodeNumber: args.nodeNumber };
         if (coordinates)
-          assert.deepEqual(args, coordinates, 'two sessions intentionally reuse both numbers');
-        coordinates = args;
+          assert.deepEqual(local, coordinates, 'two sessions reuse both local numbers');
+        coordinates = local;
+        if (prior) {
+          assert.notEqual(args.snapshotNumber, prior.snapshotNumber);
+          const effectsBefore = [...fixture.events];
+          const snapshotsBefore = savedSnapshots(fixture.paths.database);
+          const outcomesBefore = reads(fixture.paths.database).filter((row) => row.status !== null);
+          refused(await client.call('readText', prior), 'stale');
+          assert.deepEqual(fixture.events, effectsBefore);
+          assert.deepEqual(savedSnapshots(fixture.paths.database), snapshotsBefore);
+          assert.deepEqual(
+            reads(fixture.paths.database).filter((row) => row.status !== null),
+            outcomesBefore,
+          );
+          const stale = reads(fixture.paths.database).at(-1);
+          assert.equal(stale?.session_id, initial.session_id);
+          assert.equal(stale?.decision, 'blocked');
+          assert.equal(stale?.reason, 'stale');
+          t.diagnostic('checkpoint=old-wire-reference-refused-on-current-channel');
+        }
+        prior = args;
         timeline.length = 0;
+        sent = undefined;
         armed = true;
         const request = client.start('readText', args);
         expectedId = request.requestId;
@@ -506,7 +535,7 @@ test('correlates protected receipt durable records owner row and revocation', ma
             row.id === requestVer &&
             row.decision === 'allowed' &&
             row.status === 'ok' &&
-            row.snapshot_number === args.snapshotNumber &&
+            row.snapshot_number === initial.snapshot_number &&
             row.node_number === args.nodeNumber &&
             !seen.has(row.session_id),
           'each receipt belongs to its own session and verdict',
@@ -515,13 +544,11 @@ test('correlates protected receipt durable records owner row and revocation', ma
         const commits = savedSnapshots(fixture.paths.database).filter(
           (entry) => entry.session_id === row.session_id,
         );
-        assert.ok(
-          commits.length === 2 &&
-            commits[0].snapshot_json === before[0]?.text &&
-            commits[1].snapshot_number === successor.snapshot &&
-            commits[1].snapshot_json === reply.result?.content?.[1]?.text,
-          'initial and successor snapshots must be the same committed data received by the client',
-        );
+        const saved = savedSnapshot(fixture.paths.database, reply.result?.content?.[1]?.text);
+        assert.deepEqual(commits, [initial, saved]);
+        assert.equal(saved.rowid, successor.snapshot);
+        assert.equal(saved.snapshot_number, Number(initial.snapshot_number) + 1);
+        assert.equal(fixture.events.filter((event) => event === 'effect-start').length, index + 1);
         const matching = () =>
           fixture.ownerPage.locator('tbody tr').filter({
             has: fixture.ownerPage.getByRole('cell', {
@@ -536,7 +563,7 @@ test('correlates protected receipt durable records owner row and revocation', ma
             .catch(() => []);
           return (
             cells[4] === 'readText' &&
-            cells[5] === String(args.snapshotNumber) &&
+            cells[5] === String(row.snapshot_number) &&
             cells[6] === String(args.nodeNumber) &&
             cells.at(-2) === 'allowed' &&
             cells.at(-1) === 'ok'
@@ -554,8 +581,8 @@ test('correlates protected receipt durable records owner row and revocation', ma
         t.diagnostic('checkpoint=correlated-receipt-and-revocation');
         assert.equal(
           await fixture.ownerPage.locator('tbody tr').count(),
-          index + 1,
-          'rows from both sessions must remain distinct',
+          index === 0 ? 1 : 3,
+          'allowed and stale verdicts must remain distinct after closing',
         );
         assert.deepEqual(timeline, [
           'verdict',

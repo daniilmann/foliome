@@ -1,9 +1,9 @@
 const assert: typeof import('node:assert/strict') = require('node:assert/strict');
 const { test }: typeof import('node:test') = require('node:test');
-const { content, loginOrigin, noRaw, refused, signal, source, until, workerStand } =
+const { content, loginOrigin, noRaw, refused, source, until, workerStand } =
   require('./support/worker-preparation.ts') as typeof import('./support/worker-preparation.ts');
 
-for (const action of ['click', 'enter', 'blur', 'script'] as const) {
+for (const action of ['click', 'enter', 'blur', 'input', 'script'] as const) {
   test(
     `binds ${action} to the browser's main login document and redirect`,
     { timeout: 35_000 },
@@ -27,7 +27,13 @@ for (const action of ['click', 'enter', 'blur', 'script'] as const) {
                 document.querySelector('input').addEventListener('blur', event =>
                   event.target.form.requestSubmit());
                 </script>`
-                  : ''
+                  : action === 'input'
+                    ? `<script>
+                document.querySelector('input').addEventListener('input', event => {
+                  if (event.isTrusted && event.target.validity.valid) event.target.form.requestSubmit();
+                });
+                </script>`
+                    : ''
               }`,
               };
             if (request.url === `${loginOrigin}/finish` && request.method === 'POST')
@@ -39,8 +45,9 @@ for (const action of ['click', 'enter', 'blur', 'script'] as const) {
         async (fixture) => {
           await fixture.open();
           const page = fixture.sourcePage();
-          await fixture.input();
           const returned = page.waitForURL(`${source}/account`);
+          void returned.catch(() => {});
+          await fixture.input();
           if (action === 'click') await page.getByRole('button', { name: 'Continue' }).click();
           if (action === 'enter') await page.getByLabel('Password').press('Enter');
           if (action === 'blur') await page.getByRole('link').click();
@@ -83,26 +90,30 @@ test(
   'retains the short local goto deadline and exact navigation refusal',
   { timeout: 30_000 },
   async (t) => {
-    const stalled = signal<void>();
-    try {
-      await workerStand(
-        t,
-        {
-          navigationTimeout: 500,
-          response(request) {
-            if (request.url === `${source}/overview`) return { wait: stalled.promise };
-          },
+    await workerStand(
+      t,
+      {
+        navigationTimeout: 500,
+        response(request) {
+          if (request.url === `${source}/overview`) return { stall: true };
         },
-        async (fixture) => {
-          await fixture.open();
-          await fixture.ownerPage.getByText('Страница источника не загрузилась в срок.').waitFor();
-          const client = await fixture.connect();
-          refused(await client.call('snapshot'), 'session-unavailable');
-          assert.equal(fixture.launches.length, 0);
-        },
-      );
-    } finally {
-      stalled.resolve();
-    }
+      },
+      async (fixture) => {
+        await fixture.open();
+        assert.ok(
+          fixture.requests.some(({ url, accepted }) => url === `${source}/overview` && accepted),
+          'BLOCKED: initial navigation reached the stalled response',
+        );
+        assert.ok(
+          fixture.navigationFailures.includes('timeout'),
+          'BLOCKED: the injected Chrome goto deadline fired',
+        );
+        t.diagnostic('checkpoint=held-navigation-hit-chrome-goto-deadline');
+        await fixture.ownerPage.getByText('Страница источника не загрузилась в срок.').waitFor();
+        const client = await fixture.connect();
+        refused(await client.call('snapshot'), 'session-unavailable');
+        assert.equal(fixture.launches.length, 0);
+      },
+    );
   },
 );

@@ -306,7 +306,7 @@ test('запускает без данных при исправной гран�
       executorStand({ processResult: 255 }, async ({ kernel, paths, calls, connect }: any) => {
         const { client, confirmations } = await openBeforeConfirmation(kernel, calls, connect);
         await confirmOwner(kernel, calls);
-        await shown(kernel, 'executor-launch');
+        await shown(kernel, 'worker-exit-failed');
         assert.equal(confirmations.length, 1);
         assert.deepEqual(calls, [
           ['/usr/bin/ssh', ['-F', paths.sshConfig, 'executor-core'], { stdio: 'ignore', env: {} }],
@@ -558,6 +558,11 @@ async function traceRows(data: string) {
   ])
     assert.ok(!text.includes(forbidden), 'trace contains fixture data');
   for (const row of rows) {
+    const incomplete =
+      row.operation === 'worker-exit' &&
+      row.outcome === 'failed' &&
+      row.exitCode === 0 &&
+      ['exit-before-call', 'exit-only-denied', 'exit-before-read'].includes(row.reason);
     assert.ok(
       Object.keys(row).every((key) =>
         [
@@ -570,9 +575,20 @@ async function traceRows(data: string) {
           'reason',
           'elapsedMs',
           'exitCode',
+          ...(incomplete ? ['attempted', 'denied', 'delivered'] : []),
         ].includes(key),
       ),
     );
+    if (incomplete) {
+      assert.ok(Number.isSafeInteger(row.attempted) && row.attempted >= 0);
+      assert.ok(Number.isSafeInteger(row.denied) && row.denied >= 0 && row.denied <= row.attempted);
+      assert.equal(row.delivered, 0);
+      if (row.reason === 'exit-before-call') assert.equal(row.attempted, 0);
+      else if (row.reason === 'exit-only-denied') {
+        assert.ok(row.attempted > 0);
+        assert.equal(row.denied, row.attempted);
+      } else assert.ok(row.attempted > row.denied);
+    }
     assert.ok(['start', 'ok', 'pending', 'refused', 'failed', 'closed'].includes(row.outcome));
     if (row.elapsedMs !== undefined)
       assert.ok(Number.isSafeInteger(row.elapsedMs) && row.elapsedMs >= 0);
@@ -749,6 +765,8 @@ test(
       const exit = rows[traceContains(rows, 'worker-exit', 'failed', task)];
       assert.equal(exit.exitCode, 0);
       assert.equal(exit.reason, 'exit-before-read');
+      assert.equal(exit.denied, 0);
+      assert.equal(exit.delivered, 0);
       assert.equal(
         rows.some((row: any) => row.operation === 'readText'),
         false,

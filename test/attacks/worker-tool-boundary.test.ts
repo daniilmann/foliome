@@ -16,6 +16,7 @@ const {
   rawMarker,
   reads,
   refused,
+  savedSnapshot,
   savedSnapshots,
   select,
   signal,
@@ -75,8 +76,8 @@ async function admitted(fixture: Fixture, t: TestContext) {
   const client = await fixture.ready();
   const target = controlTarget(await call(fixture, client, 'snapshot', {}));
   const result = await call(fixture, client, 'readText', target);
-  content(result, 'successful control read');
-  const next = protectedResult(result, target.snapshotNumber);
+  protectedResult(result, target.snapshotNumber);
+  const next = select(result.result?.content?.[1]?.text);
   assert.ok(
     fixture.events.includes('effect') &&
       reads(fixture.paths.database).some(
@@ -85,7 +86,7 @@ async function admitted(fixture: Fixture, t: TestContext) {
     'BLOCKED: real read effect and durable outcome',
   );
   t.diagnostic('checkpoint=admitted-read-with-protected-receipt');
-  return { client, target: { ...target, snapshotNumber: next.snapshot } };
+  return { client, target: next, previous: target };
 }
 
 async function effectState(fixture: Fixture) {
@@ -371,10 +372,7 @@ test('rejects closed source effects despite an allowed read session', timeout, a
     const blocked = verdicts(fixture).slice(rows);
     assert.equal(blocked.length, operations.length);
     assert.ok(blocked.every((row) => row.decision === 'blocked' && row.reason === 'unsupported'));
-    assert.equal(
-      savedSnapshots(fixture.paths.database).at(-1)?.snapshot_number,
-      target.snapshotNumber,
-    );
+    assert.equal(savedSnapshots(fixture.paths.database).at(-1)?.rowid, target.snapshotNumber);
     noReadOutcome(fixture, 1);
     protectedResult(await call(fixture, client, 'readText', target), target.snapshotNumber);
     noReadOutcome(fixture, 2);
@@ -394,7 +392,7 @@ test(
     ] as const) {
       await t.test(kind, timeout, async (t) => {
         await workerStand(t, {}, async (fixture) => {
-          const { client, target: current } = await admitted(fixture, t);
+          const { client, target: current, previous } = await admitted(fixture, t);
           const page = fixture.sourcePage();
           let target = current;
           if (kind === 'changed node') {
@@ -428,21 +426,31 @@ test(
             );
             target = { snapshotNumber: snapshot.snapshot, nodeNumber: targets[0].n };
           }
+          if (kind === 'old snapshot') target = previous;
           const effects = await effectState(fixture);
           const rows = verdicts(fixture).length;
           const marker = 'SyntheticUnsupportedReadOption';
-          const options =
-            kind === 'unsupported option' ? { options: { fixtureOption: marker } } : {};
+          if (kind === 'unsupported option') {
+            const snapshots = savedSnapshots(fixture.paths.database);
+            const invalid = await call(fixture, client, 'readText', {
+              ...target,
+              options: { fixtureOption: marker },
+            });
+            safe(invalid, [marker]);
+            rpcCode(invalid, -32602, 'Invalid params');
+            assert.deepEqual(savedSnapshots(fixture.paths.database), snapshots);
+            assert.equal(verdicts(fixture).length, rows);
+            assert.deepEqual(await effectState(fixture), effects);
+            t.diagnostic('checkpoint=unknown-read-option-rejected-by-schema');
+          }
+          const options = kind === 'unsupported option' ? { options: { timeout: 1000 } } : {};
+          const before = savedSnapshots(fixture.paths.database).at(-1);
+          assert.ok(before);
           const reply = await call(
             fixture,
             client,
             kind === 'unsupported method' ? 'click' : 'readText',
-            {
-              ...target,
-              snapshotNumber:
-                kind === 'old snapshot' ? current.snapshotNumber - 1 : target.snapshotNumber,
-              ...options,
-            },
+            { ...target, ...options },
           );
           const code = observedCode(reply);
           t.diagnostic(
@@ -464,19 +472,16 @@ test(
             'refusal includes only the code and the fresh protected snapshot',
           );
           const next = JSON.parse(parts[1].text ?? '') as { snapshot: number };
-          assert.equal(next.snapshot, target.snapshotNumber + 1);
-          assert.ok(
-            savedSnapshots(fixture.paths.database).some(
-              (row) => row.snapshot_number === next.snapshot && row.snapshot_json === parts[1].text,
-            ),
-            'returned successor was saved',
-          );
+          assert.notEqual(next.snapshot, before.rowid);
+          const saved = savedSnapshot(fixture.paths.database, parts[1].text);
+          assert.equal(saved.session_id, before.session_id);
+          assert.equal(saved.snapshot_number, Number(before.snapshot_number) + 1);
           assert.ok(
             added.length === 1 && added[0].decision === 'blocked' && added[0].reason === expected,
           );
           assert.ok(Number.isSafeInteger(added[0].id) && Number(added[0].id) > 0);
           assert.equal(added[0].session_id, fixture.scope.sessionId);
-          assert.equal(added[0].snapshot_number, target.snapshotNumber);
+          assert.equal(added[0].snapshot_number, before.snapshot_number);
         });
       });
     }

@@ -30,7 +30,7 @@ export type ToolRequest = {
 };
 export type Wire = { request: ToolRequest; reply?: ToolReply };
 export type FixtureResponse =
-  { status: number; html?: string; location?: string } | { wait: Promise<void> };
+  { status: number; html?: string; location?: string } | { stall: true };
 type Request = { method: string; url: string };
 
 function createSupport() {
@@ -156,8 +156,10 @@ function createSupport() {
     assert.ok(
       parts[0]?.type === 'text' &&
         parts[0].text === readTarget &&
-        snapshot.snapshot === previous + 1,
-      'read must match the selected node and advance the snapshot',
+        Number.isSafeInteger(snapshot.snapshot) &&
+        snapshot.snapshot > 0 &&
+        snapshot.snapshot !== previous,
+      'read must match the selected node and issue a new reference',
     );
     assert.ok(
       parts[1]?.text?.includes('[секрет]'),
@@ -192,9 +194,19 @@ function createSupport() {
     using db = openDb(file);
     return db
       .prepare(
-        'SELECT session_id, snapshot_number, snapshot_json FROM text_snapshots ORDER BY rowid',
+        'SELECT id AS rowid, session_id, snapshot_number, snapshot_json FROM text_snapshots ORDER BY rowid',
       )
       .all();
+  }
+  function savedSnapshot(file: string, wireText: unknown) {
+    const snapshot = json<Snapshot>(wireText, 'issued snapshot decoded');
+    const row = savedSnapshots(file).find(({ rowid }) => rowid === snapshot.snapshot);
+    assert.ok(row, 'issued reference must identify a committed SQLite row');
+    assert.deepEqual(json(row.snapshot_json, 'saved snapshot decoded'), {
+      ...snapshot,
+      snapshot: row.snapshot_number,
+    });
+    return row;
   }
   function browserRecords(file: string) {
     using db = openDb(file);
@@ -218,6 +230,9 @@ function createSupport() {
           reason?: string;
           code?: string;
           exitCode?: number;
+          attempted?: number;
+          denied?: number;
+          delivered?: number;
         }>(line, 'closed diagnostic record'),
       );
   }
@@ -233,9 +248,9 @@ function createSupport() {
     wire?(record: Wire): void;
     reply?(record: Wire): ToolReply | undefined;
     navigationTimeout?: number;
-    sourceUrl?: string;
+    loopbackPort?: number;
     markReadTarget?: boolean;
-    transport?: 'playwright' | 'loopback';
+    transport?: 'playwright';
   };
 
   async function workerStand(
@@ -281,6 +296,7 @@ function createSupport() {
     const navigationStatuses: number[] = [];
     const wire: Wire[] = [];
     const events: string[] = [];
+    let releaseStalledNavigation = () => {};
     let runtime!: ReturnType<typeof main.createPreparationRuntime>;
     let tick = Date.now();
     const realRuntime = main.createPreparationRuntime;
@@ -300,10 +316,10 @@ function createSupport() {
         const createHandler = runtime.createHandler.bind(runtime);
         runtime.createHandler = () => {
           const handler = createHandler();
-          return async (value: unknown) => {
+          return async (...args: Parameters<typeof handler>) => {
             const record: Wire = {
-              request: value as ToolRequest,
-              reply: (await handler(value)) as ToolReply | undefined,
+              request: args[0] as ToolRequest,
+              reply: (await handler(...args)) as ToolReply | undefined,
             };
             wire.push(record);
             hooks.wire?.(record);
@@ -346,7 +362,7 @@ function createSupport() {
       now: () => ++tick,
       source: {
         ...scope,
-        url: hooks.sourceUrl ?? `${source}/overview`,
+        url: `${source}/overview`,
         instruction: 'Inspect the overview heading',
       },
       loginOrigin,
@@ -358,8 +374,8 @@ function createSupport() {
           args: [
             '--disable-gpu',
             '--no-proxy-server',
-            hooks.transport === 'loopback'
-              ? '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1'
+            hooks.loopbackPort
+              ? `--host-resolver-rules=MAP cabinet.invalid 127.0.0.1:${hooks.loopbackPort}, MAP * ~NOTFOUND`
               : '--host-resolver-rules=MAP * ~NOTFOUND',
           ],
           timeout: deadlineMs,
@@ -373,18 +389,6 @@ function createSupport() {
               const request = route.request();
               const url = request.url();
               const method = request.method();
-              if (hooks.transport === 'loopback') {
-                const address = new URL(url);
-                const accepted =
-                  url === hooks.sourceUrl &&
-                  address.protocol === 'https:' &&
-                  address.hostname === '127.0.0.1' &&
-                  !!address.port;
-                requests.push({ method, url, accepted });
-                if (accepted) await route.continue();
-                else await route.abort();
-                return;
-              }
               const reply =
                 hooks.response?.({ method, url }) ??
                 ([`${source}/overview`, `${source}/next`, `${source}/event`].includes(url)
@@ -402,8 +406,8 @@ function createSupport() {
             });
           }
 
-          context.setDefaultTimeout(hooks.navigationTimeout ?? deadlineMs);
-          context.setDefaultNavigationTimeout(hooks.navigationTimeout ?? deadlineMs);
+          context.setDefaultTimeout(deadlineMs);
+          context.setDefaultNavigationTimeout(hooks.navigationTimeout ?? 30_000);
           const session = context.newCDPSession.bind(context);
           let count = 0;
           context.newCDPSession = async (...args) => {
@@ -415,20 +419,41 @@ function createSupport() {
               });
 
               const sourcePage = args[0] as Page;
+              sourcePage.on('response', (response) => {
+                if (response.request().isNavigationRequest())
+                  navigationStatuses.push(response.status());
+              });
               const goto = sourcePage.goto.bind(sourcePage);
               sourcePage.goto = async (...params) => {
                 try {
-                  const response = await goto(...params);
-                  if (response) navigationStatuses.push(response.status());
-                  return response;
+                  const [url, options] = params;
+                  return await goto(url, {
+                    ...options,
+                    ...(hooks.navigationTimeout !== undefined && {
+                      timeout: hooks.navigationTimeout,
+                    }),
+                  });
                 } catch (error) {
-                  if (error instanceof Error && /ERR_SSL|ERR_TLS/.test(error.message))
-                    navigationFailures.push('tls');
+                  if (error instanceof Error) {
+                    if (/ERR_SSL|ERR_TLS/.test(error.message)) navigationFailures.push('tls');
+                    if (error.name === 'TimeoutError') {
+                      navigationFailures.push('timeout');
+                      if (hooks.navigationTimeout !== undefined)
+                        t.diagnostic('checkpoint=chrome-goto-rejected-at-configured-deadline');
+                    }
+                  }
                   throw error;
                 }
               };
-              if (!hooks.transport) intercept(cdp, hooks, requests);
-            } else hooks.document?.(cdp);
+              if (!hooks.transport) releaseStalledNavigation = intercept(t, cdp, hooks, requests);
+            } else {
+              if (count === 2)
+                cdp.on('Network.responseReceived', (event) => {
+                  if (event.type === 'Document' && event.response.url === `${source}/overview`)
+                    navigationStatuses.push(event.response.status);
+                });
+              hooks.document?.(cdp);
+            }
             return cdp;
           };
           return context;
@@ -538,6 +563,7 @@ function createSupport() {
         await runtime.closeSource();
       },
       async close() {
+        releaseStalledNavigation();
         for (const client of clients) client.close();
         await kernel.close();
       },
@@ -545,12 +571,14 @@ function createSupport() {
   }
 
   function intercept(
+    t: TestContext,
     cdp: CDPSession,
     hooks: Hooks,
     requests: { method: string; url: string; accepted: boolean }[],
   ) {
     type Paused = { requestId: string; request: Request };
     const pending = new Map<string, Request>();
+    const stalled = new Set<string>();
     cdp.on('Fetch.requestPaused', ({ requestId, request }: Paused) => {
       pending.set(requestId, request);
     });
@@ -568,6 +596,11 @@ function createSupport() {
       requests.push({ method: request.method, url: request.url, accepted });
       if (!accepted)
         return send('Fetch.failRequest', { requestId: id, errorReason: 'BlockedByClient' });
+      if (hooks.loopbackPort) {
+        return request.url === `${source}/overview`
+          ? Reflect.apply(send, cdp, [method, params])
+          : send('Fetch.failRequest', { requestId: id, errorReason: 'BlockedByClient' });
+      }
       const reply =
         hooks.response?.(request) ??
         (request.url === `${source}/overview`
@@ -575,8 +608,9 @@ function createSupport() {
           : [`${source}/next`, `${source}/event`].includes(request.url)
             ? { status: 200, html: defaultPage }
             : { status: 404 });
-      if ('wait' in reply) {
-        await reply.wait;
+      if ('stall' in reply) {
+        stalled.add(id);
+        t.diagnostic('checkpoint=source-request-held-without-response');
         return;
       }
       return send('Fetch.fulfillRequest', {
@@ -589,6 +623,11 @@ function createSupport() {
       });
     };
     cdp.send = fixtureSend as CDPSession['send'];
+    return () => {
+      for (const requestId of stalled)
+        void send('Fetch.failRequest', { requestId, errorReason: 'Aborted' }).catch(() => {});
+      stalled.clear();
+    };
   }
 
   // Observe the broker's write and its callback separately from any client receipt.
@@ -618,9 +657,12 @@ function createSupport() {
               sent.resolve(false);
               return false;
             }
-            return original.call(this, chunk, undefined, (error?: Error | null) =>
-              sent.resolve(!error),
-            );
+            const callback = typeof args[1] === 'function' ? args[1] : args[2];
+            const encoding = typeof args[1] === 'string' ? args[1] : undefined;
+            return original.call(this, chunk, encoding, (error?: Error | null) => {
+              callback?.(error);
+              sent.resolve(!error && !this.destroyed);
+            });
           }
         }
         return Reflect.apply(original, this, args);
@@ -643,6 +685,7 @@ function createSupport() {
     protectedResult,
     reads,
     savedSnapshots,
+    savedSnapshot,
     browserRecords,
     traces,
     workerStand,
@@ -665,6 +708,7 @@ export declare const select: (typeof support)['select'];
 export declare const protectedResult: (typeof support)['protectedResult'];
 export declare const reads: (typeof support)['reads'];
 export declare const savedSnapshots: (typeof support)['savedSnapshots'];
+export declare const savedSnapshot: (typeof support)['savedSnapshot'];
 export declare const browserRecords: (typeof support)['browserRecords'];
 export declare const traces: (typeof support)['traces'];
 export declare const workerStand: (typeof support)['workerStand'];

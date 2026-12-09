@@ -22,9 +22,11 @@ const {
 }: typeof import('./support/worker-preparation.ts') = require('./support/worker-preparation.ts');
 
 const timeout = { timeout: 35_000 };
-const matrix = { timeout: 150_000 };
+const matrix = { timeout: 250_000 };
 const pendingLabel = 'Завершите вход в окне источника и продолжите.';
 const confirmLabel = 'Вход завершён, продолжить';
+const loginForm =
+  '<form method="post" action="/finish"><label>Password <input type="password" name="password" required></label><button>Continue</button></form>';
 
 async function visiblePending(owner: import('playwright-core').Page) {
   await owner.getByText(pendingLabel, { exact: true }).waitFor({ state: 'visible', timeout: 6000 });
@@ -39,11 +41,7 @@ test('allows only the agreed https redirects and the current document', matrix, 
         response(request) {
           if (request.url === `${source}/overview`)
             return { status: 302, location: `${loginOrigin}/login` };
-          if (request.url === `${loginOrigin}/login`)
-            return {
-              status: 200,
-              html: '<form method="post" action="/finish"><label>Password <input type="password" name="password" required></label><button>Continue</button></form>',
-            };
+          if (request.url === `${loginOrigin}/login`) return { status: 200, html: loginForm };
           if (request.url === `${loginOrigin}/finish` && request.method === 'POST')
             return { status: 303, location: `${source}/account` };
           if (request.url === `${source}/account`)
@@ -62,8 +60,6 @@ test('allows only the agreed https redirects and the current document', matrix, 
         );
         const client = await fixture.connect();
         await fixture.input();
-        await fixture.confirm();
-        await visiblePending(fixture.ownerPage);
         refused(await client.call('snapshot'), 'session-unavailable');
         assert.equal(fixture.launches.length, 0);
         await Promise.all([
@@ -79,6 +75,7 @@ test('allows only the agreed https redirects and the current document', matrix, 
           ),
           'BLOCKED: handoff POST followed by approved return',
         );
+        t.diagnostic('checkpoint=approved-form-post-and-return-before-confirmation');
         refused(await client.call('current_task'), 'session-unavailable');
         await fixture.confirm();
         await until(() => fixture.launches.length === 1, 'launch after current returned document');
@@ -89,6 +86,33 @@ test('allows only the agreed https redirects and the current document', matrix, 
           'published snapshot must come from the returned source document',
         );
         noRaw(reply);
+      },
+    );
+  });
+
+  await t.test('early confirmation on the agreed login origin', timeout, async (t) => {
+    await workerStand(
+      t,
+      {
+        response(request) {
+          if (request.url === `${source}/overview`)
+            return { status: 302, location: `${loginOrigin}/login` };
+          if (request.url === `${loginOrigin}/login`) return { status: 200, html: loginForm };
+        },
+      },
+      async (fixture) => {
+        await fixture.open();
+        const page = fixture.sourcePage();
+        assert.equal(page.url(), `${loginOrigin}/login`);
+        await fixture.input();
+        assert.ok((await page.getByLabel('Password', { exact: true }).inputValue()) === rawMarker);
+        const client = await fixture.connect();
+        await fixture.confirm();
+        await visiblePending(fixture.ownerPage);
+        refused(await client.call('snapshot'), 'session-unavailable');
+        assert.equal(fixture.launches.length, 0);
+        assert.equal(savedSnapshots(fixture.paths.database).length, 0);
+        t.diagnostic('checkpoint=early-confirmation-on-login-origin-refused');
       },
     );
   });
@@ -112,11 +136,91 @@ test('allows only the agreed https redirects and the current document', matrix, 
         refused(await client.call('snapshot'), 'session-unavailable');
         assert.equal(fixture.launches.length, 0);
         assert.equal(savedSnapshots(fixture.paths.database).length, 0);
+        await fixture.ownerPage.getByText('source-origin-refused', { exact: true }).waitFor();
         const body = await fixture.ownerPage.locator('body').innerText();
         assert.ok(
-          body.includes('session-unavailable') && !body.includes(foreign),
+          body.includes('source-origin-refused') && !body.includes(foreign),
           'trusted window must show only a safe refusal',
         );
+      },
+    );
+  });
+
+  await t.test('foreign https redirect after manual login submission', timeout, async (t) => {
+    const foreign = 'https://other.invalid/refused';
+    await workerStand(
+      t,
+      {
+        response(request) {
+          if (request.url === `${source}/overview`)
+            return { status: 302, location: `${loginOrigin}/login` };
+          if (request.url === `${loginOrigin}/login`) return { status: 200, html: loginForm };
+          if (request.url === `${loginOrigin}/finish` && request.method === 'POST')
+            return { status: 303, location: foreign };
+        },
+      },
+      async (fixture) => {
+        await fixture.open();
+        const client = await fixture.connect();
+        const page = fixture.sourcePage();
+        await fixture.input();
+        await page
+          .getByRole('button', { name: 'Continue', exact: true })
+          .click()
+          .catch(() => {});
+        await until(
+          () =>
+            fixture.requests.some(
+              ({ url, method, accepted }) =>
+                url === `${loginOrigin}/finish` && method === 'POST' && accepted,
+            ) && fixture.requests.some(({ url, accepted }) => url === foreign && !accepted),
+          'manual login POST followed by refused foreign hop',
+        );
+        t.diagnostic('checkpoint=manual-login-post-with-refused-foreign-hop');
+        await fixture.ownerPage
+          .getByText('Переход за пределы согласованного источника отклонён.', { exact: true })
+          .waitFor();
+        const body = await fixture.ownerPage.locator('body').innerText();
+        assert.ok(body.includes('source-origin-refused') && !body.includes(foreign));
+        refused(await client.call('snapshot'), 'session-unavailable');
+        refused(await (await fixture.connect()).call('snapshot'), 'session-unavailable');
+        assert.equal(fixture.launches.length, 0);
+        assert.equal(savedSnapshots(fixture.paths.database).length, 0);
+      },
+    );
+  });
+
+  await t.test('former login origin after confirmation', timeout, async (t) => {
+    const formerOrigin = `${loginOrigin}/former-login`;
+    await workerStand(
+      t,
+      {
+        response(request) {
+          if (request.url === `${source}/next`) return { status: 302, location: formerOrigin };
+        },
+      },
+      async (fixture) => {
+        const client = await fixture.ready();
+        const page = fixture.sourcePage();
+        await page
+          .getByRole('link', { name: 'Next page', exact: true })
+          .click()
+          .catch(() => {});
+        await until(
+          () =>
+            fixture.requests.some(
+              ({ url, method, accepted }) =>
+                url === `${source}/next` && method === 'GET' && accepted,
+            ) && fixture.requests.some(({ url, accepted }) => url === formerOrigin && !accepted),
+          'manual navigation to the former login origin was denied after confirmation',
+        );
+        t.diagnostic('checkpoint=former-login-origin-refused-after-confirmation');
+        await fixture.ownerPage.getByText('source-origin-refused', { exact: true }).waitFor();
+        await until(() => page.isClosed(), 'source closed after former origin refusal');
+        assert.deepEqual(fixture.stopped, [0]);
+        refused(await client.call('snapshot'), 'session-unavailable');
+        refused(await (await fixture.connect()).call('snapshot'), 'session-unavailable');
+        assert.equal(savedSnapshots(fixture.paths.database).length, 0);
       },
     );
   });
@@ -248,14 +352,14 @@ test(
   async (t) => {
     for (const stage of ['navigation deadline', 'HTTP 503', 'TLS handshake error'] as const) {
       await t.test(stage, timeout, async (t) => {
-        const stalled = signal<void>();
         let tlsAttempt = false;
-        let url = `${source}/overview`;
+        const url = `${source}/overview`;
+        let loopbackPort: number | undefined;
         if (stage === 'TLS handshake error') {
           const server = createServer((socket) => {
             socket.on('error', () => {});
             socket.once('data', (bytes) => {
-              tlsAttempt ||= bytes[0] === 0x16 && bytes[1] === 0x03;
+              tlsAttempt ||= bytes[0] === 0x16 && bytes[1] === 0x03 && bytes[5] === 1;
               socket.end(Buffer.from([0x15, 0x03, 0x03, 0, 2, 2, 40]));
             });
           });
@@ -264,81 +368,75 @@ test(
           t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
           const address = server.address();
           assert.ok(address && typeof address !== 'string');
-          url = `https://127.0.0.1:${address.port}/overview`;
+          loopbackPort = address.port;
         }
-        try {
-          await workerStand(
-            t,
-            {
-              sourceUrl: url,
-              navigationTimeout: 2000,
-              transport:
-                stage === 'HTTP 503'
-                  ? 'playwright'
-                  : stage === 'TLS handshake error'
-                    ? 'loopback'
-                    : undefined,
-              response(request) {
-                if (request.url !== url) return;
-                if (stage === 'navigation deadline') return { wait: stalled.promise };
-                if (stage === 'HTTP 503') return { status: 503, html: '<h1>Unavailable</h1>' };
-              },
+        await workerStand(
+          t,
+          {
+            loopbackPort,
+            navigationTimeout: stage === 'navigation deadline' ? 2000 : undefined,
+            response(request) {
+              if (request.url !== url) return;
+              if (stage === 'navigation deadline') return { stall: true };
+              if (stage === 'HTTP 503') return { status: 503, html: '<h1>Unavailable</h1>' };
             },
-            async (fixture) => {
-              await fixture.debug();
-              const start = performance.now();
-              await fixture.open();
-              const duration = performance.now() - start;
+          },
+          async (fixture) => {
+            await fixture.debug();
+            const start = performance.now();
+            await fixture.open();
+            const duration = performance.now() - start;
+            assert.ok(
+              fixture.requests.some((request) => request.url === url && request.accepted),
+              'BLOCKED: requested navigation reached browser transport',
+            );
+            if (stage === 'TLS handshake error') {
+              assert.ok(tlsAttempt, 'BLOCKED: loopback did not receive a TLS ClientHello');
               assert.ok(
-                fixture.requests.some((request) => request.url === url && request.accepted),
-                'BLOCKED: requested navigation reached browser transport',
+                fixture.navigationFailures.some((code) => /ERR_SSL|ERR_TLS|^tls$/.test(code)),
+                'BLOCKED: Chromium did not record the TLS handshake error',
               );
-              if (stage === 'TLS handshake error') {
-                assert.ok(tlsAttempt, 'BLOCKED: loopback did not receive a TLS ClientHello');
-                assert.ok(
-                  fixture.navigationFailures.some((code) => /ERR_SSL|ERR_TLS|^tls$/.test(code)),
-                  'BLOCKED: Chromium did not record the TLS handshake error',
-                );
-              }
-              if (stage === 'navigation deadline') {
-                assert.ok(
-                  duration >= 1800 && duration < 7500,
-                  'held navigation must terminate within its deadline and teardown budget',
-                );
-              }
-              if (stage === 'HTTP 503') {
-                assert.ok(
-                  fixture.navigationStatuses.includes(503),
-                  'BLOCKED: Chromium committed the HTTP failure response',
-                );
-              }
-              t.diagnostic('checkpoint=specified-browser-navigation-failure');
-              const code =
-                stage === 'navigation deadline'
-                  ? 'source-navigation-timeout'
-                  : stage === 'HTTP 503'
-                    ? 'source-http-error'
-                    : 'source-tls-error';
-              const client = await fixture.connect();
-              refused(await client.call('current_task'), 'session-unavailable');
-              assert.equal(fixture.launches.length, 0);
-              assert.equal(savedSnapshots(fixture.paths.database).length, 0);
-              const body = await fixture.ownerPage.locator('body').innerText();
+            }
+            if (stage === 'navigation deadline') {
               assert.ok(
-                body.includes(code) && !body.includes(url),
-                'owner must see a distinct bounded safe navigation failure',
+                fixture.navigationFailures.includes('timeout'),
+                'BLOCKED: Chrome goto reported a timeout at the injected navigation limit',
               );
-              assert.equal(
-                await fixture.ownerPage
-                  .getByRole('button', { name: confirmLabel, exact: true })
-                  .count(),
-                0,
+              assert.ok(
+                duration >= 1800 && duration < 7500,
+                'held navigation must terminate within its deadline and teardown budget',
               );
-            },
-          );
-        } finally {
-          stalled.resolve();
-        }
+            }
+            if (stage === 'HTTP 503') {
+              assert.ok(
+                fixture.navigationStatuses.includes(503),
+                'BLOCKED: Chromium did not observe the HTTP failure response',
+              );
+            }
+            t.diagnostic('checkpoint=specified-browser-navigation-failure');
+            const code =
+              stage === 'navigation deadline'
+                ? 'source-navigation-timeout'
+                : stage === 'HTTP 503'
+                  ? 'source-http-error'
+                  : 'source-tls-error';
+            const client = await fixture.connect();
+            refused(await client.call('current_task'), 'session-unavailable');
+            assert.equal(fixture.launches.length, 0);
+            assert.equal(savedSnapshots(fixture.paths.database).length, 0);
+            const body = await fixture.ownerPage.locator('body').innerText();
+            assert.ok(
+              body.includes(code) && !body.includes(url),
+              'owner must see a distinct bounded safe navigation failure',
+            );
+            assert.equal(
+              await fixture.ownerPage
+                .getByRole('button', { name: confirmLabel, exact: true })
+                .count(),
+              0,
+            );
+          },
+        );
       });
     }
   },

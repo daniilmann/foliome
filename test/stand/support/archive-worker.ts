@@ -685,8 +685,15 @@ async function launch(
     },
     async check() {
       const exit = await bounded(finished, 'archive worker final outcome', 45_000);
+      const receipts = check(exit);
+      diagnostic(
+        shape === 'legacy'
+          ? 'checkpoint=archived-cli-hostless-rejection'
+          : `checkpoint=archived-cli-three-correlated-receipts shape=${shape}`,
+      );
       await groupClosed();
-      return check(exit);
+      diagnostic('checkpoint=archive-worker-process-group-released');
+      return receipts;
     },
   };
 }
