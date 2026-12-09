@@ -44,7 +44,7 @@ type OwnerPage = Parameters<typeof attachOwnerWindow>[0]['page'];
 type Page = OwnerPage & {
   close(): Promise<void>;
   on(event: 'close', listener: () => void): unknown;
-  goto(url: string, options?: { timeout: number; waitUntil: 'commit' }): Promise<unknown>;
+  goto(url: string, options?: { waitUntil: 'commit' }): Promise<unknown>;
 };
 type Context = OwnerContext & {
   newPage(): Promise<Page>;
@@ -96,7 +96,8 @@ function elapsed(startedAt: number) {
   return { elapsedMs: Math.floor(performance.now() - startedAt) };
 }
 
-const navigationDeadlineMs = 5000;
+// Match the browser's default navigation budget for navigations without a goto caller.
+const navigationDeadlineMs = 30_000;
 const navigationFailures = {
   'http-error': 'source-http-error',
   'tls-error': 'source-tls-error',
@@ -913,10 +914,15 @@ async function createInstalled(options: Options) {
               new Promise<never>((_, reject) => {
                 rejectOpening = () => reject(new Error('source-navigation-failed'));
               }),
-              page.goto(url.href, { timeout: 0, waitUntil: 'commit' }),
+              page.goto(url.href, { waitUntil: 'commit' }),
             ]);
           } catch (error) {
-            if (openingFailure === 'internal') sourceLoadFailed('request-failed');
+            if (openingFailure === 'internal')
+              sourceLoadFailed(
+                error instanceof Error && error.name === 'TimeoutError'
+                  ? 'timeout'
+                  : 'request-failed',
+              );
             throw error;
           } finally {
             rejectOpening = undefined;
