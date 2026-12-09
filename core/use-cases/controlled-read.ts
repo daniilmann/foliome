@@ -113,7 +113,11 @@ function create(ports: Ports) {
       // The technical log does not control the decision or effect.
     }
   };
-  async function read(command: unknown, beforeSnapshot: Observation) {
+  async function read(
+    command: unknown,
+    beforeSnapshot: Observation,
+    reference?: 'stale' | 'unbound',
+  ) {
     if (inFlight) return { ok: false as const, code: 'session-unavailable' as const };
     inFlight = true;
     try {
@@ -141,9 +145,9 @@ function create(ports: Ports) {
       )
         return { ok: false as const, code: 'session-unavailable' as const };
       const snapshotNumber = session.snapshotNumber;
-      const requestedNode = own(command, 'nodeNumber');
+      const requestedNode = reference === 'unbound' ? undefined : own(command, 'nodeNumber');
       let verdict: ReturnType<typeof decideReadPolicy> =
-        beforeSnapshot.snapshotNumber !== snapshotNumber || beforeSnapshot.consumed
+        reference || beforeSnapshot.snapshotNumber !== snapshotNumber || beforeSnapshot.consumed
           ? { ok: false, code: 'stale' }
           : decideReadPolicy(command, {
               sessionActive: true,
@@ -235,6 +239,7 @@ function create(ports: Ports) {
       }
       observe({ operation: 'read-verdict', outcome: 'ok' });
       if (!active()) return { ok: false as const, code: 'session-revoked' as const };
+      if (reference === 'unbound') return { ok: false as const, code: 'stale' as const };
       if ('budget' in verdict) {
         if (ports.getSession()?.snapshotNumber !== snapshotNumber)
           return { ok: false as const, code: 'stale' as const };

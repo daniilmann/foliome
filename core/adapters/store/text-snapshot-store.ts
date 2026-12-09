@@ -119,6 +119,7 @@ function create(database: DatabaseSync, clock: () => number) {
   const insert = database.prepare(
     'INSERT INTO text_snapshots (at_ms, session_id, source_id, access_id, snapshot_number, host, path, snapshot_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
   );
+  insert.setReadBigInts(true);
   const latest = database.prepare(
     'SELECT snapshot_json FROM text_snapshots WHERE source_id = ? AND access_id = ? AND host = ? AND path = ? ORDER BY id DESC LIMIT 1',
   );
@@ -139,7 +140,7 @@ function create(database: DatabaseSync, clock: () => number) {
     return now;
   }
   return {
-    append(value: Append): void {
+    append(value: Append): bigint {
       if (
         !value ||
         !identifier(value.sessionId) ||
@@ -148,7 +149,7 @@ function create(database: DatabaseSync, clock: () => number) {
       )
         throw new Error('invalid scope');
       const snapshot = serialize(value.result);
-      insert.run(
+      const { changes, lastInsertRowid } = insert.run(
         time(),
         value.sessionId,
         value.sourceId,
@@ -158,6 +159,9 @@ function create(database: DatabaseSync, clock: () => number) {
         snapshot.path,
         snapshot.json,
       );
+      if (changes !== 1n || typeof lastInsertRowid !== 'bigint' || lastInsertRowid < 1n)
+        throw new Error('snapshot append failed');
+      return lastInsertRowid;
     },
     latest(value: Page): Filtered['snapshot'] | null {
       if (

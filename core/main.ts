@@ -38,15 +38,23 @@ type Ports = {
   observeRead?(event: ReadObservation): void;
 };
 type Scope = { sessionId: string; sourceId: string; accessId: string; instruction: string };
+type ProtectedSnapshot = Pick<
+  Extract<Awaited<ReturnType<typeof captureCabinetSnapshot>>, { ok: true }>,
+  'snapshot' | 'image'
+>;
 type Session = {
   sessionId: string;
   ready: boolean;
   confirmed: boolean;
   number: number;
   busy: boolean;
+  issued?: { generation: number | undefined; first: number; latest: number };
   denials?: Record<DenialBudget, number>;
   observation?: Awaited<ReturnType<Collector['observeTargets']>> &
-    Pick<Scope, 'sessionId' | 'sourceId' | 'accessId'> & { consumed?: boolean };
+    Pick<Scope, 'sessionId' | 'sourceId' | 'accessId'> & {
+      rowId: bigint;
+      consumed?: boolean;
+    };
 };
 export declare const createPreparationRuntime: typeof create;
 declare const exports: {
@@ -132,6 +140,7 @@ function create(ports: Ports, scope: Scope) {
   function closeSource(): Promise<void> {
     if (!current) return lifecycle;
     delete current.denials;
+    delete current.issued;
     delete current.observation;
     current = undefined;
     lifecyclePending = true;
@@ -244,7 +253,7 @@ function create(ports: Ports, scope: Scope) {
       result.snapshot.snapshot !== session.number + 1
     )
       throw new Error('internal');
-    ports.store.append({
+    const rowId = ports.store.append({
       ...scope,
       sessionId: session.sessionId,
       result: { ok: true, snapshot: result.snapshot },
@@ -252,6 +261,7 @@ function create(ports: Ports, scope: Scope) {
     session.number = result.snapshot.snapshot;
     session.observation = {
       ...observed,
+      rowId,
       sessionId: session.sessionId,
       sourceId: scope.sourceId,
       accessId: scope.accessId,
@@ -314,6 +324,31 @@ function create(ports: Ports, scope: Scope) {
       }
       return pinned && active(pinned) ? pinned : undefined;
     };
+    function issued(session: Session) {
+      const binding = session.issued;
+      return binding && binding.generation === channelGeneration ? binding : undefined;
+    }
+    function issue(session: Session, { snapshot, image }: ProtectedSnapshot) {
+      const observation = session.observation;
+      if (get() !== session || !observation || observation.snapshotNumber !== snapshot.snapshot)
+        return { ok: false as const, code: 'session-revoked' as const };
+      if ('bytes' in image && image.snapshotNumber !== snapshot.snapshot)
+        return { ok: false as const, code: 'internal' as const };
+      // The existing AUTOINCREMENT sequence survives pruning and reopening the database.
+      const number = Number(observation.rowId);
+      if (!Number.isSafeInteger(number) || number < 1)
+        return { ok: false as const, code: 'limit' as const };
+      session.issued = {
+        generation: channelGeneration,
+        first: issued(session)?.first ?? number,
+        latest: number,
+      };
+      return {
+        ok: true as const,
+        snapshot: { ...snapshot, snapshot: number },
+        image: 'bytes' in image ? { ...image, snapshotNumber: number } : image,
+      };
+    }
     async function controlledRead(command: {
       method: 'readText' | 'other';
       actionClass: 'read' | 'unknown';
@@ -322,7 +357,19 @@ function create(ports: Ports, scope: Scope) {
       options?: { deep?: boolean } | { unsupported: true };
     }) {
       const session = get();
-      if (!session || session.busy || !session.observation) return unavailable();
+      if (!session || session.busy) return unavailable();
+      const observation = session.observation;
+      if (!observation) return { ok: false as const, code: 'stale' as const };
+      const binding = issued(session);
+      const requested = command.snapshotNumber;
+      // Only the latest issued row can resolve a node. Older references in this generation
+      // can receive a new snapshot through the usual stale refusal.
+      const reference =
+        !binding || requested < binding.first || requested > binding.latest
+          ? 'unbound'
+          : requested !== binding.latest || BigInt(requested) !== observation.rowId
+            ? 'stale'
+            : undefined;
       session.busy = true;
       try {
         const collectTarget = Object.assign(
@@ -377,26 +424,21 @@ function create(ports: Ports, scope: Scope) {
             if (id === session.sessionId) return revoke(session, ports.actionDenialLimit);
           },
         });
-        const pending = reader.read(command, session.observation);
+        const pending = reader.read(
+          { ...command, snapshotNumber: session.number },
+          observation,
+          reference,
+        );
         pendingReads.add(pending);
         const result = await pending.finally(() => pendingReads.delete(pending));
         changed();
-        if (!result.ok) {
-          if (
-            'snapshot' in result &&
-            result.snapshot &&
-            (!active(session) || result.snapshot.snapshot !== session.number)
-          )
-            return { ok: false as const, code: 'session-revoked' as const };
-          return result;
+        if (result.ok) {
+          const reply = issue(session, result.data);
+          return reply.ok ? { ...reply, text: result.data.text ?? '' } : reply;
         }
-        if (!active(session)) return { ok: false as const, code: 'session-revoked' as const };
-        return {
-          ok: true as const,
-          text: result.data.text ?? '',
-          snapshot: result.data.snapshot,
-          image: result.data.image,
-        };
+        if (!('snapshot' in result) || !result.snapshot) return result;
+        const reply = issue(session, result);
+        return reply.ok ? { ...reply, ok: false as const, code: result.code } : reply;
       } catch {
         return { ok: false as const, code: 'internal' as const };
       } finally {
@@ -448,7 +490,9 @@ function create(ports: Ports, scope: Scope) {
       },
       async getSnapshot() {
         const session = get();
-        return session ? snapshot(session) : unavailable();
+        if (!session) return unavailable();
+        const result = await snapshot(session);
+        return result.ok ? issue(session, result) : result;
       },
       readText(args) {
         return controlledRead({ method: 'readText', actionClass: 'read', ...args });
