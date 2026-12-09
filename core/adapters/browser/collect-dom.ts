@@ -762,17 +762,21 @@ function observationScript(origin: string, loginOrigin?: string): string {
         field.form === form && asyncEdited.has(field) && editable(field));
       if (fields.length === 0) return;
       candidate.dispatchStart = now();
+      const path = submit.composedPath();
+      const clear = () => {
+        for (const target of path) target.removeEventListener('submit', end);
+      };
       const end = event => {
-        if (event !== submit) return;
-        window.removeEventListener('submit', end);
+        if (event !== submit || event.currentTarget !== window && !event.cancelBubble) return;
+        clear();
         if (submission !== candidate || !event.defaultPrevented) return;
         const destination = formDestination(form, event.submitter);
         if (destination?.url !== url || destination.method !== method) return;
         candidate.dispatchEnd = now();
         for (const field of fields) asyncEdited.delete(field);
       };
-      window.addEventListener('submit', end);
-      setTimeout(() => window.removeEventListener('submit', end), 0);
+      for (const target of path) target.addEventListener('submit', end);
+      setTimeout(clear, 0);
     }
     function observeNavigation(event) {
       if (stopped || !valid || !event.isTrusted || window !== top || !submission) return;

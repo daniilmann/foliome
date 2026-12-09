@@ -41,6 +41,7 @@ class Input {
 
 class FixtureNode {
   private readonly document?: object;
+  private readonly submitListeners = new Set<(event: object) => void>();
   constructor(document?: object) {
     this.document = document;
   }
@@ -50,11 +51,23 @@ class FixtureNode {
   get isConnected() {
     return true;
   }
+  addEventListener(_type: string, listener: (event: object) => void) {
+    this.submitListeners.add(listener);
+  }
+  removeEventListener(_type: string, listener: (event: object) => void) {
+    this.submitListeners.delete(listener);
+  }
+  dispatchSubmit(event: object) {
+    for (const listener of this.submitListeners) listener(event);
+  }
+  get submitListenerCount() {
+    return this.submitListeners.size;
+  }
 }
 
 class Form extends FixtureNode {
   private readonly controls: Input[];
-  private readonly submitListeners = new Set<(event: object) => void>();
+  submissionMethod = 'post';
   constructor(controls: Input[], ownerDocument?: object) {
     super(ownerDocument);
     this.controls = controls;
@@ -64,25 +77,13 @@ class Form extends FixtureNode {
     return this.controls;
   }
   get method() {
-    return 'post';
+    return this.submissionMethod;
   }
   get target() {
     return '';
   }
   get action() {
     return submitUrl;
-  }
-  addEventListener(_type: string, listener: (event: object) => void) {
-    this.submitListeners.add(listener);
-  }
-  removeEventListener(_type: string, listener: (event: object) => void) {
-    this.submitListeners.delete(listener);
-  }
-  finishDispatch(event: object) {
-    for (const listener of this.submitListeners) {
-      this.submitListeners.delete(listener);
-      listener(event);
-    }
   }
 }
 
@@ -138,13 +139,13 @@ function sourceBrowser() {
     const activation = { isActive: false };
     let scan = () => {};
     let onNavigate: ((event: object) => void) | undefined;
-    const document = {
+    const document = Object.assign(new FixtureNode(), {
       documentElement: {},
       createTreeWalker() {
         const controls = [...fields];
         return { nextNode: () => controls.shift() };
       },
-    };
+    });
     world = createContext({
       location,
       length: 0,
@@ -203,10 +204,19 @@ function sourceBrowser() {
       context: { id, name: worldName, origin: location.origin, auxData: { frameId: frame.id } },
     });
     runInContext(String(source), world);
+    const windowTarget: object = runInContext('window', world);
+    const form = new Form(fields, document);
     return {
       activation,
       scan,
-      form: new Form(fields, document),
+      form,
+      pendingSubmitListeners() {
+        return (
+          form.submitListenerCount +
+          document.submitListenerCount +
+          (bubbleListeners.get('submit')?.size ?? 0)
+        );
+      },
       dispatch(
         type: string,
         target: object,
@@ -214,26 +224,43 @@ function sourceBrowser() {
         edit = type === 'input',
       ) {
         const event = edit ? new EditEvent() : {};
+        const submitForm = type === 'submit' && target instanceof Form ? target : undefined;
+        const path = submitForm ? [submitForm, document, windowTarget] : [target];
         const dispatched = Object.assign(event, {
           type,
           target,
           isTrusted: true,
           eventPhase: 1,
+          currentTarget: windowTarget as object | null,
+          cancelBubble: false,
           defaultPrevented: false,
-          composedPath: () => [target],
+          composedPath: () => path,
           ...init,
         });
         for (const listener of captureListeners.get(type) ?? []) listener(dispatched);
+        if (init.stoppedInCapture) dispatched.cancelBubble = true;
         time += 4;
-        dispatched.eventPhase = 2;
-        if (type === 'submit' && target instanceof Form) {
+        if (submitForm && !dispatched.cancelBubble) {
+          dispatched.currentTarget = submitForm;
+          dispatched.eventPhase = 2;
           if (init.preventedByPage) dispatched.defaultPrevented = true;
-          target.finishDispatch(dispatched);
+          if (init.stoppedByPage) dispatched.cancelBubble = true;
+          submitForm.dispatchSubmit(dispatched);
+          if (!dispatched.cancelBubble) {
+            dispatched.currentTarget = document;
+            dispatched.eventPhase = 3;
+            if (init.preventedByAncestor) dispatched.defaultPrevented = true;
+            if (init.stoppedByAncestor) dispatched.cancelBubble = true;
+            document.dispatchSubmit(dispatched);
+          }
         }
-        dispatched.eventPhase = 3;
-        if (type === 'submit' && init.preventedByAncestor) dispatched.defaultPrevented = true;
-        for (const listener of bubbleListeners.get(type) ?? []) listener(dispatched);
+        if (!dispatched.cancelBubble) {
+          dispatched.currentTarget = windowTarget;
+          dispatched.eventPhase = 3;
+          for (const listener of bubbleListeners.get(type) ?? []) listener(dispatched);
+        }
         dispatched.eventPhase = 0;
+        dispatched.currentTarget = null;
         return dispatched;
       },
       changeFragment(fragment: string) {
@@ -831,6 +858,8 @@ test('подтверждение владельца привязано к сог
   for (const stage of [
     'complete exchange',
     'delegated submit',
+    'direct stopPropagation',
+    'delegated stopPropagation',
     'fragment on the returned document',
     'completion timestamp precedes response timestamp',
     'old-world binding after commit',
@@ -839,6 +868,8 @@ test('подтверждение владельца привязано к сог
     'early confirmation',
     'request after submit dispatch',
     'different address',
+    'different submit event',
+    'changed form method',
     'different request ID',
     'different loader',
     'duplicate POST',
@@ -861,8 +892,16 @@ test('подтверждение владельца привязано к сог
         stage === 'old binding after document replacement'
           ? browser.holdSubmissionBindings()
           : undefined;
-      const { dispatch, form, navigate } = browser.source;
+      const { dispatch, expireTask, form, navigate, pendingSubmitListeners } = browser.source;
       const button = new Button(form);
+      const delegated = stage === 'delegated submit' || stage === 'delegated stopPropagation';
+      const directStop = stage === 'direct stopPropagation';
+      const delegatedStop = stage === 'delegated stopPropagation';
+      if (stage === 'changed form method') {
+        form.addEventListener('submit', () => {
+          form.submissionMethod = 'get';
+        });
+      }
       if (stage !== 'no trusted edit') {
         browser.password.value = 'synthetic';
         dispatch('input', browser.password);
@@ -870,10 +909,20 @@ test('подтверждение владельца привязано к сог
       if (stage !== 'no trusted submit action') dispatch('click', button);
       dispatch('submit', form, {
         submitter: button,
-        preventedByPage: stage !== 'delegated submit',
-        preventedByAncestor: stage === 'delegated submit',
+        preventedByPage: !delegated,
+        preventedByAncestor: delegated,
+        stoppedByPage: directStop,
+        stoppedByAncestor: delegatedStop,
+        stoppedInCapture: stage === 'different submit event',
         timeStamp: 0,
       });
+      if (stage === 'different submit event') {
+        dispatch('submit', form, {
+          isTrusted: false,
+          submitter: button,
+          preventedByPage: true,
+        });
+      }
       browser.fetchPost(stage === 'different address' ? returnUrl : submitUrl, 'exchange', {
         lag: stage === 'request after submit dispatch' ? 5 : -2,
         loader: stage === 'different loader' ? 'unrelated' : undefined,
@@ -917,6 +966,8 @@ test('подтверждение владельца привязано к сог
       const opens = [
         'complete exchange',
         'delegated submit',
+        'direct stopPropagation',
+        'delegated stopPropagation',
         'fragment on the returned document',
         'completion timestamp precedes response timestamp',
         'old-world binding after commit',
@@ -946,6 +997,12 @@ test('подтверждение владельца привязано к сог
       await nextTurn();
       assert.equal(browser.workerStarts(), opens ? 1 : 0);
       if (opens) assert.equal(await browser.post(body), null);
+      if (directStop || delegatedStop) assert.equal(pendingSubmitListeners(), 0);
+      if (stage === 'different submit event') {
+        assert.ok(pendingSubmitListeners() > 0);
+        expireTask();
+        assert.equal(pendingSubmitListeners(), 0);
+      }
     });
   }
 });

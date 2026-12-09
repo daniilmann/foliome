@@ -170,11 +170,18 @@ const subcases: Record<string, Subcase[]> = {
   ],
   '6.9': [
     ...branch(
-      ['approved fetch return: response-callback', 'approved fetch return: page-timer'],
+      [
+        'approved fetch return: response-callback',
+        'approved fetch return: page-timer',
+        'approved fetch return: direct stopPropagation',
+      ],
       [completedAsyncReturn],
     ),
     ...branch(
-      ['approved fetch return: delegated submit'],
+      [
+        'approved fetch return: delegated submit',
+        'approved fetch return: delegated stopPropagation',
+      ],
       [completedAsyncReturn, checkpoint('delegated-form-return-confirmed')],
     ),
     ...branch(

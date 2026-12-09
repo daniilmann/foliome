@@ -97,11 +97,17 @@ test('allows only the agreed https redirects and the current document', matrix, 
     'page-timer',
     'same-document',
     'delegated submit',
+    'direct stopPropagation',
+    'delegated stopPropagation',
     'review pause',
     'fragment',
   ] as const) {
     const reviewPause = transition === 'review pause';
     const fragment = transition === 'fragment';
+    const delegated =
+      transition === 'delegated submit' || transition === 'delegated stopPropagation';
+    const stopPropagation =
+      transition === 'direct stopPropagation' || transition === 'delegated stopPropagation';
     const branchTimeout = reviewPause ? { timeout: 55_000 } : timeout;
     await t.test(`approved fetch return: ${transition}`, branchTimeout, async (t) => {
       const crossDocument = transition !== 'same-document';
@@ -126,9 +132,10 @@ test('allows only the agreed https redirects and the current document', matrix, 
                       ? `location.assign(${JSON.stringify(source + '/account')})`
                       : `form.outerHTML = ${JSON.stringify(heading)}`
                   };
-                  ${transition === 'delegated submit' ? 'document' : 'form'}.addEventListener('submit', event => {
+                  ${delegated ? 'document' : 'form'}.addEventListener('submit', event => {
                     if (event.target !== form) return;
                     event.preventDefault();
+                    ${stopPropagation ? 'event.stopPropagation();' : ''}
                     const exchange = fetch(form.action, { method: form.method });
                     ${
                       transition === 'page-timer'
@@ -246,8 +253,7 @@ test('allows only the agreed https redirects and the current document', matrix, 
             0,
           );
           assert.equal(fixture.launches.length, 1);
-          if (transition === 'delegated submit')
-            t.diagnostic('checkpoint=delegated-form-return-confirmed');
+          if (delegated) t.diagnostic('checkpoint=delegated-form-return-confirmed');
           if (reviewPause) t.diagnostic('checkpoint=first-owner-confirmation-after-review-pause');
           if (fragment) t.diagnostic('checkpoint=fragment-confirmed-on-committed-loader');
           await cdp.detach();
