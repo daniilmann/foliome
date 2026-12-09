@@ -31,6 +31,7 @@ const pending = join(admin, 'pending.json');
 const fence = join(root, '.update-pending');
 const authority = join(root, 'installation-release.json');
 const bootFile = join(root, 'pf-boot.json');
+const transitionResult = join(admin, 'transition-result.json');
 const proofSha = originalBase;
 const guid = '00000000-0000-0000-0000-000000000503';
 const setting = ', omit_tools_from=["code_mode","deferred"]';
@@ -177,13 +178,17 @@ const baselineManifest = JSON.parse(
   playwrightCore: { version: string; integrity: string };
   pfHelper: { sha256: string };
 };
-const oldPlanner = exec('/usr/bin/git', ['-C', workspace, 'show', originalBase + ':' + planner]);
-const prepInstaller = exec('/usr/bin/git', [
-  '-C',
-  workspace,
-  'show',
-  original + ':base/install-production.js',
-]);
+const historicalFiles = new Map<string, Buffer>();
+function historical(sha: string, file: string) {
+  const object = sha + ':' + file;
+  let bytes = historicalFiles.get(object);
+  if (!bytes) {
+    bytes = exec('/usr/bin/git', ['-C', workspace, 'show', object]);
+    historicalFiles.set(object, bytes);
+  }
+  return bytes;
+}
+const oldPlanner = historical(originalBase, planner);
 const finalPlanner = () => {
   const path = join(workspace, planner);
   return originals
@@ -325,23 +330,14 @@ async function rootStand(t: TestContext, realOwner = false) {
       'core/system-entrypoint.ts': Buffer.from('// synthetic entrypoint\n'),
     };
     for (const name of [...trusted, ...Object.keys(aliases)]) {
-      files[name] =
-        name === planner
+      files[name] = pre
+        ? historical(original, name)
+        : name === planner
           ? sha === final
             ? await finalPlanner()
             : oldPlanner
-          : name === 'base/install-production.js'
-            ? pre
-              ? prepInstaller
-              : await originals.readFile(join(workspace, name))
-            : await originals.readFile(join(workspace, name));
+          : await originals.readFile(join(workspace, name));
     }
-    // Before the writing role changes the installer, give the prepared base its own tree.
-    if (!pre && files['base/install-production.js'].equals(prepInstaller))
-      files['base/install-production.js'] = Buffer.concat([
-        prepInstaller,
-        Buffer.from('\n// synthetic prepared release\n'),
-      ]);
     for (const [name, bytes] of Object.entries(files)) await put(join(stagingDir, name), bytes);
     for (const [name, bytes] of Object.entries(archive))
       await put(join(stagingDir, '.release-artifacts', name), bytes);
@@ -357,6 +353,7 @@ async function rootStand(t: TestContext, realOwner = false) {
     return {
       ok: true,
       sha,
+      parent: sha === final ? prepared : pre ? undefined : original,
       version: version(sha),
       stagingDir,
       tree,
@@ -365,6 +362,11 @@ async function rootStand(t: TestContext, realOwner = false) {
       checks: 'pinned',
       pfHelperSha256: digest(archive.pfHelper),
       workflow: workflow(sha),
+      runtime: {
+        node: digest(nodeBytes),
+        codex: digest(codexBytes),
+        pfHelper: digest(archive.pfHelper),
+      },
       pinnedCheckBlobs: pins,
       archive: {
         sha256: digest(archive.playwrightCore),
@@ -425,6 +427,13 @@ async function rootStand(t: TestContext, realOwner = false) {
   let commits = 0;
   let reads = 0;
   let decisionError: unknown;
+  let currentBoot = boot;
+  let atConsole = true;
+  let hasLiveEvidence = true;
+  let beforePublish: ((file: string) => void) | undefined;
+  let afterPublish: ((file: string) => void) | undefined;
+  let afterUnlink: ((file: string) => void) | undefined;
+  const finishes: Handoff[] = [];
   const bootWrites: string[] = [];
   const ownerAttempts: { selection: Handoff; ready: boolean; error?: string }[] = [];
   const ownerOperations: string[] = [];
@@ -467,7 +476,7 @@ async function rootStand(t: TestContext, realOwner = false) {
     for (const name of [...trusted, ...Object.keys(aliases)])
       await put(
         physical(join(root, aliases[name] ?? name)),
-        selected.files[name],
+        installed === originalBase ? historical(originalBase, name) : selected.files[name],
         name === 'base/launch' ? 0o755 : 0o644,
       );
     await put(physical(node), nodeBytes, 0o755);
@@ -578,7 +587,6 @@ async function rootStand(t: TestContext, realOwner = false) {
     'readdir',
     'rm',
     'rmdir',
-    'unlink',
     'writeFile',
   ] as const) {
     t.mock.method(fs, method, (file: string, ...args: unknown[]) => {
@@ -586,6 +594,10 @@ async function rootStand(t: TestContext, realOwner = false) {
       return invoke(physical(file), ...args);
     });
   }
+  t.mock.method(fs, 'unlink', async (file: string) => {
+    await originals.unlink(physical(file));
+    afterUnlink?.(file);
+  });
   t.mock.method(fs, 'chown', async (file: string, uid: number) => {
     const stat = await lstat(file);
     if (uid === owner.uid) ownerInodes.add(stat.ino);
@@ -620,9 +632,11 @@ async function rootStand(t: TestContext, realOwner = false) {
   t.mock.method(fs, 'mkdtemp', (file: string) => originals.mkdtemp(physical(file)));
   t.mock.method(fs, 'realpath', (file: string) => originals.realpath(physical(file)));
   t.mock.method(fs, 'rename', async (from: string, to: string) => {
+    beforePublish?.(to);
     await originals.rename(physical(from), physical(to));
     if (to === workerPath) await afterWrite?.();
     if (to === bootFile) bootWrites.push((await json(bootFile)).sha);
+    afterPublish?.(to);
   });
   t.mock.method(fs, 'readFile', (file: string, options?: BufferEncoding) => {
     if (file === pending && failSettlement) throw Error('synthetic interruption of journal access');
@@ -655,6 +669,8 @@ async function rootStand(t: TestContext, realOwner = false) {
     platform,
     'openProtectedFile',
     async (file: string, mode: number, limit: number) => {
+      if (file === pending && failSettlement)
+        throw Error('synthetic interruption of journal access');
       const stat = await lstat(file);
       assert.ok(
         stat.isFile() && stat.nlink === 1 && (stat.mode & 0o777) === mode && stat.size <= limit,
@@ -673,17 +689,21 @@ async function rootStand(t: TestContext, realOwner = false) {
     'readOwnerStage',
     (home: string, uid: number, relative: string, _mode: number, limit: number) => {
       assert.deepEqual([home, uid], [owner.home, owner.uid]);
-      assert.ok(
-        relative.includes('/install-staging/') || relative.endsWith('/updates/handoff.json'),
-      );
+      assert.ok(relative.includes('/install-staging/') || relative.includes('/updates/'));
       return read(join(home, relative)).then((bytes) => {
         assert.ok(bytes.length <= limit);
         return bytes;
       });
     },
   );
-  t.mock.method(platform, 'localOwner', async () => owner);
-  t.mock.method(platform, 'installedOwner', async () => owner);
+  t.mock.method(platform, 'localOwner', async () => {
+    if (!atConsole) throw Error('boundary-account');
+    return owner;
+  });
+  t.mock.method(platform, 'installedOwner', async (uid: number) => {
+    assert.equal(uid, owner.uid);
+    return owner;
+  });
   t.mock.method(platform, 'localExecutor', async () => agent);
   t.mock.method(platform, 'executorInstaller', () => ({
     prepare: async () => agent,
@@ -695,15 +715,19 @@ async function rootStand(t: TestContext, realOwner = false) {
   });
   t.mock.method(platform, 'output', async (command: string, args: string[]) => {
     assert.deepEqual([command, args], ['/usr/sbin/sysctl', ['-n', 'kern.bootsessionuuid']]);
-    return boot;
+    return currentBoot;
   });
   t.mock.method(platform, 'pfSnapshot', async () => ({}));
   t.mock.method(platform, 'sshSnapshot', async () => undefined);
   t.mock.method(platform, 'expectedPfPolicy', async () => rules);
   t.mock.method(platform, 'verifyPfRules', () => true);
   t.mock.method(platform, 'livePfPolicy', async () => ({ ...rules, rules: '' }));
-  t.mock.method(platform, 'requireBootEvidence', async (info: object) => {
-    if (!platform.matchesBootEvidence(await json(bootFile), info, boot)) throw Error('boundary-pf');
+  t.mock.method(platform, 'requireBootEvidence', async (info: object, allowPriorBoot = false) => {
+    const evidence = await json(bootFile);
+    if (platform.matchesBootEvidence(evidence, info, currentBoot)) return true;
+    if (allowPriorBoot && platform.matchesBootEvidence(evidence, info, evidence.bootId))
+      return false;
+    throw Error('boundary-pf');
   });
   t.mock.method(platform, 'checkSshContexts', async () => {
     const file = '/private/etc/ssh/authorized_keys/dev';
@@ -712,6 +736,7 @@ async function rootStand(t: TestContext, realOwner = false) {
   });
   t.mock.method(platform, 'checkLiveBoundary', async () => {
     boundaries++;
+    if (!hasLiveEvidence) throw Error('boundary-pf-effects');
     return rules;
   });
   t.mock.method(platform, 'swapDirectories', async (left: string, right: string) => {
@@ -760,7 +785,9 @@ async function rootStand(t: TestContext, realOwner = false) {
           assert.ok((deserialize(options.input) as Payload).files.length);
           break;
         case 'activation-status':
-        case 'recover-activation': {
+        case 'recover-activation':
+        case 'finish-activation': {
+          if (mode === 'finish-activation') finishes.push(deserialize(options!.input!) as Handoff);
           if (!realOwner) return Buffer.from(JSON.stringify(state()));
           const stdin = new PassThrough();
           stdin.end(options?.input);
@@ -935,7 +962,14 @@ async function rootStand(t: TestContext, realOwner = false) {
 
   for (const file of modulePaths) delete require.cache[file];
   const installer = require(installerPath) as {
-    installApprovedSystem(sha: string, initial: boolean): Promise<void>;
+    installApprovedSystem(
+      sha: string,
+      initial: boolean,
+      legacy?: undefined,
+      recovery?: string,
+    ): Promise<void>;
+    restoreBootBoundary(): Promise<void>;
+    recoveryConfirmation(selection: Handoff): Promise<string>;
     installedRuntime(value: object): Promise<object>;
   };
   async function install(sha: string, initial = false) {
@@ -946,10 +980,15 @@ async function rootStand(t: TestContext, realOwner = false) {
       if (decisionError) throw decisionError;
     }
   }
-  async function seeded(baseSha: string, current: string, previous: string | null) {
+  async function seeded(
+    baseSha: string,
+    current: string,
+    previous: string | null,
+    inherited = false,
+  ) {
     await seedBase(baseSha, current === final ? final : current === prepared ? prepared : original);
     const source = stages.get(current)!;
-    const model = expectedPlan(current, current === final);
+    const model = expectedPlan(baseSha, current === final);
     for (const dir of model.plan.directories) {
       if (!dir.path.startsWith(root + '/') && !dir.path.startsWith('/private/etc/')) continue;
       await originals.mkdir(physical(dir.path), { recursive: true, mode: dir.mode });
@@ -972,7 +1011,7 @@ async function rootStand(t: TestContext, realOwner = false) {
         await put(file.path, file.content, file.mode);
       }
     }
-    await put(physical(join(root, 'executor/share', current, 'codex')), codexBytes, 0o755);
+    await put(physical(join(root, 'executor/share', baseSha, 'codex')), codexBytes, 0o755);
     await put(
       physical(join(admin, 'pf-reference/helper-' + runtime.pfHelper)),
       archive.pfHelper,
@@ -981,31 +1020,50 @@ async function rootStand(t: TestContext, realOwner = false) {
     seedDb({ current, previous });
     await originals.chmod(dbPath, 0o600);
     await seedProof(current, previous ?? foreign);
-    if (previous && stages.has(previous)) await seedProof(previous, foreign);
+    if (previous && stages.has(previous))
+      await seedProof(previous, previous === prepared ? original : foreign);
     const pfContent = await read('/private/etc/pf.anchors/foliome');
     const info = {
-      sha: current,
+      sha: baseSha,
       initialSha: proofSha,
       initialWorkflow: workflow(original),
       pinnedCheckBlobs: pins,
       keySetSha256: keySetSha256(keys),
-      version: source.version,
+      version: baseSha === originalBase ? '1.0.24' : source.version,
       ownerUid: owner.uid,
       executorUid: agent.uid,
       executorGuid: agent.guid,
       pfRules: rules.rules,
       pfDigest: digest(pfContent),
       runtime: { ...runtime, planner: digest(await read(join(root, planner))) },
+      ...(baseSha !== originalBase &&
+        !inherited && {
+          workerDigest: digest(model.worker.content),
+          transition: {
+            kind: 'update',
+            sha: baseSha,
+            current: baseSha === final ? prepared : original,
+            previous: baseSha === final ? original : null,
+            version: source.version,
+            fromVersion: version(baseSha === final ? prepared : original),
+            workflow: source.workflow,
+            password: true,
+          },
+        }),
     };
     await put(physical(authority), encodeInstallationRelease(info), 0o644);
     await put(
       physical(bootFile),
       JSON.stringify({
-        sha: current,
-        bootId: boot,
+        sha: baseSha,
+        bootId: currentBoot,
         pfDigest: info.pfDigest,
         executorUid: agent.uid,
         executorGuid: agent.guid,
+        ...(info.workerDigest && {
+          workerDigest: info.workerDigest,
+          planner: info.runtime.planner,
+        }),
         checkedAt: '2026-01-01T00:00:00.000Z',
       }),
       0o644,
@@ -1047,6 +1105,19 @@ async function rootStand(t: TestContext, realOwner = false) {
     json,
     initializer: initial,
     install,
+    recover: (sha: string, confirmation: string) =>
+      installer.installApprovedSystem(sha, false, undefined, confirmation),
+    reboot() {
+      currentBoot = '00000000-0000-0000-0000-000000000002';
+      atConsole = false;
+    },
+    logIn() {
+      atConsole = true;
+    },
+    bootId: () => currentBoot,
+    liveEvidence(available: boolean) {
+      hasLiveEvidence = available;
+    },
     seeded,
     seedProof,
     state,
@@ -1058,6 +1129,7 @@ async function rootStand(t: TestContext, realOwner = false) {
     fence,
     authority,
     bootFile,
+    transitionResult,
     async verifyInstalledFiles(plan: Plan) {
       for (const file of plan.files.filter(({ uid }) => uid === 0)) {
         assert.deepEqual(await read(file.path), Buffer.from(file.content), file.path);
@@ -1079,6 +1151,7 @@ async function rootStand(t: TestContext, realOwner = false) {
       ownerAttempts,
       ownerOperations,
       recoveries,
+      finishes,
     }),
     hooks(hooks: {
       initial?: () => Promise<void>;
@@ -1087,6 +1160,9 @@ async function rootStand(t: TestContext, realOwner = false) {
       wrote?: () => Promise<void>;
       recovered?: () => void;
       interrupted?: boolean;
+      beforePublish?: (file: string) => void;
+      afterPublish?: (file: string) => void;
+      afterUnlink?: (file: string) => void;
     }) {
       seeInitial = hooks.initial;
       seeDecision = hooks.before;
@@ -1094,6 +1170,9 @@ async function rootStand(t: TestContext, realOwner = false) {
       afterWrite = hooks.wrote;
       afterRecovery = hooks.recovered;
       failSettlement = hooks.interrupted ?? false;
+      beforePublish = hooks.beforePublish;
+      afterPublish = hooks.afterPublish;
+      afterUnlink = hooks.afterUnlink;
     },
   };
 }

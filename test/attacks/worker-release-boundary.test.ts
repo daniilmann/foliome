@@ -60,7 +60,7 @@ async function confirmedPair(t: TestContext, target = final) {
   assert.deepEqual(f.state(), { current, previous });
   assert.deepEqual(await f.read(join(root, planner)), oldPlanner);
   const authority = await f.json(f.authority);
-  assert.equal(authority.sha, current);
+  assert.equal(authority.sha, base);
   await f.installer.installedRuntime(authority);
   assert.equal(matchesBootEvidence(await f.json(f.bootFile), authority, boot), true);
   assert.equal(await f.exists(f.fence), false);

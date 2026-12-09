@@ -4,7 +4,6 @@ const { join }: typeof import('node:path') = require('node:path');
 const { DatabaseSync }: typeof import('node:sqlite') = require('node:sqlite');
 const {
   baselineManifest,
-  boot,
   digest,
   final,
   foreign,
@@ -45,18 +44,24 @@ async function fresh(t: TestContext, step: (typeof steps)[number], realOwner = f
   return f;
 }
 
-async function pair(f: Stand, current: string, previous: string | null, basePlanner: Buffer) {
+async function pair(
+  f: Stand,
+  current: string,
+  previous: string | null,
+  basePlanner: Buffer,
+  rootSha = current,
+) {
   assert.deepEqual(f.state(), { current, previous });
   const authority = await f.json(f.authority);
-  assert.equal(authority.sha, current);
+  assert.equal(authority.sha, rootSha);
   assert.equal(authority.runtime.planner, digest(basePlanner));
   const { matchesBootEvidence } = require('../../base/install-platform.js');
-  assert.equal(matchesBootEvidence(await f.json(f.bootFile), authority, boot), true);
+  assert.equal(matchesBootEvidence(await f.json(f.bootFile), authority, f.bootId()), true);
   await f.installer.installedRuntime(authority);
   assert.deepEqual(await f.read(join(root, planner)), basePlanner);
   assert.deepEqual(
     await f.read(workerPath),
-    Buffer.from(f.expectedPlan(current, current === final).worker.content),
+    Buffer.from(f.expectedPlan(rootSha, current === final).worker.content),
   );
   assert.equal((await f.lstat(workerPath)).mode & 0o7777, 0o755);
   assert.equal(await f.exists(f.fence), false);
@@ -190,7 +195,7 @@ test('generates and verifies the installed worker bytes before commit including 
               target.files['release/manifest.json'],
             );
             assert.equal(receipt.runtime.planner, digest(target.files[planner]));
-            assert.equal((await f.json(f.bootFile)).bootId, boot);
+            assert.equal((await f.json(f.bootFile)).bootId, f.bootId());
           },
         });
         if (tamper) {
@@ -294,7 +299,7 @@ test('cancels administrator confirmation without applying either update', async 
       const before = await f.read(f.authority);
       await f.handoff(step.to, 'update', false);
       await assert.rejects(f.install(step.to), { message: 'boundary-state' });
-      await pair(f, step.from, step.previous, oldPlanner);
+      await pair(f, step.from, step.previous, oldPlanner, step.base);
       assert.deepEqual(await f.read(f.authority), before);
       assert.equal(f.observe().observedTarget, undefined);
       assert.deepEqual(f.dataState(), { values: ['synthetic'], marks: [] });
@@ -313,7 +318,8 @@ test('cancels administrator confirmation without applying either update', async 
       await assert.rejects(
         askAdministrator!(step.to, async (program, args) => {
           assert.equal(program, '/usr/bin/osascript');
-          assert.ok(args[1].includes(step.to));
+          assert.ok(args[1].includes(step.to + '" with administrator privileges'));
+          assert.equal(args[1].match(/with administrator privileges/g)?.length, 1);
           prompts++;
           return { stdout: 'admin-canceled\n' };
         }),
@@ -321,7 +327,7 @@ test('cancels administrator confirmation without applying either update', async 
       );
       assert.equal(prompts, 1);
       assert.equal(f.observe().commits, 0);
-      await pair(f, step.from, step.previous, oldPlanner);
+      await pair(f, step.from, step.previous, oldPlanner, step.base);
     });
   }
 });
@@ -332,9 +338,10 @@ test('restores the original pair when interrupted before the decision', async (t
       const f = await fresh(t, step);
       const sourceReceipt = await f.read(f.authority);
       const sourceBase = await f.read(join(root, 'base/install-production.js'));
-      await interrupted(f, await f.handoff(step.to), 'before');
-      await f.install(step.to);
-      await pair(f, step.from, step.previous, oldPlanner);
+      const selected = await f.handoff(step.to);
+      await interrupted(f, selected, 'before');
+      await f.recover(step.to, await f.installer.recoveryConfirmation(selected));
+      await pair(f, step.from, step.previous, oldPlanner, step.base);
       assert.deepEqual(await f.read(f.authority), sourceReceipt);
       assert.deepEqual(await f.read(join(root, 'base/install-production.js')), sourceBase);
       assert.equal(f.observe().commits, 0);
@@ -350,7 +357,7 @@ test('recovers each update after the decision and applies any required migration
       const selected = await f.handoff(step.to);
       await interrupted(f, selected, 'after');
       assert.deepEqual(f.dataState(), { values: ['synthetic'], marks: [] });
-      await f.install(step.to);
+      await f.recover(step.to, await f.installer.recoveryConfirmation(selected));
       await pair(f, step.to, step.from, f.stages.get(step.to)!.files[planner]);
       assert.equal(f.observe().commits, 1);
       assert.deepEqual(f.observe().ownerAttempts, [{ selection: selected, ready: true }]);
@@ -408,22 +415,25 @@ test('recovers each update after the decision and applies any required migration
       assert.equal(await f.exists(f.fence), true);
       assert.deepEqual((await f.json(f.pending)).activation, selected);
 
+      const confirmation = await f.installer.recoveryConfirmation(selected);
       f.hooks({
-        recovered: () => {
-          assert.deepEqual(f.dataState(), migrated);
-          throw Error('synthetic interruption before the root journal settles');
+        beforePublish(file) {
+          if (file === f.transitionResult && checks.length === 3) {
+            assert.deepEqual(f.dataState(), migrated);
+            throw Error('synthetic interruption before recording completion');
+          }
         },
       });
-      await assert.rejects(f.install(step.to), { message: 'restore-failed' });
+      await assert.rejects(f.recover(step.to, confirmation), /synthetic interruption/);
       assert.equal(await f.exists(f.fence), true);
-      assert.deepEqual((await f.json(f.pending)).activation, selected);
+      assert.equal(await f.exists(f.pending), false);
       assert.deepEqual(f.dataState(), migrated);
       assert.deepEqual([applied, marked], [1, 1]);
 
       f.hooks({});
-      await f.install(step.to);
+      await f.recover(step.to, confirmation);
       await pair(f, step.to, step.from, f.stages.get(step.to)!.files[planner]);
-      await f.install(step.to);
+      await f.recover(step.to, confirmation);
       await pair(f, step.to, step.from, f.stages.get(step.to)!.files[planner]);
       assert.deepEqual(f.observe().recoveries, [selected, selected]);
       assert.deepEqual(f.observe().ownerOperations, ['commit']);
@@ -443,24 +453,26 @@ test('retries only the exact pending pair and repeats committed state safely', a
           const f = await fresh(t, step);
           const selected = await f.handoff(step.to);
           await interrupted(f, selected, phase);
+          const confirmation = await f.installer.recoveryConfirmation(selected);
           if (mismatch !== 'none') {
+            const wrong = { ...selected, current: foreign };
             if (mismatch === 'source')
-              await put(
-                join(f.updates, 'handoff.json'),
-                JSON.stringify({ ...selected, current: foreign }),
-              );
-            await assert.rejects(
-              f.install(mismatch === 'target' ? foreign : step.to),
-              /boundary-state|restore-failed/,
-            );
+              await assert.rejects(f.installer.recoveryConfirmation(wrong), /restore-failed/);
+            else await assert.rejects(f.recover(foreign, confirmation), /restore-failed/);
             assert.equal(await f.exists(f.fence), true);
             assert.deepEqual((await f.json(f.pending)).activation, selected);
-            await put(join(f.updates, 'handoff.json'), JSON.stringify(selected));
           }
-          await f.install(step.to);
+          await assert.rejects(f.install(step.to), /restore-failed/);
+          await f.recover(step.to, confirmation);
           if (phase === 'before') {
-            await pair(f, step.from, step.previous, oldPlanner);
+            await pair(f, step.from, step.previous, oldPlanner, step.base);
+            await f.recover(step.to, confirmation);
+            await pair(f, step.from, step.previous, oldPlanner, step.base);
+            await f.handoff(step.to);
             await f.install(step.to);
+            await assert.rejects(f.recover(step.to, confirmation), /restore-failed/);
+          } else {
+            await f.recover(step.to, confirmation);
           }
           const targetPlanner = f.stages.get(step.to)!.files[planner];
           await pair(f, step.to, step.from, targetPlanner);
@@ -496,7 +508,7 @@ test('recovers both rollbacks without migrating or changing their installed base
         const selected = await f.handoff(step.from, 'previous');
         if (phase !== 'normal') {
           await interrupted(f, selected, phase);
-          await f.install(step.from);
+          await f.recover(step.from, await f.installer.recoveryConfirmation(selected));
         }
         if (phase === 'before') await pair(f, step.to, step.from, savedBase);
         if (phase !== 'after') await f.install(step.from);
@@ -520,6 +532,193 @@ test('recovers both rollbacks without migrating or changing their installed base
         await pair(f, step.from, null, savedBase);
       });
     }
+  }
+});
+
+test('recovers each accepted transition across a cold boot in either lock order', async (t) => {
+  for (const step of steps) {
+    for (const kind of ['update', 'previous'] as const) {
+      for (const cut of ['before receipt', 'between publications', 'after decision'] as const) {
+        for (const first of ['boot', 'launcher'] as const) {
+          await t.test([step.label, kind, cut, first].join(' / '), async (t) => {
+            const f = await rootStand(t);
+            const update = kind === 'update';
+            const source = update ? step.from : step.to;
+            const sourceRoot = update ? step.base : step.to;
+            const previous = update ? step.previous : step.from;
+            const target = update ? step.to : step.from;
+            await f.seeded(sourceRoot, source, previous);
+            const selected = await f.handoff(target, kind);
+            const sourceReceipt = await f.read(f.authority);
+            const sourcePlanner = await f.read(join(root, planner));
+            const committed = cut === 'after decision';
+            if (committed) await interrupted(f, selected, 'after');
+            else {
+              f.hooks({
+                beforePublish(file) {
+                  if (cut === 'before receipt' && file === f.authority) throw Error(cut);
+                },
+                afterPublish(file) {
+                  if (cut === 'between publications' && file === f.authority) throw Error(cut);
+                },
+                interrupted: true,
+              });
+              await assert.rejects(f.install(target), /restore-failed/);
+              assert.equal(await f.exists(f.authority), cut === 'between publications');
+              assert.equal(f.state().current, source);
+              f.hooks({});
+            }
+            assert.deepEqual((await f.json(f.pending)).activation, selected);
+            const confirmation = await f.installer.recoveryConfirmation(selected);
+            const beforeRecovery = f.observe().boundaries;
+            f.reboot();
+            if (first === 'boot') {
+              await f.installer.restoreBootBoundary();
+              f.logIn();
+            } else {
+              f.logIn();
+              await f.recover(target, confirmation);
+              await f.installer.restoreBootBoundary();
+            }
+            const result = await f.json(f.transitionResult);
+            assert.deepEqual(result.handoff, selected);
+            assert.equal(result.phase, 'complete');
+            assert.equal(result.committed, committed);
+            const files = [f.authority, f.bootFile, workerPath, f.transitionResult];
+            const identities = await Promise.all(files.map((file) => f.lstat(file)));
+            await f.recover(target, confirmation);
+            for (const [index, file] of files.entries()) {
+              const { ino, ctimeMs } = await f.lstat(file);
+              assert.deepEqual([ino, ctimeMs], [identities[index].ino, identities[index].ctimeMs]);
+            }
+            const expectedPlanner =
+              committed && update ? f.stages.get(target)!.files[planner] : sourcePlanner;
+            await pair(
+              f,
+              committed ? target : source,
+              committed ? (update ? source : null) : previous,
+              expectedPlanner,
+              committed ? target : sourceRoot,
+            );
+            if (!committed) assert.deepEqual(await f.read(f.authority), sourceReceipt);
+            assert.equal(f.observe().boundaries, beforeRecovery + 1);
+            assert.equal(f.observe().commits, Number(committed));
+            assert.deepEqual(f.observe().finishes, committed && update ? [selected] : []);
+          });
+        }
+      }
+    }
+  }
+});
+
+test('retains the inherited full handoff across loss after deleting the legacy journal', async (t) => {
+  const f = await fresh(t, steps[0]);
+  const selected = await f.handoff(prepared);
+  await interrupted(f, selected, 'after');
+  const inherited = await f.json(f.authority);
+  const evidence = await f.json(f.bootFile);
+  delete inherited.workerDigest;
+  delete inherited.transition;
+  delete evidence.workerDigest;
+  delete evidence.planner;
+  // Keep the journaled inodes while supplying the inherited receipt format.
+  await put(f.physical(f.authority), JSON.stringify(inherited), 0o644);
+  await put(f.physical(f.bootFile), JSON.stringify(evidence), 0o644);
+  await put(f.physical(f.fence), '', 0o644);
+  const confirmation = await f.installer.recoveryConfirmation(selected);
+  f.reboot();
+  f.hooks({
+    afterUnlink(file) {
+      if (file === f.pending) throw Error('loss after journal removal');
+    },
+  });
+  await assert.rejects(f.installer.restoreBootBoundary(), /restore-failed/);
+  assert.equal(await f.exists(f.pending), false);
+  const settled = await f.json(f.transitionResult);
+  assert.deepEqual(settled.handoff, selected);
+  assert.notEqual(settled.handoff.workflow.runId, inherited.initialWorkflow.runId);
+  assert.equal(settled.phase, 'settled');
+  assert.equal(settled.receipt, digest(await f.read(f.authority)));
+  assert.deepEqual((await f.json(f.fence)).handoff, selected);
+  assert.notEqual((await f.json(f.bootFile)).bootId, f.bootId());
+
+  f.hooks({});
+  f.liveEvidence(false);
+  await assert.rejects(f.installer.restoreBootBoundary(), /boundary-pf-effects/);
+  assert.equal(await f.exists(f.fence), true);
+  assert.equal((await f.json(f.transitionResult)).phase, 'settled');
+  assert.notEqual((await f.json(f.bootFile)).bootId, f.bootId());
+  f.liveEvidence(true);
+  await f.installer.restoreBootBoundary();
+  f.logIn();
+  await f.recover(prepared, confirmation);
+  await pair(f, prepared, original, oldPlanner);
+  assert.deepEqual((await f.json(f.transitionResult)).handoff, selected);
+  assert.equal(f.observe().commits, 1);
+  assert.deepEqual(f.observe().finishes, [selected]);
+
+  await put(f.physical(f.fence), '', 0o644);
+  await assert.rejects(f.installer.restoreBootBoundary(), /restore-failed/);
+  await assert.rejects(f.recover(prepared, confirmation), /restore-failed/);
+});
+
+test('requires the preparation receipt and observed parent to identify the accepted stage', async (t) => {
+  for (const change of ['none', 'parent', 'origin'] as const) {
+    await t.test(change, async (t) => {
+      const f = await rootStand(t);
+      await f.seeded(prepared, prepared, original, true);
+      await f.handoff(final);
+      if (change === 'parent') f.stages.get(final)!.parent = original;
+      if (change === 'origin') f.stages.get(prepared)!.workflow = f.stages.get(foreign)!.workflow;
+      if (change === 'none') {
+        await f.install(final);
+        await pair(f, final, prepared, f.stages.get(final)!.files[planner]);
+        assert.equal(f.observe().boundaries, 1);
+        assert.equal(f.observe().commits, 1);
+        assert.deepEqual(f.observe().finishes, []);
+      } else {
+        await assert.rejects(f.install(final), /incompatible/);
+        await pair(f, prepared, original, oldPlanner);
+        assert.equal(f.observe().commits, 0);
+        assert.equal(f.observe().boundaries, 0);
+      }
+    });
+  }
+});
+
+test('keeps the recovery fence for an inconsistent protected pair', async (t) => {
+  for (const mismatch of ['ROOT', 'APP', 'boot evidence'] as const) {
+    await t.test(mismatch, async (t) => {
+      const f = await fresh(t, steps[1]);
+      const selected = await f.handoff(final);
+      await interrupted(f, selected, 'after');
+      const confirmation = await f.installer.recoveryConfirmation(selected);
+      f.reboot();
+      if (mismatch === 'ROOT') {
+        const info = await f.json(f.authority);
+        info.transition.workflow.attempt++;
+        await put(f.physical(f.authority), JSON.stringify(info), 0o644);
+      } else if (mismatch === 'APP') {
+        const db = new DatabaseSync(f.dbPath);
+        try {
+          db.prepare('UPDATE activation_state SET previous_sha = ?').run(foreign);
+        } finally {
+          db.close();
+        }
+      } else {
+        const evidence = await f.json(f.bootFile);
+        evidence.sha = prepared;
+        await put(f.physical(f.bootFile), JSON.stringify(evidence), 0o644);
+      }
+      const checks = f.observe().boundaries;
+      await assert.rejects(f.installer.restoreBootBoundary(), /restore-failed|boundary-pf/);
+      f.logIn();
+      await assert.rejects(f.recover(final, confirmation), /restore-failed|boundary-pf/);
+      assert.equal(await f.exists(f.fence), true);
+      assert.equal(f.observe().boundaries, checks);
+      assert.equal(f.observe().commits, 1);
+      assert.deepEqual(f.observe().finishes, []);
+    });
   }
 });
 
@@ -582,7 +781,7 @@ test('rejects incompatible accepted source history before update or rollback', a
       assert.equal(f.observe().boundaries, 0);
       assert.equal(writes, 0);
       assert.deepEqual(f.observe().bootWrites, []);
-      await pair(f, source, previous, oldPlanner);
+      await pair(f, source, previous, oldPlanner, base);
       assert.deepEqual(await f.read(f.authority), saved);
       assert.deepEqual(await f.read(f.bootFile), savedBoot);
       assert.deepEqual(await f.read(handoff), selectedBytes);

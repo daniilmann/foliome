@@ -217,6 +217,7 @@ async function installedMain() {
   const node = path.join(base, 'node');
   const [sha, mode] = process.argv.slice(2);
   const boot = sha === '--boot-pf' && process.argv.length === 3;
+  const recovery = /^--recover=([a-f0-9]{64})$/.exec(mode)?.[1];
   // Keep the pre-exec environment check local until the module paths are trusted.
   if (process.platform === 'darwin') delete process.env.__CF_USER_TEXT_ENCODING;
   const cleanEnvironment = Object.keys(process.env).length === 0;
@@ -227,7 +228,7 @@ async function installedMain() {
     process.geteuid() === 0 &&
     process.getgid() === 0 &&
     process.getegid() === 0 &&
-    process.argv.length === 3 &&
+    (process.argv.length === 3 || (process.argv.length === 4 && recovery)) &&
     /^[a-f0-9]{40}$/.test(sha) &&
     cleanEnvironment &&
     !process.execArgv.length &&
@@ -236,7 +237,7 @@ async function installedMain() {
     process.argv[1] === entry &&
     __filename === entry
   )
-    process.execve(node, [node, '--disable-sigusr1', entry, sha], {});
+    process.execve(node, [node, '--disable-sigusr1', entry, ...process.argv.slice(2)], {});
   if (
     process.platform !== 'darwin' ||
     process.arch !== 'arm64' ||
@@ -244,7 +245,8 @@ async function installedMain() {
     process.geteuid() !== 0 ||
     process.getgid() !== 0 ||
     process.getegid() !== 0 ||
-    (process.argv.length !== 3 && (process.argv.length !== 4 || mode !== '--initial')) ||
+    (process.argv.length !== 3 &&
+      (process.argv.length !== 4 || (!recovery && mode !== '--initial'))) ||
     (!boot && !/^[a-f0-9]{40}$/.test(sha)) ||
     !cleanEnvironment ||
     process.execArgv.join(' ') !== '--disable-sigusr1' ||
@@ -299,7 +301,7 @@ async function installedMain() {
   await trusted(path.join(system, 'bootstrap-root.pl'), 0o644, false);
   const production = require('./install-production.js');
   if (boot) await production.restoreBootBoundary();
-  else await production.installApprovedSystem(sha, mode === '--initial');
+  else await production.installApprovedSystem(sha, mode === '--initial', undefined, recovery);
 }
 
 if (require.main === module) {

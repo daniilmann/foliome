@@ -879,15 +879,17 @@ async function ownOffer(paths, updates, authority, active, kind, rejected) {
   };
 }
 
-async function askAdministrator(sha, run = promisify(execFile)) {
-  if (!shaPattern.test(sha)) throw Error('boundary-state');
+async function askAdministrator(sha, run = promisify(execFile), recovery) {
+  if (!shaPattern.test(sha) || (recovery !== undefined && !/^[a-f0-9]{64}$/.test(recovery)))
+    throw Error('boundary-state');
   const command =
     '/usr/bin/env -i "' +
     path.join(systemRoot, 'base/node') +
     '" "' +
     path.join(systemRoot, 'base/install-root.js') +
     '" ' +
-    sha;
+    sha +
+    (recovery ? ' --recover=' + recovery : '');
   const script =
     'with timeout of 600 seconds\ntry\ndo shell script ' +
     JSON.stringify(command) +
@@ -1125,7 +1127,7 @@ async function restorePrevious(paths, updates, authority, startupFailed) {
 
 async function superviseOwner(paths, previousOnly) {
   const { readInstallationRelease } = require('./installation-release.js');
-  const { parseHandoff, rootFence } = require('./install-production.js');
+  const { parseHandoff, rootFence, recoveryConfirmation } = require('./install-production.js');
   const { stat } = require('./install-transaction.js');
   const { requireAcl } = require('./install-platform.js');
   for (const directory of [
@@ -1145,6 +1147,7 @@ async function superviseOwner(paths, previousOnly) {
   const interrupted = saved && parseHandoff(saved);
   if (await stat(rootFence)) {
     if (previousOnly || !interrupted?.password) throw Error('restore-failed');
+    const confirmation = await recoveryConfirmation(interrupted);
     if (
       !(await confirmDialog(
         'Установка прервана. Восстановить системные файлы? Нужен пароль администратора.',
@@ -1152,7 +1155,7 @@ async function superviseOwner(paths, previousOnly) {
       ))
     )
       throw Error('restore-failed');
-    await paths.withoutLease(() => askAdministrator(interrupted.sha));
+    await paths.withoutLease(() => askAdministrator(interrupted.sha, undefined, confirmation));
     if (await stat(rootFence)) throw Error('restore-failed');
     return true;
   }

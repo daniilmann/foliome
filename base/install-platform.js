@@ -338,6 +338,7 @@ function matchesBootEvidence(value, authority, bootId) {
       ? evidence.workerDigest === authority.workerDigest &&
         evidence.planner === authority.runtime?.planner
       : !Object.hasOwn(evidence, 'workerDigest') && !Object.hasOwn(evidence, 'planner')) &&
+    typeof bootId === 'string' &&
     /^[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}$/.test(bootId) &&
     evidence.bootId === bootId.toLowerCase() &&
     evidence.sha === authority.sha &&
@@ -351,7 +352,7 @@ function matchesBootEvidence(value, authority, bootId) {
 }
 
 /** @param {Parameters<typeof matchesBootEvidence>[1]} authority */
-async function requireBootEvidence(authority) {
+async function requireBootEvidence(authority, allowPriorBoot = false) {
   const handle = await openProtectedFile(bootEvidence, 0o644, 2048);
   try {
     const bytes = Buffer.alloc(2049);
@@ -366,7 +367,10 @@ async function requireBootEvidence(authority) {
       new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(0, size)),
     );
     const bootId = await output('/usr/sbin/sysctl', ['-n', 'kern.bootsessionuuid']);
-    if (!matchesBootEvidence(evidence, authority, bootId)) throw Error('boundary-entry');
+    if (matchesBootEvidence(evidence, authority, bootId)) return true;
+    if (allowPriorBoot && matchesBootEvidence(evidence, authority, evidence?.bootId ?? ''))
+      return false;
+    throw Error('boundary-entry');
   } finally {
     await handle.close();
   }

@@ -233,8 +233,16 @@ test('rejects a changed planner on the original base even with both flags', asyn
 test('keeps release proof separate from the effective planner after rollback', async (t) => {
   const directory = await fs.mkdtemp(join(tmpdir(), 'foliome-rollback-proof-'));
   t.after(() => fs.rm(directory, { recursive: true, force: true }));
-  const current = authority(target, '1.0.27', finalPlanner);
   const previous = authority(prepare, '1.0.26', originalPlanner);
+  const current = {
+    ...authority(target, '1.0.27', finalPlanner),
+    transition: {
+      kind: 'update',
+      current: prepare,
+      previous: original,
+      fromVersion: previous.version,
+    },
+  };
   const accepted = join(directory, 'accepted');
   const updates = join(directory, 'updates');
   const manifestDir = join(directory, 'install-staging', prepare, 'release');
@@ -291,7 +299,7 @@ test('keeps release proof separate from the effective planner after rollback', a
   const rollback = {
     ...candidate(prepare, previous.version, proof.runtime, 'previous'),
     proof,
-    previous: prepare,
+    selection: { current: target, previous: prepare, fromVersion: current.version },
   };
   assert.equal(await needsRoot(rollback, current), true, 'legacy worker requires root on rollback');
 });
