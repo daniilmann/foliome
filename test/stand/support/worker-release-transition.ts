@@ -24,8 +24,8 @@ type BaselineManifest = {
 async function verifyNativeArchives(
   t: TestContext,
   {
-    original,
-    baselineManifest,
+    original: baselineSha,
+    baselineManifest: defaultManifest,
     paths,
     archiveLimit,
     executableLimit,
@@ -45,6 +45,32 @@ async function verifyNativeArchives(
   const observation = require('../../../base/release-observation.js');
   const dir = await fs.realpath(await fs.mkdtemp(join(tmpdir(), 'signed-worker-release-')));
   t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const repo = join(__dirname, '../../..');
+  const statePath = process.env.FOLIOME_RELEASE_GATE_STATE;
+  const state = statePath ? JSON.parse(await fs.readFile(statePath, 'utf8')) : undefined;
+  const original: string = state?.sha ?? baselineSha;
+  assert.match(original, /^[a-f0-9]{40}$/);
+  const manifestBytes = native.execFileSync('/usr/bin/git', [
+    '-C',
+    repo,
+    'show',
+    original + ':release/manifest.json',
+  ]);
+  const baselineManifest: BaselineManifest = state
+    ? JSON.parse(manifestBytes.toString('utf8'))
+    : defaultManifest;
+  if (state) {
+    assert.equal(state.origin.kind, 'synthetic');
+    assert.equal(state.manifestSha256, digest(manifestBytes));
+    assert.equal(
+      native
+        .execFileSync('/usr/bin/git', ['-C', repo, 'rev-parse', original + '^{tree}'], {
+          encoding: 'utf8',
+        })
+        .trim(),
+      state.tree,
+    );
+  }
   async function bounded(file: string, limit: number) {
     const stat = await fs.lstat(file);
     assert.ok(stat.isFile() && stat.size > 0 && stat.size <= limit);
@@ -65,14 +91,13 @@ async function verifyNativeArchives(
   const version = baselineManifest.playwrightCore.version;
   const packageMeta = registry.versions[version];
   assert.equal(packageMeta.dist.integrity, baselineManifest.playwrightCore.integrity);
-  const repo = join(__dirname, '../../..');
-  const run = { workflow_id: 11, id: 21, run_attempt: 1 };
-  const manifestBytes = native.execFileSync('/usr/bin/git', [
-    '-C',
-    repo,
-    'show',
-    original + ':release/manifest.json',
-  ]);
+  const run = state
+    ? {
+        workflow_id: state.origin.workflowId,
+        id: state.origin.runId,
+        run_attempt: state.origin.attempt,
+      }
+    : { workflow_id: 11, id: 21, run_attempt: 1 };
   t.mock.method(
     observation,
     'fetchReleaseCommit',
@@ -225,6 +250,10 @@ async function verifyNativeArchives(
         size +
         ' bytes',
     );
+    if (state)
+      t.diagnostic(
+        'checkpoint=arm64-' + name + '-executable sha256=' + staged.runtime[name] + ' size=' + size,
+      );
   }
 }
 

@@ -487,7 +487,17 @@ function execute(t: TestContext, paths: Inputs, shape: Shape, socket: string, ob
     return closing;
   }
   const starting = directory.then(async (dir) =>
-    launch(signal, await realpath(dir), paths, shape, socket, observed, fixture, closeServer),
+    launch(
+      signal,
+      await realpath(dir),
+      paths,
+      shape,
+      socket,
+      observed,
+      fixture,
+      closeServer,
+      (message) => t.diagnostic(message),
+    ),
   );
   t.after(async () => {
     cleanup.abort();
@@ -514,6 +524,7 @@ async function launch(
   observed: Wire[],
   fixture: ReturnType<typeof responses>,
   closeServer: () => Promise<void> | undefined,
+  diagnostic: (message: string) => void,
 ) {
   const { codex, tree, worker, client } = await plannedWorker(
     dir,
@@ -544,6 +555,8 @@ async function launch(
   const home = join(dir, 'home');
   const work = join(dir, 'work');
   const clientPath = join(dir, 'channel-client');
+  const command = join(dir, 'observe-argv');
+  const argvCount = join(dir, 'argv-count');
   const replacePath = (bytes: string, from: string, to: string) => {
     assert.ok(bytes.includes(from) && !to.includes("'"), 'BLOCKED: exact stand path substitution');
     return bytes.replaceAll(from, to);
@@ -557,11 +570,16 @@ async function launch(
   let invocation = replacePath(matchWorker[1], plannedHome, home);
   invocation = replacePath(invocation, plannedWork, work);
   invocation = replacePath(invocation, plannedClient, clientPath);
-  invocation = replacePath(invocation, plannedCodex, codex);
+  invocation = replacePath(invocation, plannedCodex, command);
   const model = shape === 'tools' ? ` -c 'model="${topToolsModel}"'` : '';
   invocation = invocation.replace(
-    `'${codex}' exec`,
-    `'${codex}' -c 'model_provider="fixture"' -c '${provider}'${model} exec`,
+    `'${command}' exec`,
+    `'${command}' -c 'model_provider="fixture"' -c '${provider}'${model} exec`,
+  );
+  await writeFile(
+    command,
+    `#!/bin/sh\nset -eu\n` + `printf '%s\\n' "$#" > '${argvCount}'\nexec '${codex}' "$@"\n`,
+    { mode: 0o700 },
   );
   await writeFile(clientPath, `#!/bin/sh\n${matchClient[1]}'${socket}'\n`, { mode: 0o700 });
   const launcher = join(dir, 'launch');
@@ -591,6 +609,17 @@ async function launch(
   );
   const finished = exited.then(async (code) => {
     await closeServer();
+    const count = await readFile(argvCount, 'utf8').catch(() => undefined);
+    if (count && /^[1-9]\d?\n$/.test(count)) {
+      diagnostic(
+        'checkpoint=archive-worker-argv sha=' +
+          tree.sha +
+          ' worker=' +
+          createHash('sha256').update(worker).digest('hex') +
+          ' count=' +
+          count.trim(),
+      );
+    }
     return code;
   });
   function signalGroup(signal: 0 | 'SIGTERM') {
