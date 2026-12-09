@@ -264,33 +264,25 @@ function verifyVersion(kind: 'node' | 'codex', binary: string, expected: string,
   assert.ok(actual === expected, 'archived ' + kind + ' version mismatch');
 }
 
-type Segment = {
+type ToolDefinition = {
   type: string;
   name?: string;
   namespace?: string;
-  tools?: Segment[];
-  call_id?: string;
-  output?: unknown;
-  status?: string;
-  execution?: string;
+  tools?: unknown;
   parameters?: unknown;
 };
-type Body = { model?: string; tools?: Segment[]; input?: Segment[] };
 type Shape = 'tools' | 'additional_tools' | 'legacy';
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
 
 function missingHost(output: unknown): boolean {
   // The returned call output can be a text value or Responses input text parts.
   const parts: unknown[] = Array.isArray(output) ? output : [output];
   return parts.some((part) => {
     let message: unknown = part;
-    if (
-      part &&
-      typeof part === 'object' &&
-      'type' in part &&
-      ['text', 'input_text'].includes(String(part.type)) &&
-      'text' in part
-    )
-      message = part.text;
+    if (isRecord(part) && (part.type === 'text' || part.type === 'input_text')) message = part.text;
     return (
       typeof message === 'string' &&
       /host executable (?:was )?not found|code.?mode[ _-]host.{0,160}(?:not found|unavailable|missing|no such file|could not (?:find|locate))|(?:not found|unavailable|missing).{0,160}code.?mode[ _-]host/i.test(
@@ -305,22 +297,34 @@ const outputTypes = ['function_call_output', 'custom_tool_call_output', 'tool_se
 type ResponseMismatch = 'response-mismatch' | 'output-wrapper-mismatch';
 type ResponseFault =
   { stage: string; product: false } | { stage: string; product: true; reason: ResponseMismatch };
+type ExpectResponse = (condition: unknown, reason?: ResponseMismatch) => asserts condition;
 
-function flattenTool(tool: Segment): Segment[] {
-  return tool.type === 'namespace'
-    ? (tool.tools ?? []).map((entry) => ({ ...entry, namespace: tool.name }))
-    : [tool];
+function isToolDefinition(tool: unknown): tool is ToolDefinition {
+  return (
+    isRecord(tool) &&
+    typeof tool.type === 'string' &&
+    (typeof tool.name === 'string' ||
+      (tool.name === undefined && !['function', 'custom', 'namespace'].includes(tool.type))) &&
+    (tool.namespace === undefined || typeof tool.namespace === 'string')
+  );
 }
 
-function inventory(body: Body) {
-  const top = (body.tools ?? []).flatMap(flattenTool);
-  const added = (body.input ?? [])
-    .filter((item) => item.type === 'additional_tools')
-    .flatMap((item) => (item.tools ?? []).flatMap(flattenTool));
-  return { top, added, all: [...top, ...added] };
+function flattenTools(
+  tools: unknown,
+  expectResponse: ExpectResponse,
+  namespace?: string,
+): ToolDefinition[] {
+  expectResponse(Array.isArray(tools) && tools.every(isToolDefinition));
+  return tools.flatMap((tool) => {
+    if (tool.type === 'namespace') {
+      expectResponse(namespace === undefined && typeof tool.name === 'string');
+      return flattenTools(tool.tools, expectResponse, tool.name);
+    }
+    return namespace === undefined ? [tool] : [{ ...tool, namespace }];
+  });
 }
 
-function foliomeName(tool: Segment) {
+function foliomeName(tool: ToolDefinition) {
   if (tool.type !== 'function') return;
   if (['mcp__foliome', 'foliome'].includes(tool.namespace ?? '')) return tool.name;
   if (tool.namespace === undefined && tool.name?.startsWith('mcp__foliome__'))
@@ -328,18 +332,24 @@ function foliomeName(tool: Segment) {
 }
 
 function strings(value: unknown): string[] {
-  if (typeof value === 'string') {
-    if (/^\s*[\[{]/.test(value)) {
-      try {
-        return [value, ...strings(JSON.parse(value))];
-      } catch {
-        /* ordinary text */
+  const pending = [value];
+  const found: string[] = [];
+  while (pending.length) {
+    const next = pending.pop();
+    if (typeof next === 'string') {
+      found.push(next);
+      if (/^\s*[\[{]/.test(next)) {
+        try {
+          pending.push(JSON.parse(next));
+        } catch {
+          /* ordinary text */
+        }
       }
+    } else if (next && typeof next === 'object') {
+      for (const child of Object.values(next)) pending.push(child);
     }
-    return [value];
   }
-  if (value && typeof value === 'object') return Object.values(value).flatMap(strings);
-  return [];
+  return found;
 }
 
 function responses(shape: Shape, observed: Wire[], diagnostic?: (message: string) => void) {
@@ -351,7 +361,7 @@ function responses(shape: Shape, observed: Wire[], diagnostic?: (message: string
   let fault: ResponseFault | undefined;
   let searchReceipts = 0;
   let requests = 0;
-  const catalog = new Map<string, Segment>();
+  const catalog = new Map<string, ToolDefinition>();
   const server = createServer(async (req, res) => {
     let stage = 'local Responses request shape';
     function expectResponse(
@@ -372,20 +382,35 @@ function responses(shape: Shape, observed: Wire[], diagnostic?: (message: string
         raw += chunk.toString();
         expectResponse(raw.length <= 8 * 1024 * 1024);
       }
-      let body: Body;
+      let body: unknown;
       try {
-        body = JSON.parse(raw) as Body;
+        body = JSON.parse(raw);
         noRaw(body);
       } catch (error) {
-        expectResponse(!(error instanceof SyntaxError || error instanceof assert.AssertionError));
+        expectResponse(
+          !(
+            error instanceof SyntaxError ||
+            error instanceof RangeError ||
+            error instanceof assert.AssertionError
+          ),
+        );
         throw error;
       }
       expectResponse(
-        typeof body?.model === 'string' && body.model.length > 0 && Array.isArray(body.input),
+        isRecord(body) &&
+          typeof body.model === 'string' &&
+          body.model.length > 0 &&
+          Array.isArray(body.input) &&
+          body.input.every(isRecord),
       );
       requests++;
       expectResponse(requests <= 9);
-      const { all, top, added } = inventory(body);
+      stage = 'HTTP tool definitions';
+      const top = body.tools === undefined ? [] : flattenTools(body.tools, expectResponse);
+      const added = body.input
+        .filter((item) => item.type === 'additional_tools')
+        .flatMap((item) => flattenTools(item.tools, expectResponse));
+      const all = [...top, ...added];
       if (shape !== 'legacy') {
         stage = 'model and direct Foliome inventory on the expected Responses shape';
         expectResponse(body.model === expectedDefaultModel);
@@ -410,7 +435,10 @@ function responses(shape: Shape, observed: Wire[], diagnostic?: (message: string
             ? 'custom_tool_call_output'
             : 'function_call_output';
         const outputs = body.input.filter(
-          (item) => item.call_id === selected?.id && outputTypes.includes(item.type),
+          (item) =>
+            item.call_id === selected?.id &&
+            typeof item.type === 'string' &&
+            outputTypes.includes(item.type),
         );
         const [output] = outputs;
         stage = 'linked HTTP output for prior call';
@@ -425,22 +453,13 @@ function responses(shape: Shape, observed: Wire[], diagnostic?: (message: string
           expectResponse(legacyFailure);
         } else if (selected.search) {
           stage = 'matching HTTP tool search result for prior call';
-          expectResponse(
-            output.status === 'completed' &&
-              output.execution === 'client' &&
-              Array.isArray(output.tools),
-          );
+          expectResponse(output.status === 'completed' && output.execution === 'client');
           const searched = selected.search;
-          const matches = output.tools
-            .flatMap(flattenTool)
-            .filter((tool) => foliomeName(tool) === searched);
-          const [match] = matches;
-          expectResponse(
-            matches.length === 1 &&
-              match.parameters &&
-              typeof match.parameters === 'object' &&
-              !Array.isArray(match.parameters),
+          const matches = flattenTools(output.tools, expectResponse).filter(
+            (tool) => foliomeName(tool) === searched,
           );
+          const [match] = matches;
+          expectResponse(matches.length === 1 && isRecord(match.parameters));
           catalog.set(searched, match);
           searchReceipts++;
         } else if (selected.name) {
@@ -453,9 +472,19 @@ function responses(shape: Shape, observed: Wire[], diagnostic?: (message: string
           );
           expectResponse(correlated.length === 1);
           const wire = correlated[0];
-          expectResponse(wire.reply?.id !== undefined && wire.reply.id === wire.request.id);
+          stage = 'reference MCP reply and identifier';
+          const reply = wire.reply;
+          const id = reply?.id;
+          assert.ok(
+            reply &&
+              (typeof id === 'string' ||
+                (typeof id === 'number' && Number.isSafeInteger(id) && id >= 0)),
+            'BLOCKED: ' + stage,
+          );
+          stage = 'HTTP call identifier tied to MCP request and reply';
+          expectResponse(id === wire.request.id);
           stage = 'successful MCP response before receipt';
-          const parts = content(wire.reply, stage);
+          const parts = content(reply, stage);
           stage = 'provider received protected MCP content';
           const received = strings(output?.output);
           expectResponse(

@@ -2,7 +2,7 @@ const assert: typeof import('node:assert/strict') = require('node:assert/strict'
 const { test }: typeof import('node:test') = require('node:test');
 const { spawn }: typeof import('node:child_process') = require('node:child_process');
 const { once }: typeof import('node:events') = require('node:events');
-const { Readable }: typeof import('node:stream') = require('node:stream');
+const { Duplex }: typeof import('node:stream') = require('node:stream');
 const {
   archiveResponses,
   nativeInputs,
@@ -191,26 +191,46 @@ test('reproduces the original hostless code mode failure', matrix, async (t) => 
   );
 });
 
+async function fixtureHttp(fixture: ReturnType<typeof archiveResponses>, body: string) {
+  // Exercise the HTTP parser and response writer over an in-memory connection.
+  const chunks: Buffer[] = [];
+  const socket = Object.assign(
+    new Duplex({
+      read() {},
+      write(chunk: Buffer, _encoding, done) {
+        chunks.push(chunk);
+        done();
+      },
+    }),
+    {
+      destroySoon(this: import('node:stream').Duplex) {
+        this.end(() => this.destroy());
+      },
+    },
+  );
+  const closed = once(socket, 'close');
+  assert.ok(fixture.server.emit('connection', socket));
+  socket.push(
+    'POST /responses HTTP/1.1\r\nHost: fixture.invalid\r\nConnection: close\r\n' +
+      `Content-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`,
+  );
+  try {
+    await bounded(closed, 'in-memory HTTP response');
+  } finally {
+    socket.destroy();
+  }
+  const reply = Buffer.concat(chunks).toString();
+  const status = /^HTTP\/1\.1 (\d{3}) /.exec(reply);
+  assert.ok(status, 'expected an HTTP response');
+  return { status: Number(status[1]), reply };
+}
+
 function fixtureRequest(
   fixture: ReturnType<typeof archiveResponses>,
-  tools: object[],
-  input: object[],
+  tools: unknown,
+  input: unknown,
 ) {
-  return new Promise<{ status: number; reply: string }>((resolve) => {
-    const body = JSON.stringify({ model: 'gpt-6.1-sol', tools, input });
-    const req = Object.assign(Readable.from([body]), { method: 'POST', url: '/responses' });
-    let status: number;
-    const res = {
-      writeHead(code: number) {
-        status = code;
-        return this;
-      },
-      end(reply = '') {
-        resolve({ status, reply });
-      },
-    };
-    assert.ok(fixture.server.emit('request', req, res));
-  });
+  return fixtureHttp(fixture, JSON.stringify({ model: 'gpt-6.1-sol', tools, input }));
 }
 
 test('requires the direct Responses output wrapper even with matching MCP content', async (t) => {
@@ -232,6 +252,11 @@ test('requires the direct Responses output wrapper even with matching MCP conten
   }));
   for (const [label, type, output, stage, diagnostic] of [
     ['valid', 'function_call_output', content],
+    [
+      'valid content parts',
+      'function_call_output',
+      [null, { type: 'input_text', text: JSON.stringify({ value: content }) }],
+    ],
     [
       'custom wrapper',
       'custom_tool_call_output',
@@ -276,30 +301,73 @@ test('requires the direct Responses output wrapper even with matching MCP conten
       }
     });
   }
-  await t.test('missing reference content is a fixture failure', async () => {
-    const diagnostics: string[] = [];
-    const wireWithoutContent = wire.map(({ request }) => ({
-      request,
-      reply: { jsonrpc: '2.0', id: request.id },
-    }));
-    const fixture = archiveResponses('tools', wireWithoutContent, (message) =>
-      diagnostics.push(message),
-    );
-    assert.equal((await fixtureRequest(fixture, tools, [])).status, 200);
-    assert.equal(
-      (
-        await fixtureRequest(fixture, tools, [
-          { type: 'function_call_output', call_id: 'fixture_call_1', output: content },
-        ])
-      ).status,
-      500,
-    );
-    assert.equal(fixture.verdict().fault?.product, false);
-    await assert.rejects(fixture.checkExit(Promise.resolve(0)), {
-      message: /^BLOCKED:/,
+  const completeReply = wire[0].reply!;
+  for (const [label, reply, stage] of [
+    [
+      'missing reference content',
+      { jsonrpc: '2.0', id: 1 },
+      'successful MCP response before receipt',
+    ],
+    ['missing reference reply', undefined, 'reference MCP reply and identifier'],
+    [
+      'missing reference ID',
+      { ...completeReply, id: undefined },
+      'reference MCP reply and identifier',
+    ],
+    ...[
+      ['null', null],
+      ['array', []],
+      ['boolean', true],
+      ['object', {}],
+      ['fraction', 1.5],
+    ].map(
+      ([kind, id]) =>
+        [
+          `unusable reference ID (${kind})`,
+          { ...completeReply, id },
+          'reference MCP reply and identifier',
+        ] as const,
+    ),
+    ['mismatched usable numeric reference ID', { ...completeReply, id: 2 }],
+    ['mismatched usable string reference ID', { ...completeReply, id: 'other' }],
+    ['mismatched empty string reference ID', { ...completeReply, id: '' }],
+  ] as const) {
+    await t.test(label, async () => {
+      const diagnostics: string[] = [];
+      // The reference trace can omit the reply or carry a malformed runtime ID.
+      const fixtureWire = [{ request: wire[0].request, reply: reply as ToolReply | undefined }];
+      const fixture = archiveResponses('tools', fixtureWire, (message) =>
+        diagnostics.push(message),
+      );
+      assert.equal((await fixtureRequest(fixture, tools, [])).status, 200);
+      const returned = await fixtureRequest(fixture, tools, [
+        { type: 'function_call_output', call_id: 'fixture_call_1', output: content },
+      ]);
+      assert.equal(returned.status, 500);
+      assert.equal(fixture.receipts.length, 0);
+      assert.equal(fixture.verdict().searchReceipts, 0);
+      if (stage) {
+        assert.deepEqual(fixture.verdict().fault, { stage, product: false });
+        await assert.rejects(fixture.checkExit(Promise.resolve(0)), {
+          message: 'BLOCKED: ' + stage,
+        });
+        await assert.rejects(fixture.checkExit(Promise.resolve(null)), {
+          message: 'BLOCKED: archived CLI was interrupted',
+        });
+        await assert.rejects(fixture.checkExit(Promise.reject(Error('late cleanup'))), {
+          message: 'late cleanup',
+        });
+        assert.deepEqual(diagnostics, []);
+      } else {
+        assert.equal(fixture.verdict().fault?.product, true);
+        await preservesResponseMismatch(
+          fixture,
+          'HTTP call identifier tied to MCP request and reply',
+        );
+        assert.deepEqual(diagnostics, ['checkpoint=archive-cli-response-mismatch']);
+      }
     });
-    assert.deepEqual(diagnostics, []);
-  });
+  }
 });
 
 async function preservesResponseMismatch(
@@ -325,6 +393,19 @@ test('requires a linked tool search result containing the requested Foliome func
   for (const [label, result, stage] of [
     ['valid', { tools: [namespace] }],
     ['empty tools', { tools: [] }, searchStage],
+    ['null tool member', { tools: [null] }, searchStage],
+    ['null namespace member', { tools: [{ ...namespace, tools: [null] }] }, searchStage],
+    ['object namespace list', { tools: [{ ...namespace, tools: {} }] }, searchStage],
+    ['null namespace list', { tools: [{ ...namespace, tools: null }] }, searchStage],
+    ['string search list', { tools: 'invalid' }, searchStage],
+    ['number tool name', { tools: [{ ...tool, name: 7 }] }, searchStage],
+    ['number namespace name', { tools: [{ ...namespace, name: 7 }] }, searchStage],
+    ['array tool namespace', { tools: [{ ...tool, namespace: [] }] }, searchStage],
+    [
+      'array search parameters',
+      { tools: [{ ...namespace, tools: [{ ...tool, parameters: [] }] }] },
+      searchStage,
+    ],
     [
       'wrong function',
       { tools: [{ ...namespace, tools: [{ ...tool, name: 'snapshot' }] }] },
@@ -366,6 +447,121 @@ test('requires a linked tool search result containing the requested Foliome func
         await assert.rejects(fixture.checkExit(Promise.reject(Error('late cleanup'))), {
           message: 'late cleanup',
         });
+        assert.deepEqual(diagnostics, []);
+      } else {
+        assert.equal(fixture.verdict().fault?.product, true);
+        await preservesResponseMismatch(fixture, stage);
+        assert.deepEqual(diagnostics, ['checkpoint=archive-cli-response-mismatch']);
+      }
+    });
+  }
+});
+
+test('validates the HTTP envelope and declared tool inventories', async (t) => {
+  const shapeStage = 'local Responses request shape';
+  const inventoryStage = 'HTTP tool definitions';
+  const lookup = { type: 'tool_search' };
+  const message = { role: 'user', content: 'Synthetic request' };
+  const tool = { type: 'function', name: 'another_tool' };
+  const body = { model: 'gpt-6.1-sol', tools: [lookup], input: [message] };
+  for (const [label, raw, stage] of [
+    ['valid top-level list and untyped message', JSON.stringify(body)],
+    [
+      'valid additional tools and omitted top-level list',
+      JSON.stringify({
+        ...body,
+        tools: undefined,
+        input: [
+          message,
+          { type: 'additional_tools', tools: [lookup, { ...tool, parameters: null }] },
+        ],
+      }),
+    ],
+    ['invalid JSON', '{', shapeStage],
+    ['null envelope', 'null', shapeStage],
+    ['array envelope', '[]', shapeStage],
+    ['null model', JSON.stringify({ ...body, model: null }), shapeStage],
+    ['number input', JSON.stringify({ ...body, input: 7 }), shapeStage],
+    ['null input', JSON.stringify({ ...body, input: null }), shapeStage],
+    ['null input member', JSON.stringify({ ...body, input: [null] }), shapeStage],
+    ['array input member', JSON.stringify({ ...body, input: [[]] }), shapeStage],
+    ['string input member', JSON.stringify({ ...body, input: ['invalid'] }), shapeStage],
+    ['null top-level list', JSON.stringify({ ...body, tools: null }), inventoryStage],
+    ['string top-level list', JSON.stringify({ ...body, tools: 'invalid' }), inventoryStage],
+    ['null top-level member', JSON.stringify({ ...body, tools: [null] }), inventoryStage],
+    ['array top-level member', JSON.stringify({ ...body, tools: [[]] }), inventoryStage],
+    ['number top-level member', JSON.stringify({ ...body, tools: [7] }), inventoryStage],
+    [
+      'null tool kind',
+      JSON.stringify({ ...body, tools: [{ ...tool, type: null }] }),
+      inventoryStage,
+    ],
+    [
+      'number function name',
+      JSON.stringify({ ...body, tools: [{ ...tool, name: 7 }] }),
+      inventoryStage,
+    ],
+    [
+      'null function namespace',
+      JSON.stringify({ ...body, tools: [{ ...tool, namespace: null }] }),
+      inventoryStage,
+    ],
+    [
+      'object additional list',
+      JSON.stringify({ ...body, input: [{ type: 'additional_tools', tools: {} }] }),
+      inventoryStage,
+    ],
+    [
+      'null additional member',
+      JSON.stringify({ ...body, input: [{ type: 'additional_tools', tools: [null] }] }),
+      inventoryStage,
+    ],
+  ] as const) {
+    await t.test(label, async () => {
+      const diagnostics: string[] = [];
+      const fixture = archiveResponses('tools', [], (message) => diagnostics.push(message));
+      const returned = await fixtureHttp(fixture, raw);
+      assert.equal(returned.status, stage ? 500 : 200);
+      assert.equal(fixture.receipts.length, 0);
+      assert.equal(fixture.verdict().searchReceipts, 0);
+      if (stage) {
+        assert.equal(fixture.verdict().fault?.product, true);
+        await preservesResponseMismatch(fixture, stage);
+        assert.deepEqual(diagnostics, ['checkpoint=archive-cli-response-mismatch']);
+      } else {
+        assert.match(returned.reply, /"type":"tool_search_call"/);
+        assert.equal(fixture.verdict().fault, undefined);
+        assert.equal(await fixture.checkExit(Promise.resolve(0)), 0);
+        assert.deepEqual(diagnostics, []);
+      }
+    });
+  }
+});
+
+test('requires a textual legacy host failure', async (t) => {
+  const stage = 'Code Mode host failure returned to provider';
+  const message = 'Host executable was not found';
+  const tools = [{ type: 'custom', name: 'exec' }];
+  for (const [label, output, valid] of [
+    ['text', message, true],
+    ['typed part', [{ type: 'input_text', text: message }], true],
+    ['object part type', [{ type: { toString: null }, text: message }], false],
+    ['array part type', [{ type: ['text'], text: message }], false],
+  ] as const) {
+    await t.test(label, async () => {
+      const diagnostics: string[] = [];
+      const fixture = archiveResponses('legacy', [], (value) => diagnostics.push(value));
+      assert.equal((await fixtureRequest(fixture, tools, [])).status, 200);
+      const returned = await fixtureRequest(fixture, tools, [
+        { type: 'custom_tool_call_output', call_id: 'fixture_call_1', output },
+      ]);
+      assert.equal(returned.status, valid ? 200 : 500);
+      assert.equal(fixture.receipts.length, 0);
+      assert.equal(fixture.verdict().searchReceipts, 0);
+      assert.equal(fixture.verdict().legacyFailure, valid);
+      if (valid) {
+        assert.equal(fixture.verdict().fault, undefined);
+        assert.equal(await fixture.checkExit(Promise.resolve(0)), 0);
         assert.deepEqual(diagnostics, []);
       } else {
         assert.equal(fixture.verdict().fault?.product, true);
