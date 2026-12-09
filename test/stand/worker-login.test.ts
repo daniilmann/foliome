@@ -6,6 +6,7 @@ const { createServer }: typeof import('node:net') = require('node:net');
 const { once }: typeof import('node:events') = require('node:events');
 const {
   setImmediate: nextTurn,
+  setTimeout: delay,
 }: typeof import('node:timers/promises') = require('node:timers/promises');
 const {
   bounded,
@@ -91,12 +92,24 @@ test('allows only the agreed https redirects and the current document', matrix, 
     );
   });
 
-  for (const transition of ['response-callback', 'page-timer', 'same-document'] as const) {
-    await t.test(`approved fetch return: ${transition}`, timeout, async (t) => {
+  for (const transition of [
+    'response-callback',
+    'page-timer',
+    'same-document',
+    'delegated submit',
+    'review pause',
+    'fragment',
+  ] as const) {
+    const reviewPause = transition === 'review pause';
+    const fragment = transition === 'fragment';
+    const branchTimeout = reviewPause ? { timeout: 55_000 } : timeout;
+    await t.test(`approved fetch return: ${transition}`, branchTimeout, async (t) => {
       const crossDocument = transition !== 'same-document';
       const origin = crossDocument ? loginOrigin : source;
       const entry = crossDocument ? '/login' : '/overview';
-      const heading = '<h1 id="overview">Account dashboard</h1>';
+      const heading =
+        '<h1 id="overview">Account dashboard</h1>' +
+        (fragment ? '<a href="#details">Account details</a><section id="details"></section>' : '');
       await workerStand(
         t,
         {
@@ -113,7 +126,8 @@ test('allows only the agreed https redirects and the current document', matrix, 
                       ? `location.assign(${JSON.stringify(source + '/account')})`
                       : `form.outerHTML = ${JSON.stringify(heading)}`
                   };
-                  form.addEventListener('submit', event => {
+                  ${transition === 'delegated submit' ? 'document' : 'form'}.addEventListener('submit', event => {
+                    if (event.target !== form) return;
                     event.preventDefault();
                     const exchange = fetch(form.action, { method: form.method });
                     ${
@@ -192,6 +206,31 @@ test('allows only the agreed https redirects and the current document', matrix, 
           refused(await client.call('current_task'), 'session-unavailable');
           assert.equal(fixture.launches.length, 0);
           assert.equal(savedSnapshots(fixture.paths.database).length, 0);
+          if (reviewPause) await delay(31_000);
+          if (fragment) {
+            const account = source + '/account';
+            const details = account + '#details';
+            const withinDocument = signal<void>();
+            cdp.on('Page.navigatedWithinDocument', (event) => {
+              if (
+                event.frameId === initial.id &&
+                event.url === details &&
+                event.navigationType === 'fragment'
+              )
+                withinDocument.resolve();
+            });
+            await page.getByRole('link', { name: 'Account details', exact: true }).click();
+            await bounded(
+              withinDocument.promise,
+              'Chrome observed the fragment in the committed frame',
+            );
+            const { frame } = (await cdp.send('Page.getFrameTree')).frameTree;
+            assert.equal(frame.id, initial.id);
+            assert.deepEqual(commits, [frame.loaderId]);
+            assert.equal(frame.url, account);
+            assert.equal(frame.urlFragment, '#details');
+          }
+          assert.equal(fixture.launches.length, 0);
           await fixture.confirm();
           await until(
             () => fixture.launches.length === 1,
@@ -207,6 +246,10 @@ test('allows only the agreed https redirects and the current document', matrix, 
             0,
           );
           assert.equal(fixture.launches.length, 1);
+          if (transition === 'delegated submit')
+            t.diagnostic('checkpoint=delegated-form-return-confirmed');
+          if (reviewPause) t.diagnostic('checkpoint=first-owner-confirmation-after-review-pause');
+          if (fragment) t.diagnostic('checkpoint=fragment-confirmed-on-committed-loader');
           await cdp.detach();
         },
       );

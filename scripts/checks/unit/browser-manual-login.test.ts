@@ -117,7 +117,11 @@ function sourceBrowser() {
   const timeOrigin = 1_800_000_000_000;
   let time = 0;
   const cdp = new EventEmitter();
-  let frame = { id: 'root', url: 'about:blank', loaderId: 'blank' };
+  let frame: { id: string; url: string; urlFragment?: string; loaderId: string } = {
+    id: 'root',
+    url: 'about:blank',
+    loaderId: 'blank',
+  };
   let contextId = 0;
   let script: Record<string, unknown> | undefined;
   let world: ReturnType<typeof createContext>;
@@ -127,8 +131,9 @@ function sourceBrowser() {
 
   function installWorld({ source, worldName }: Record<string, unknown>, fields: Input[]) {
     const id = ++contextId;
-    const location = new URL(frame.url);
-    const listeners = new Map<string, (event: object) => void>();
+    const location = new URL(frame.url + (frame.urlFragment ?? ''));
+    const captureListeners = new Map<string, Set<(event: object) => void>>();
+    const bubbleListeners = new Map<string, Set<(event: object) => void>>();
     const timers: (() => void)[] = [];
     const activation = { isActive: false };
     let scan = () => {};
@@ -160,10 +165,16 @@ function sourceBrowser() {
       },
       NodeFilter: { SHOW_ELEMENT: 1 },
       document,
-      addEventListener(type: string, handler: (event: object) => void) {
-        listeners.set(type, handler);
+      addEventListener(type: string, handler: (event: object) => void, capture = false) {
+        const listeners = capture ? captureListeners : bubbleListeners;
+        const handlers = listeners.get(type) ?? new Set<(event: object) => void>();
+        handlers.add(handler);
+        listeners.set(type, handlers);
       },
-      removeEventListener() {},
+      removeEventListener(type: string, handler: (event: object) => void, capture = false) {
+        const listeners = capture ? captureListeners : bubbleListeners;
+        listeners.get(type)?.delete(handler);
+      },
       MutationObserver: class {
         constructor(callback: () => void) {
           scan = callback;
@@ -212,14 +223,27 @@ function sourceBrowser() {
           composedPath: () => [target],
           ...init,
         });
-        listeners.get(type)?.(dispatched);
+        for (const listener of captureListeners.get(type) ?? []) listener(dispatched);
         time += 4;
+        dispatched.eventPhase = 2;
         if (type === 'submit' && target instanceof Form) {
           if (init.preventedByPage) dispatched.defaultPrevented = true;
           target.finishDispatch(dispatched);
         }
+        dispatched.eventPhase = 3;
+        if (type === 'submit' && init.preventedByAncestor) dispatched.defaultPrevented = true;
+        for (const listener of bubbleListeners.get(type) ?? []) listener(dispatched);
         dispatched.eventPhase = 0;
         return dispatched;
+      },
+      changeFragment(fragment: string) {
+        location.hash = fragment;
+        frame = { ...frame, urlFragment: location.hash };
+        cdp.emit('Page.navigatedWithinDocument', {
+          frameId: frame.id,
+          url: location.href,
+          navigationType: 'fragment',
+        });
       },
       navigate(sourceElement?: Form | Button, init: Record<string, unknown> = {}) {
         const controller = new AbortController();
@@ -271,7 +295,14 @@ function sourceBrowser() {
         case 'DOMSnapshot.captureSnapshot': {
           const empty = { index: [], value: [] };
           return {
-            strings: [frame.id, frame.url, '#document', 'HTML', 'visible', '1'],
+            strings: [
+              frame.id,
+              frame.url + (frame.urlFragment ?? ''),
+              '#document',
+              'HTML',
+              'visible',
+              '1',
+            ],
             documents: [
               {
                 frameId: 0,
@@ -319,7 +350,7 @@ function sourceBrowser() {
   const password = new Input('password');
   function commit(url: string, loaderId: string, fields: Input[] = []) {
     if (contextId) cdp.emit('Runtime.executionContextDestroyed', { executionContextId: contextId });
-    frame = { ...frame, url, loaderId };
+    frame = { id: frame.id, url, loaderId };
     cdp.emit('Page.frameNavigated', { frame });
     if (script) source = installWorld(script, fields);
   }
@@ -681,7 +712,9 @@ async function installedBrowser(t: import('node:test').TestContext, createKernel
   await (await kernel).openSource();
   return {
     ...browser,
-    source: browser.source,
+    get source() {
+      return browser.source;
+    },
     workerStarts: () => runProcess.mock.callCount(),
     async confirmationBody() {
       const page = await ownerRequest('GET', '/');
@@ -797,6 +830,8 @@ test('подтверждение владельца привязано к сог
 
   for (const stage of [
     'complete exchange',
+    'delegated submit',
+    'fragment on the returned document',
     'completion timestamp precedes response timestamp',
     'old-world binding after commit',
     'response marker delivered late',
@@ -833,7 +868,12 @@ test('подтверждение владельца привязано к сог
         dispatch('input', browser.password);
       }
       if (stage !== 'no trusted submit action') dispatch('click', button);
-      dispatch('submit', form, { submitter: button, preventedByPage: true, timeStamp: 0 });
+      dispatch('submit', form, {
+        submitter: button,
+        preventedByPage: stage !== 'delegated submit',
+        preventedByAncestor: stage === 'delegated submit',
+        timeStamp: 0,
+      });
       browser.fetchPost(stage === 'different address' ? returnUrl : submitUrl, 'exchange', {
         lag: stage === 'request after submit dispatch' ? 5 : -2,
         loader: stage === 'different loader' ? 'unrelated' : undefined,
@@ -871,10 +911,13 @@ test('подтверждение владельца привязано к сог
       if (stage === 'aborted return') returned.abort();
       if (stage === 'competing loader') browser.beginScriptReturn('competing');
       browser.commit(returnUrl, stage === 'competing loader' ? 'competing' : 'returned');
+      if (stage === 'fragment on the returned document') browser.source.changeFragment('#details');
       if (stage === 'old binding after document replacement')
         browser.commit(returnUrl, 'replacement');
       const opens = [
         'complete exchange',
+        'delegated submit',
+        'fragment on the returned document',
         'completion timestamp precedes response timestamp',
         'old-world binding after commit',
         'response marker delivered late',

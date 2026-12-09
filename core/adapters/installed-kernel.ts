@@ -663,6 +663,7 @@ async function createInstalled(options: Options) {
             submission?: FormRequest;
             submissionNumber?: number;
             committed: boolean;
+            committedUrl?: string;
             matching: boolean;
             deadline?: number;
             confirmed: boolean;
@@ -946,7 +947,7 @@ async function createInstalled(options: Options) {
               return;
             localCollector.finishLoginNavigation(loaderId);
             attempt.transferred = true;
-            if (!attempt.asyncReturn) clearDeadline();
+            clearDeadline();
             settleObservation(attempt, true);
             attempt.firstRequest = undefined;
             attempt.formRequest = undefined;
@@ -1194,6 +1195,7 @@ async function createInstalled(options: Options) {
               return;
             }
             attempt.committed = true;
+            attempt.committedUrl = address(frame.url);
             if (origin === url.origin && attempt.matching) {
               if (attempt.confirmed) transfer(attempt);
               else reconcile(attempt);
@@ -1213,7 +1215,13 @@ async function createInstalled(options: Options) {
           navigationCdp.on('Page.navigatedWithinDocument', (event) => {
             if (event.frameId !== frameId || !sourceCurrent()) return;
             clearExchange();
-            if (navigation?.exchange) rejectEvidence(navigation);
+            if (
+              navigation?.exchange &&
+              (!navigation.committed ||
+                navigation.loaderId !== currentLoader ||
+                navigation.committedUrl !== address(event.url))
+            )
+              rejectEvidence(navigation);
           });
           navigationCdp.on('Page.frameDetached', (event) => {
             if (event.frameId !== frameId || !sourceCurrent()) return;
@@ -1321,12 +1329,7 @@ async function createInstalled(options: Options) {
                 });
                 if (!matched) return 'login-pending';
               }
-              if (
-                !sourceCurrent() ||
-                navigation !== attempt ||
-                !attempt.matching ||
-                (attempt.asyncReturn && performance.now() >= attempt.deadline!)
-              )
+              if (!sourceCurrent() || navigation !== attempt || !attempt.matching)
                 return 'login-pending';
               expectedLoader = attempt.loaderId;
             }
@@ -1337,8 +1340,7 @@ async function createInstalled(options: Options) {
                 (expectedLoader !== undefined &&
                   (currentLoader !== expectedLoader ||
                     navigation !== attempt ||
-                    !attempt?.matching ||
-                    (attempt.asyncReturn && performance.now() >= attempt.deadline!)))
+                    !attempt?.matching))
               )
                 throw new Error('session-unavailable');
             };
@@ -1353,7 +1355,7 @@ async function createInstalled(options: Options) {
                   if (
                     frame?.id !== document.frameId ||
                     frame.loaderId !== document.loaderId ||
-                    frame.url !== document.url ||
+                    frame.url + (frame.urlFragment ?? '') !== document.url ||
                     httpsRequestOrigin(frame.url) !== url.origin
                   ) {
                     policyMismatch = true;

@@ -763,14 +763,16 @@ function observationScript(origin: string, loginOrigin?: string): string {
       if (fields.length === 0) return;
       candidate.dispatchStart = now();
       const end = event => {
-        if (submission !== candidate || event !== submit || !event.defaultPrevented) return;
+        if (event !== submit) return;
+        window.removeEventListener('submit', end);
+        if (submission !== candidate || !event.defaultPrevented) return;
         const destination = formDestination(form, event.submitter);
         if (destination?.url !== url || destination.method !== method) return;
         candidate.dispatchEnd = now();
         for (const field of fields) asyncEdited.delete(field);
       };
-      form.addEventListener('submit', end, { once: true });
-      setTimeout(() => form.removeEventListener('submit', end), 0);
+      window.addEventListener('submit', end);
+      setTimeout(() => window.removeEventListener('submit', end), 0);
     }
     function observeNavigation(event) {
       if (stopped || !valid || !event.isTrusted || window !== top || !submission) return;
@@ -1683,9 +1685,10 @@ function tree(value: unknown, includeLoader = false): FrameTree {
     (value.childFrames !== undefined && !Array.isArray(value.childFrames))
   )
     throw new Error('internal');
-  const { id, url, loaderId } = value.frame;
+  const { id, url, urlFragment, loaderId } = value.frame;
+  const fullUrl = url + (typeof urlFragment === 'string' ? urlFragment : '');
   return {
-    frame: { id, url, ...(includeLoader && typeof loaderId === 'string' && { loaderId }) },
+    frame: { id, url: fullUrl, ...(includeLoader && typeof loaderId === 'string' && { loaderId }) },
     childFrames: (value.childFrames ?? []).map((child) => tree(child, includeLoader)),
   };
 }

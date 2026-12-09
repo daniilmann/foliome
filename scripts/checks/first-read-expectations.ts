@@ -13,6 +13,9 @@ const phases = ['before', 'after'];
 const installationCases = new Set(Array.from({ length: 11 }, (_, i) => '5.' + (i + 6)));
 const checkpoint = (value: string): Event => ({ kind: 'checkpoint', value });
 const verified = checkpoint('verified-installation-fixture');
+const completedAsyncReturn = checkpoint(
+  'approved-async-post-finished-and-return-before-confirmation',
+);
 const denied = (family: 'local' | 'source', tools: string[]) =>
   tools.map((tool) => checkpoint(`closed-${family}-effect tool=${tool}`));
 const branch = (names: string[], events: Event[] = []): Subcase[] =>
@@ -168,7 +171,19 @@ const subcases: Record<string, Subcase[]> = {
   '6.9': [
     ...branch(
       ['approved fetch return: response-callback', 'approved fetch return: page-timer'],
-      [checkpoint('approved-async-post-finished-and-return-before-confirmation')],
+      [completedAsyncReturn],
+    ),
+    ...branch(
+      ['approved fetch return: delegated submit'],
+      [completedAsyncReturn, checkpoint('delegated-form-return-confirmed')],
+    ),
+    ...branch(
+      ['approved fetch return: review pause'],
+      [completedAsyncReturn, checkpoint('first-owner-confirmation-after-review-pause')],
+    ),
+    ...branch(
+      ['approved fetch return: fragment'],
+      [completedAsyncReturn, checkpoint('fragment-confirmed-on-committed-loader')],
     ),
     ...branch([
       'approved redirect and return via current document',
