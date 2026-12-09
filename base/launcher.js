@@ -589,6 +589,7 @@ async function releaseProof(paths, updates, sha, authority, files) {
         (key) => Number.isSafeInteger(proof.workflow[key]) && proof.workflow[key] > 0,
       ) ||
       proof.workflow.id !== authority.initialWorkflow.id ||
+      (proof.initialSha !== undefined && proof.initialSha !== authority.initialSha) ||
       (sha === authority.initialSha &&
         (proof.checks !== 'pinned' ||
           proof.workflow.runId !== authority.initialWorkflow.runId ||
@@ -609,6 +610,7 @@ async function releaseProof(paths, updates, sha, authority, files) {
   const initial = {
     checks: 'pinned',
     workflow: authority.initialWorkflow,
+    initialSha: authority.initialSha,
     runtime: await installedRuntime(authority),
     receipt: receiptDigest(files),
   };
@@ -628,7 +630,12 @@ async function savedCurrentMetadata(paths, updates, { current: sha, previous }, 
   if (
     saved.manifest.schema !== 'foliome-release/1' ||
     (previous && proof.previous !== undefined && proof.previous !== previous) ||
-    (authority.sha === sha && authority.version !== saved.manifest.version)
+    (authority.sha === sha &&
+      (authority.version !== saved.manifest.version ||
+        (authority.transition &&
+          ['id', 'runId', 'attempt'].some(
+            (key) => proof.workflow[key] !== authority.transition.workflow[key],
+          ))))
   )
     throw Error('receipt');
   return saved;
@@ -707,10 +714,24 @@ async function stageOwnerRelease(
       stage.tree.some(({ path }) => /^(system|executor)\//i.test(path))
     )
       throw Error('incompatible');
-    const candidate = { stage, manifest, runtime: stage.runtime, kind: 'update' };
+    const candidate = {
+      stage,
+      manifest,
+      runtime: {
+        ...stage.runtime,
+        planner: stage.tree.find(({ path }) => path === 'base/system-install-layout.js')?.sha256,
+      },
+      kind: 'update',
+      selection: { ...paths.state, fromVersion: activeVersion },
+    };
     const password = networkRecovery
       ? await verifyNetworkRecoveryCandidate(candidate, authority)
       : await needsRoot(candidate, authority);
+    if (password && !networkRecovery) {
+      const { requireBootEvidence, requireInstalledWorker } = require('./install-platform.js');
+      await requireBootEvidence(authority);
+      await requireInstalledWorker(authority);
+    }
     const target = path.join(scratch, 'materialized');
     await fs.mkdir(target, { mode: 0o700 });
     const materialized = await materializeRelease({
@@ -738,16 +759,27 @@ async function stageOwnerRelease(
       { sha: stage.sha, ...paths, app: path.dirname(paths.releases) },
       await ownerPayload(materialized),
     );
-    const planner = stage.tree.find(({ path }) => path === 'base/system-install-layout.js').sha256;
     const metadata = await trustedMetadata(paths, stage.sha);
     const proof = {
       checks: stage.checks,
       workflow: stage.workflow,
-      runtime: { ...stage.runtime, planner },
+      initialSha: authority.initialSha,
+      runtime: candidate.runtime,
       receipt: receiptDigest(metadata.files),
       previous: paths.state.current,
     };
-    await atomicRecord(path.join(updates, stage.sha + '.json'), proof);
+    const proofFile = path.join(updates, stage.sha + '.json');
+    const prior = await readRecord(proofFile, paths.uid);
+    if (prior) {
+      const saved = await releaseProof(paths, updates, stage.sha, authority, metadata.files);
+      if (
+        saved.previous !== proof.previous ||
+        saved.checks !== proof.checks ||
+        ['id', 'runId', 'attempt'].some((key) => saved.workflow[key] !== proof.workflow[key]) ||
+        Object.keys(proof.runtime).some((key) => saved.runtime[key] !== proof.runtime[key])
+      )
+        throw Error('receipt');
+    } else await atomicRecord(proofFile, proof);
     return { password, proof, tree: stage.tree, ...metadata };
   } finally {
     await fs.rm(scratch, { recursive: true, force: true });
@@ -789,18 +821,25 @@ async function ownOffer(paths, updates, authority, active, kind, rejected) {
       const tree = [
         {
           path: 'base/system-install-layout.js',
+          mode: '100644',
           sha256: metadata.files['base/system-install-layout.js'],
         },
       ];
       const password = await needsRoot(
         {
-          stage: { tree },
+          stage: { tree, sha: selection.commit, checks: proof.checks, workflow: proof.workflow },
           manifest: metadata.manifest,
           kind,
           runtime: proof.runtime,
+          selection: { ...paths.state, fromVersion: active.manifest.version },
         },
         authority,
       );
+      if (password) {
+        const { requireBootEvidence, requireInstalledWorker } = require('./install-platform.js');
+        await requireBootEvidence(authority);
+        await requireInstalledWorker(authority);
+      }
       target = { ...metadata, proof, password, tree };
     }
   } catch (error) {
@@ -835,7 +874,7 @@ async function ownOffer(paths, updates, authority, active, kind, rejected) {
   };
 }
 
-async function askAdministrator(sha) {
+async function askAdministrator(sha, run = promisify(execFile)) {
   if (!shaPattern.test(sha)) throw Error('boundary-state');
   const command =
     '/usr/bin/env -i "' +
@@ -850,7 +889,7 @@ async function askAdministrator(sha) {
     ' with administrator privileges\nreturn "ok"\non error messageText number errorNumber\n' +
     'if errorNumber = -128 then return "admin-canceled"\n' +
     'if errorNumber = -1712 then return "admin-timeout"\nreturn messageText\nend try\nend timeout';
-  const result = await promisify(execFile)('/usr/bin/osascript', ['-e', script], {
+  const result = await run('/usr/bin/osascript', ['-e', script], {
     cwd: '/',
     env: {},
     maxBuffer: 4096,
@@ -980,15 +1019,26 @@ async function validateOwnerOffer(paths, updates, offer, authority) {
     JSON.stringify(now) !== JSON.stringify(authority) ||
     (await needsRoot(
       {
-        stage: { tree: offer.tree },
+        stage: {
+          tree: offer.tree,
+          sha: handoff.sha,
+          workflow: handoff.workflow,
+          checks: offer.card?.checks,
+        },
         manifest: offer.manifest,
         runtime: offer.runtime,
         kind: handoff.kind,
+        selection: handoff,
       },
       now,
     )) !== handoff.password
   )
     throw Error('boundary-state');
+  if (handoff.password) {
+    const { requireBootEvidence, requireInstalledWorker } = require('./install-platform.js');
+    await requireBootEvidence(now);
+    await requireInstalledWorker(now);
+  }
   return now;
 }
 
@@ -1377,10 +1427,12 @@ async function recoverApprovedRelease({ from, sha, version, readArchive, checkBo
 }
 
 module.exports = {
+  askAdministrator,
   recoverApprovedRelease,
   launchAcceptedRelease,
   preflightAcceptedRelease,
   preflightSelection,
+  releaseProof,
   savedCurrentMetadata,
   verifyInventory,
 };

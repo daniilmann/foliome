@@ -141,5 +141,42 @@ function commitActivation(db, selected, target) {
   }
 }
 
+function activationCommitted(state, selection) {
+  return (
+    state?.current === selection.sha &&
+    state.previous === (selection.kind === 'update' ? selection.current : null)
+  );
+}
+
+/**
+ * The port supplies the migration and its marker in the same SQLite database.
+ * The active selection is already durable when this transaction starts.
+ * @param {import('node:sqlite').DatabaseSync} db
+ * @param {{kind: 'update' | 'previous', current: string, previous: string | null, sha: string}} selection
+ * @param {{
+ *   applied(db: import('node:sqlite').DatabaseSync, selection: object): boolean,
+ *   apply(db: import('node:sqlite').DatabaseSync, selection: object): void,
+ *   mark(db: import('node:sqlite').DatabaseSync, selection: object): void
+ * } | undefined} migration
+ */
+function finishActivationMigration(db, selection, migration) {
+  if (selection.kind !== 'update' || !migration) return;
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    if (!activationCommitted(marker(db), selection)) throw Error('state');
+    if (!migration.applied(db, selection)) {
+      migration.apply(db, selection);
+      migration.mark(db, selection);
+      if (!migration.applied(db, selection)) throw Error('state');
+    }
+    db.exec('COMMIT');
+  } catch (error) {
+    if (db.isTransaction) db.exec('ROLLBACK');
+    throw error;
+  }
+}
+
+module.exports.activationCommitted = activationCommitted;
 module.exports.sameSelection = sameSelection;
 module.exports.commitActivation = commitActivation;
+module.exports.finishActivationMigration = finishActivationMigration;

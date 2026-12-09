@@ -309,16 +309,35 @@ async function installedCodexDigest(sha, expected) {
   return digest;
 }
 
+/** @param {{workerDigest?: string, runtime?: {planner: string}}} authority
+ * @param {string} [planner] */
+async function requireInstalledWorker(authority, planner) {
+  if (!authority.workerDigest) return;
+  const actualPlanner =
+    planner ??
+    (await protectedDigest(path.join(base, 'system-install-layout.js'), 0o644, 8 * 1024 * 1024));
+  if (
+    actualPlanner !== authority.runtime?.planner ||
+    (await protectedDigest(path.join(root, 'executor/root/launch'), 0o755, 65536)) !==
+      authority.workerDigest
+  )
+    throw Error('boundary-base');
+}
+
 /**
  * @param {unknown} value
- * @param {{sha: string, pfDigest: string, executorUid: number, executorGuid: string}} authority
+ * @param {{sha: string, pfDigest: string, executorUid: number, executorGuid: string, workerDigest?: string, runtime?: {planner: string}}} authority
  * @param {string} bootId
  */
 function matchesBootEvidence(value, authority, bootId) {
   if (!value || typeof value !== 'object') return false;
   const evidence = /** @type {Record<string, unknown>} */ (value);
   return (
-    Object.keys(evidence).length === 6 &&
+    Object.keys(evidence).length === (authority.workerDigest ? 8 : 6) &&
+    (authority.workerDigest
+      ? evidence.workerDigest === authority.workerDigest &&
+        evidence.planner === authority.runtime?.planner
+      : !Object.hasOwn(evidence, 'workerDigest') && !Object.hasOwn(evidence, 'planner')) &&
     /^[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}$/.test(bootId) &&
     evidence.bootId === bootId.toLowerCase() &&
     evidence.sha === authority.sha &&
@@ -331,7 +350,7 @@ function matchesBootEvidence(value, authority, bootId) {
   );
 }
 
-/** @param {{sha: string, pfDigest: string, executorUid: number, executorGuid: string}} authority */
+/** @param {Parameters<typeof matchesBootEvidence>[1]} authority */
 async function requireBootEvidence(authority) {
   const handle = await openProtectedFile(bootEvidence, 0o644, 2048);
   try {
@@ -374,6 +393,7 @@ async function checkOwnedBoundary() {
   )
     throw Error('boundary-entry');
   await requireBootEvidence(authority);
+  await requireInstalledWorker(authority);
   await canary();
   if (await stat(rootFence)) throw Error('boundary-entry');
 }
@@ -406,6 +426,7 @@ async function requireExecutorEntry(sha, mode) {
   const authority = await readInstallationRelease();
   if (!authority.runtime?.pfHelper) throw Error('boundary-entry');
   await requireBootEvidence(authority);
+  await requireInstalledWorker(authority);
   const agent = await account(executor, true);
   if (
     authority.sha !== sha ||
@@ -1610,6 +1631,7 @@ module.exports = {
   clearOwnedPfTables,
   expectedPfPolicy,
   installedCodexDigest,
+  requireInstalledWorker,
   installedOwner,
   livePfPolicy,
   output,

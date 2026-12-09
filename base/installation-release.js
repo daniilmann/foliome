@@ -89,6 +89,46 @@ function releasePolicy(installedVersion, baseline) {
   };
 }
 
+function parseHandoff(value) {
+  const fields = [
+    'kind',
+    'sha',
+    'current',
+    'previous',
+    'version',
+    'fromVersion',
+    'workflow',
+    'password',
+  ];
+  if (
+    !value ||
+    Object.keys(value).length !== fields.length ||
+    fields.some((key) => !Object.hasOwn(value, key)) ||
+    !['update', 'previous'].includes(value.kind) ||
+    typeof value.password !== 'boolean' ||
+    typeof value.sha !== 'string' ||
+    !sha.test(value.sha) ||
+    typeof value.current !== 'string' ||
+    !sha.test(value.current) ||
+    value.current === value.sha ||
+    (value.previous !== null &&
+      (typeof value.previous !== 'string' ||
+        !sha.test(value.previous) ||
+        value.previous === value.current)) ||
+    (value.kind === 'previous' && value.sha !== value.previous) ||
+    ![value.version, value.fromVersion].every(
+      (item) => typeof item === 'string' && item.length <= 64 && version.test(item),
+    ) ||
+    !value.workflow ||
+    Object.keys(value.workflow).length !== 3 ||
+    !['id', 'runId', 'attempt'].every(
+      (key) => Number.isSafeInteger(value.workflow[key]) && value.workflow[key] > 0,
+    )
+  )
+    throw Error('boundary-state');
+  return value;
+}
+
 function parseInstallationRelease(value) {
   if (
     !exact(value, [
@@ -104,6 +144,8 @@ function parseInstallationRelease(value) {
       'pinnedCheckBlobs',
       'keySetSha256',
       ...(value?.runtime === undefined ? [] : ['runtime']),
+      ...(value?.workerDigest === undefined ? [] : ['workerDigest']),
+      ...(value?.transition === undefined ? [] : ['transition']),
     ]) ||
     !matches(sha, value.sha) ||
     !matches(sha, value.initialSha) ||
@@ -118,6 +160,8 @@ function parseInstallationRelease(value) {
     !exact(value.initialWorkflow, ['id', 'runId', 'attempt']) ||
     !Object.values(value.initialWorkflow).every(positive) ||
     !matches(digest, value.keySetSha256) ||
+    (value.workerDigest !== undefined &&
+      (!matches(digest, value.workerDigest) || value.runtime === undefined)) ||
     (value.runtime !== undefined &&
       (!exact(value.runtime, [
         'node',
@@ -128,6 +172,17 @@ function parseInstallationRelease(value) {
         !Object.values(value.runtime).every((value) => matches(digest, value))))
   )
     throw Error('boundary-state');
+  if (value.transition !== undefined) {
+    const transition = parseHandoff(value.transition);
+    if (
+      !value.workerDigest ||
+      !transition.password ||
+      transition.sha !== value.sha ||
+      transition.version !== value.version ||
+      transition.workflow.id !== value.initialWorkflow.id
+    )
+      throw Error('boundary-state');
+  }
   const pinnedCheckBlobs = readReleaseCheckPins(
     value.pinnedCheckBlobs,
     allowedRootFiles,
@@ -273,6 +328,7 @@ function assertNetworkRecoveryPfDelta(previous, next) {
 module.exports = {
   releasePolicy,
   isReleaseNewer,
+  parseHandoff,
   parseInstallationRelease,
   readInstallationRelease,
   recoveryPhase,

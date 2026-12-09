@@ -16,16 +16,23 @@ const {
   marker,
   readMarker,
   sameSelection,
+  activationCommitted,
   commitActivation,
+  finishActivationMigration,
 } = require('./activation-state.js');
 const {
   preflightAcceptedRelease,
   preflightSelection,
+  releaseProof,
   savedCurrentMetadata,
   verifyInventory,
 } = require('./launcher.js');
 const { installationJournal, stat, syncDirectory } = require('./install-transaction.js');
-const { isReleaseNewer, readInstallationRelease } = require('./installation-release.js');
+const {
+  isReleaseNewer,
+  parseHandoff,
+  readInstallationRelease,
+} = require('./installation-release.js');
 const { hasCleanInstallerEnvironment, requireAcl } = require('./install-platform.js');
 
 const root = '/Library/Application Support/Foliome';
@@ -60,7 +67,7 @@ async function profileParent(dir, create = false) {
   if (!s.isDirectory() || s.uid !== uid || s.mode & 0o7022) throw Error('owner-path');
 }
 
-async function input(limit = maxPayload) {
+async function input(limit = maxPayload, optional = false) {
   const chunks = [];
   let size = 0;
   for await (const chunk of process.stdin) {
@@ -68,6 +75,7 @@ async function input(limit = maxPayload) {
     if (size > limit) throw Error('owner-input');
     chunks.push(chunk);
   }
+  if (size === 0 && optional) return null;
   return deserialize(Buffer.concat(chunks, size));
 }
 
@@ -463,13 +471,15 @@ async function settleInitial(mode, { sha, data, app }) {
   await installSystemApp(app);
 }
 
-async function ownerActivation(mode, paths) {
+// The installed P1 entry has no product migration. The same completion
+// transaction is used by the decision and by recovery when one is supplied.
+async function ownerActivation(mode, paths, migration) {
   requireRootParent();
   const { home, data, sha } = paths;
   const file = path.join(data, 'core.db');
   const lease = path.join(data, 'activation.json');
   if (mode !== 'activate-update') {
-    async function status(recover = false) {
+    async function status(recover, selection) {
       if (!ownedFile(await fs.lstat(file), 0o600)) throw Error('owner-database');
       if (recover) {
         for (const suffix of ['-journal', '-wal', '-shm']) {
@@ -479,15 +489,48 @@ async function ownerActivation(mode, paths) {
       }
       const selected = readMarker(file, recover);
       if (!selected) throw Error('owner-database');
+      if (selection) {
+        if (activationCommitted(selected, selection)) {
+          if (migration && selection.kind === 'update') {
+            const authority = await readInstallationRelease();
+            if (
+              authority.ownerUid !== uid ||
+              authority.sha !== selection.sha ||
+              authority.version !== selection.version
+            )
+              throw Error('owner-authority');
+            const db = new DatabaseSync(file, { defensive: true });
+            try {
+              db.exec('PRAGMA trusted_schema = OFF');
+              finishActivationMigration(db, selection, migration);
+            } finally {
+              db.close();
+            }
+          }
+        } else if (!sameSelection(selected, selection)) throw Error('owner-database');
+      }
       process.stdout.write(JSON.stringify(selected));
     }
     // SQLite may have to roll back an interrupted write before it can read its marker.
-    if (mode === 'recover-activation') return exclusive(lease, () => status(true));
-    return status();
+    if (mode === 'recover-activation') {
+      const pending = await input(8192, true);
+      const selection = pending && parseHandoff(pending);
+      if (selection && (selection.sha !== sha || !selection.password))
+        throw Error('owner-authority');
+      return exclusive(lease, () => status(true, selection));
+    }
+    return status(false);
   }
   if (!process.send || !process.connected) throw Error('owner-authority');
-  const { payload, selection, selectedNode, nodeDigest } = await input(maxUpdatePayload);
-  if (selection?.sha !== sha || !selection.password) throw Error('owner-authority');
+  const {
+    payload,
+    selection: pending,
+    selectedNode,
+    runtime,
+    checks,
+  } = await input(maxUpdatePayload);
+  const selection = parseHandoff(pending);
+  if (selection.sha !== sha || !selection.password) throw Error('owner-authority');
   await exclusive(lease, async () => {
     const live = await fs.lstat(file);
     function state(db) {
@@ -519,11 +562,22 @@ async function ownerActivation(mode, paths) {
       throw Error('owner-authority');
     await prepare(paths, payload, true);
     const targetFiles = Object.fromEntries(payload.files.map(({ path, hash }) => [path, hash]));
+    const target = await releaseProof({ ...paths, uid }, updates, sha, authority, targetFiles);
+    if (
+      target.checks !== checks ||
+      !runtime ||
+      ['node', 'codex', 'planner', 'pfHelper'].some(
+        (key) => target.runtime[key] !== runtime[key],
+      ) ||
+      ['id', 'runId', 'attempt'].some((key) => target.workflow[key] !== selection.workflow[key]) ||
+      (selection.kind === 'update' && target.previous !== selection.current)
+    )
+      throw Error('owner-authority');
     let runtimeWork;
     try {
       let runtimeNode;
       if (selectedNode !== undefined) {
-        if (!Buffer.isBuffer(selectedNode) || digest(selectedNode) !== nodeDigest)
+        if (!Buffer.isBuffer(selectedNode) || digest(selectedNode) !== runtime.node)
           throw Error('owner-authority');
         const tmp = path.join(data, 'tmp');
         await requireDir(tmp);
@@ -556,7 +610,10 @@ async function ownerActivation(mode, paths) {
     try {
       const selected = state(db);
       if (!sameSelection(selected, selection)) throw Error('owner-database');
-      if (operation === 'commit') commitActivation(db, selection, sha);
+      if (operation === 'commit') {
+        commitActivation(db, selection, sha);
+        finishActivationMigration(db, selection, migration);
+      }
       process.send({ state: state(db) }, () => process.disconnect());
     } finally {
       db.close();
@@ -649,7 +706,7 @@ async function main() {
   });
 }
 
-module.exports = { prepare };
+module.exports = { ownerActivation, prepare };
 
 if (require.main === module)
   main().catch((error) => {
