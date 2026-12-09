@@ -1,4 +1,5 @@
 const assert: typeof import('node:assert/strict') = require('node:assert/strict');
+const { AsyncLocalStorage }: typeof import('node:async_hooks') = require('node:async_hooks');
 const child: typeof import('node:child_process') = require('node:child_process');
 const { createHash }: typeof import('node:crypto') = require('node:crypto');
 const { EventEmitter }: typeof import('node:events') = require('node:events');
@@ -7,7 +8,7 @@ const { tmpdir }: typeof import('node:os') = require('node:os');
 const { dirname, join, resolve }: typeof import('node:path') = require('node:path');
 const { DatabaseSync }: typeof import('node:sqlite') = require('node:sqlite');
 const { deserialize }: typeof import('node:v8') = require('node:v8');
-const { PassThrough }: typeof import('node:stream') = require('node:stream');
+const { PassThrough, Writable }: typeof import('node:stream') = require('node:stream');
 const { gzipSync }: typeof import('node:zlib') = require('node:zlib');
 type TestContext = import('node:test').TestContext;
 type DatabaseSync = import('node:sqlite').DatabaseSync;
@@ -63,6 +64,19 @@ type Handoff = State & {
   fromVersion: string;
   workflow: { id: number; runId: number; attempt: number };
   password: boolean;
+};
+type Migration = {
+  applied(db: DatabaseSync, selection: Handoff): boolean;
+  apply(db: DatabaseSync, selection: Handoff): void;
+  mark(db: DatabaseSync, selection: Handoff): void;
+};
+type OwnerIO = {
+  stdin: import('node:stream').PassThrough;
+  stdout?: import('node:stream').Writable;
+  events?: import('node:events').EventEmitter;
+  connected?: boolean;
+  send?(message: 'ready' | { state: State }, done?: () => void): void;
+  disconnect?(): void;
 };
 type PlannedFile = {
   path: string;
@@ -209,7 +223,7 @@ const aliases: Record<string, string> = {
   'core/domain/release.ts': 'base/release-policy.ts',
   'core/domain/installed-config.ts': 'base/installed-config.ts',
 };
-async function rootStand(t: TestContext) {
+async function rootStand(t: TestContext, realOwner = false) {
   const directory = await originals.realpath(
     await originals.mkdtemp(join(tmpdir(), 'worker-release-')),
   );
@@ -222,6 +236,8 @@ async function rootStand(t: TestContext) {
   const agent = { uid: 503, gid: 20, guid, name: 'executor', home: join(directory, 'agent') };
   const keys = { owner: publicKey(1), launch: publicKey(2), host: publicKey(3), dev: publicKey(4) };
   const data = join(owner.home, 'Library/Application Support/Foliome/data');
+  const app = join(dirname(data), 'app');
+  const releases = join(app, 'releases');
   const dbPath = join(data, 'core.db');
   const stagePath = (sha: string) => join(data, 'install-staging', sha);
   const updates = join(data, 'updates');
@@ -402,15 +418,34 @@ async function rootStand(t: TestContext) {
   let seeDecision: (() => Promise<void>) | undefined;
   let afterDecision: (() => Promise<void>) | undefined;
   let afterWrite: (() => Promise<void>) | undefined;
+  let afterRecovery: (() => void) | undefined;
+  let migration: Migration | undefined;
   let observedTarget: string | undefined;
   let boundaries = 0;
   let commits = 0;
   let reads = 0;
   let decisionError: unknown;
+  const bootWrites: string[] = [];
+  const ownerAttempts: { selection: Handoff; ready: boolean; error?: string }[] = [];
+  const ownerOperations: string[] = [];
+  const recoveries: Handoff[] = [];
+  const ownerContext = new AsyncLocalStorage<{ io?: OwnerIO }>();
 
   async function seedProof(sha: string, previous: string, acceptedInitial = proofSha) {
     const selected = stages.get(sha)!;
-    const files = Object.fromEntries(selected.tree.map((entry) => [entry.path, entry.sha256]));
+    let files = Object.fromEntries(selected.tree.map((entry) => [entry.path, entry.sha256]));
+    if (realOwner) {
+      const {
+        materializeRelease,
+        releaseReceipt,
+      } = require('../../../base/release-materialization.js');
+      await originals.mkdir(releases, { recursive: true, mode: 0o700 });
+      const release = await ownerContext.run({}, () =>
+        materializeRelease({ stage: selected, approval: sha, releasesRoot: releases }),
+      );
+      assert.equal(release.ok, true);
+      files = releaseReceipt(release).files;
+    }
     await put(join(data, 'accepted', sha + '.json'), JSON.stringify({ sha, files }));
     await put(
       join(updates, sha + '.json'),
@@ -468,6 +503,12 @@ async function rootStand(t: TestContext) {
     installerPath,
     require.resolve('../../../base/installation-release.js'),
     join(dirname(installerPath), 'publisher-verification.js'),
+    ...(realOwner
+      ? [
+          require.resolve('../../../base/install-owner.js'),
+          require.resolve('../../../base/launcher.js'),
+        ]
+      : []),
   ];
   const saved = modulePaths.map((file) => require.cache[file]);
   t.after(() =>
@@ -487,16 +528,53 @@ async function rootStand(t: TestContext) {
   substitute(process, 'execPath', node);
   const credentials = process as NodeJS.Process &
     Required<Pick<NodeJS.Process, 'getuid' | 'geteuid' | 'getgid' | 'getegid'>>;
-  let runningAsOwner = false;
   for (const method of ['getuid', 'geteuid'] as const)
-    t.mock.method(credentials, method, () => (runningAsOwner ? owner.uid : 0));
+    t.mock.method(credentials, method, () => (ownerContext.getStore() ? owner.uid : 0));
   for (const method of ['getgid', 'getegid'] as const)
-    t.mock.method(credentials, method, () => (runningAsOwner ? owner.gid : 0));
+    t.mock.method(credentials, method, () => (ownerContext.getStore() ? owner.gid : 0));
+  if (realOwner) {
+    // The root and owner handlers overlap while waiting on IPC. Route standard streams
+    // and IPC through the synthetic owner context for each invocation.
+    for (const name of ['stdin', 'stdout', 'connected', 'send', 'disconnect'] as const) {
+      const saved = Object.getOwnPropertyDescriptor(process, name);
+      Object.defineProperty(process, name, {
+        configurable: true,
+        get: () => {
+          const io = ownerContext.getStore()?.io;
+          return io ? io[name] : saved?.get ? saved.get.call(process) : saved?.value;
+        },
+      });
+      t.after(() => {
+        if (saved) Object.defineProperty(process, name, saved);
+        else Reflect.deleteProperty(process, name);
+      });
+    }
+    const once = process.once;
+    t.mock.method(
+      process,
+      'once',
+      (name: string | symbol, listener: (...args: unknown[]) => void) => {
+        const events = ownerContext.getStore()?.io?.events;
+        if (events && (name === 'message' || name === 'disconnect')) {
+          events.once(name, listener);
+          return process;
+        }
+        return once.call(process, name, listener);
+      },
+    );
+  }
+  function runOwner(mode: string, sha: string, io: OwnerIO): Promise<void> {
+    return ownerContext.run({ io }, () => {
+      const { ownerActivation } = require('../../../base/install-owner.js');
+      return ownerActivation(mode, { home: owner.home, sha, data, app, releases }, migration);
+    });
+  }
   t.mock.method(process, 'cwd', () => '/');
   for (const method of [
     'access',
     'chmod',
     'mkdir',
+    'opendir',
     'readdir',
     'rm',
     'rmdir',
@@ -531,6 +609,7 @@ async function rootStand(t: TestContext) {
   t.mock.method(fs, 'lstat', async (file: string) => {
     const stat = await lstat(file);
     const owned =
+      file === owner.home ||
       file.startsWith(owner.home + '/') ||
       ownerInodes.has(stat.ino) ||
       file === join(root, 'channel');
@@ -543,6 +622,7 @@ async function rootStand(t: TestContext) {
   t.mock.method(fs, 'rename', async (from: string, to: string) => {
     await originals.rename(physical(from), physical(to));
     if (to === workerPath) await afterWrite?.();
+    if (to === bootFile) bootWrites.push((await json(bootFile)).sha);
   });
   t.mock.method(fs, 'readFile', (file: string, options?: BufferEncoding) => {
     if (file === pending && failSettlement) throw Error('synthetic interruption of journal access');
@@ -680,8 +760,25 @@ async function rootStand(t: TestContext) {
           assert.ok((deserialize(options.input) as Payload).files.length);
           break;
         case 'activation-status':
-        case 'recover-activation':
-          return Buffer.from(JSON.stringify(state()));
+        case 'recover-activation': {
+          if (!realOwner) return Buffer.from(JSON.stringify(state()));
+          const stdin = new PassThrough();
+          stdin.end(options?.input);
+          const chunks: Buffer[] = [];
+          const stdout = new Writable({
+            write(chunk: Buffer, _encoding, done) {
+              chunks.push(chunk);
+              done();
+            },
+          });
+          if (mode === 'recover-activation') {
+            assert.ok(options?.input);
+            recoveries.push(deserialize(options.input) as Handoff);
+          }
+          await runOwner(mode, sha, { stdin, stdout });
+          if (mode === 'recover-activation') afterRecovery?.();
+          return Buffer.concat(chunks);
+        }
         default:
           assert.fail('unexpected owner operation: ' + mode);
       }
@@ -689,6 +786,11 @@ async function rootStand(t: TestContext) {
     },
   );
   t.mock.method(child, 'execFileSync', (tool: string, args: string[], options: ExecOptions) => {
+    if (realOwner && tool === '/bin/ps') {
+      assert.ok(ownerContext.getStore());
+      assert.deepEqual(args, ['-p', String(process.ppid), '-o', 'uid=']);
+      return '0\n';
+    }
     assert.ok(['/usr/bin/tar', '/usr/bin/codesign', '/usr/sbin/spctl'].includes(tool));
     if (tool === '/usr/bin/tar') return exec(tool, args, options);
     const bytes = require('node:fs').readFileSync(physical(args.at(-1)!)) as Buffer;
@@ -696,10 +798,94 @@ async function rootStand(t: TestContext) {
     return Buffer.alloc(0);
   });
   const spawn = child.spawn;
+  function ownerTransport(sha: string) {
+    const events = new EventEmitter();
+    const stdin = new PassThrough();
+    const input = new PassThrough();
+    const chunks: Buffer[] = [];
+    let reply: { state: State } | undefined;
+    let operation: string | undefined;
+    const transport = Object.assign(new EventEmitter(), {
+      stdin,
+      connected: true,
+      kill() {
+        if (!this.connected) return;
+        this.connected = false;
+        events.emit('disconnect');
+      },
+      send(value: string, done: () => void) {
+        ownerOperations.push(value);
+        operation = value;
+        void Promise.resolve()
+          .then(() => (value === 'commit' ? seeDecision?.() : undefined))
+          .then(() => {
+            events.emit('message', value);
+            done();
+          })
+          .catch((error: Error) => {
+            if (error instanceof assert.AssertionError) decisionError = error;
+            this.kill();
+          });
+      },
+    });
+    stdin.on('data', (chunk: Buffer) => chunks.push(chunk));
+    stdin.on('end', async () => {
+      const bytes = Buffer.concat(chunks);
+      const { selection } = deserialize(bytes) as { selection: Handoff };
+      const attempt: (typeof ownerAttempts)[number] = { selection, ready: false };
+      ownerAttempts.push(attempt);
+      const io: OwnerIO = {
+        stdin: input,
+        events,
+        get connected() {
+          return transport.connected;
+        },
+        send(message, done) {
+          if (message === 'ready') {
+            attempt.ready = true;
+            transport.emit('message', message);
+          } else reply = message;
+          done?.();
+        },
+        disconnect: () => transport.kill(),
+      };
+      input.end(bytes);
+      try {
+        await runOwner('activate-update', sha, io);
+      } catch (error) {
+        if (error instanceof assert.AssertionError) decisionError = error;
+        attempt.error = (error as Error).message;
+      } finally {
+        try {
+          if (operation === 'commit' && state().current === selection.sha) {
+            commits++;
+            await afterDecision?.();
+          }
+          if (reply) transport.emit('message', reply);
+        } catch (error) {
+          if (error instanceof assert.AssertionError) decisionError = error;
+        } finally {
+          transport.connected = false;
+          transport.emit('close', reply ? 0 : 1);
+        }
+      }
+    });
+    return transport;
+  }
   t.mock.method(child, 'spawn', (tool: string, args: string[], options: SpawnOptions) => {
     if (tool === '/usr/bin/tar') return spawn(tool, args, options);
+    if (realOwner && tool === '/usr/bin/env') {
+      assert.ok(ownerContext.getStore());
+      assert.ok(String(options.cwd).startsWith(releases + '/'));
+      assert.equal(args[4], node);
+      assert.ok(args[6] === '-e' || args[7] === '--self-check');
+      const check = new EventEmitter();
+      queueMicrotask(() => check.emit('close', 0));
+      return check;
+    }
     assert.equal(tool, node);
     assert.equal(args[2], 'activate-update');
+    if (realOwner) return ownerTransport(args[3]);
     const transport = Object.assign(new EventEmitter(), {
       stdin: new PassThrough(),
       connected: true,
@@ -779,6 +965,13 @@ async function rootStand(t: TestContext) {
       await put(physical(item.path), item.content, item.mode);
       await platform.setAcl(item.path, item.acl ?? []);
     }
+    if (realOwner) {
+      for (const name of ['ssh_config', 'known_hosts']) {
+        const file = model.plan.files.find(({ path }) => path === join(data, name));
+        assert.ok(file);
+        await put(file.path, file.content, file.mode);
+      }
+    }
     await put(physical(join(root, 'executor/share', current, 'codex')), codexBytes, 0o755);
     await put(
       physical(join(admin, 'pf-reference/helper-' + runtime.pfHelper)),
@@ -786,6 +979,7 @@ async function rootStand(t: TestContext) {
       0o500,
     );
     seedDb({ current, previous });
+    await originals.chmod(dbPath, 0o600);
     await seedProof(current, previous ?? foreign);
     if (previous && stages.has(previous)) await seedProof(previous, foreign);
     const pfContent = await read('/private/etc/pf.anchors/foliome');
@@ -826,6 +1020,7 @@ async function rootStand(t: TestContext) {
   }
   async function handoff(sha: string, kind: Handoff['kind'] = 'update', password = true) {
     const source = state();
+    if (realOwner && !(await exists(join(releases, sha)))) await seedProof(sha, source.current);
     const value = {
       ...source,
       sha,
@@ -871,26 +1066,33 @@ async function rootStand(t: TestContext) {
         assert.deepEqual(acl.get(installed.ino.toString()) ?? [], file.acl ?? [], file.path);
       }
     },
-    async asOwner<T>(work: () => Promise<T>): Promise<T> {
-      runningAsOwner = true;
-      try {
-        return await work();
-      } finally {
-        runningAsOwner = false;
-      }
+    useMigration(port: Migration) {
+      assert.equal(realOwner, true);
+      migration = port;
     },
-    observe: () => ({ observedTarget, boundaries, commits, reads }),
+    observe: () => ({
+      observedTarget,
+      boundaries,
+      commits,
+      reads,
+      bootWrites,
+      ownerAttempts,
+      ownerOperations,
+      recoveries,
+    }),
     hooks(hooks: {
       initial?: () => Promise<void>;
       before?: () => Promise<void>;
       after?: () => Promise<void>;
       wrote?: () => Promise<void>;
+      recovered?: () => void;
       interrupted?: boolean;
     }) {
       seeInitial = hooks.initial;
       seeDecision = hooks.before;
       afterDecision = hooks.after;
       afterWrite = hooks.wrote;
+      afterRecovery = hooks.recovered;
       failSettlement = hooks.interrupted ?? false;
     },
   };

@@ -30,16 +30,13 @@ const { verifyNativeArchives } = require('./support/worker-release-transition.ts
 };
 type ArchivePaths = import('./support/worker-release-transition.ts').ArchivePaths;
 const { test }: typeof import('node:test') = require('node:test');
-const { acceptUpdate } = require('../../core/adapters/update/install.ts') as {
-  acceptUpdate(input: object): Promise<void>;
-};
 const steps = [
   { label: 'preparation', base: originalBase, from: original, to: prepared, previous: null },
   { label: 'final', base: prepared, from: prepared, to: final, previous: original },
 ] as const;
 
-async function fresh(t: TestContext, step: (typeof steps)[number]) {
-  const f = await rootStand(t);
+async function fresh(t: TestContext, step: (typeof steps)[number], realOwner = false) {
+  const f = await rootStand(t, realOwner);
   await f.seeded(step.base, step.from, step.previous);
   assert.equal((await f.read(join(f.directory, 'base-origin'))).toString(), step.base);
   assert.deepEqual(f.state(), { current: step.from, previous: step.previous });
@@ -134,17 +131,29 @@ test('generates and verifies the installed worker bytes before commit including 
       async (t) => {
         const f = await fresh(t, steps[1]);
         const oldAuthority = await f.read(f.authority);
+        const oldBoot = await f.read(f.bootFile);
         const oldInstaller = await f.read(join(root, 'base/install-production.js'));
         const oldWorker = await f.read(workerPath);
         const target = f.stages.get(final)!;
         const expected = f.expectedPlan(final, true);
         const selected = await f.handoff(final);
         let writes = 0;
+        let changes = 0;
+        let readsAtChange = 0;
+        let restorations = 0;
         let decisions = 0;
         const productionPlanner = expected.plan.files.find(({ path }) => path === workerPath)!;
+        assert.ok(productionPlanner.content.includes(setting));
+        assert.deepEqual(productionPlanner, expected.worker);
         const planSnapshot = structuredClone(expected.plan);
         f.hooks({
           wrote: async () => {
+            if (changes > 0) {
+              restorations++;
+              assert.ok(f.observe().reads > readsAtChange);
+              assert.deepEqual(await f.read(workerPath), oldWorker);
+              return;
+            }
             writes++;
             assert.equal(await f.exists(f.fence), true);
             assert.equal(f.state().current, prepared);
@@ -152,8 +161,10 @@ test('generates and verifies the installed worker bytes before commit including 
             assert.deepEqual(await f.read(join(root, planner)), oldPlanner);
             assert.deepEqual(await f.read(workerPath), Buffer.from(expected.worker.content));
             if (tamper) {
+              changes++;
               await fs.appendFile(f.physical(workerPath), '\n# synthetic change after write\n');
               assert.notDeepEqual(await f.read(workerPath), Buffer.from(expected.worker.content));
+              readsAtChange = f.observe().reads;
             }
           },
           before: async () => {
@@ -190,14 +201,18 @@ test('generates and verifies the installed worker bytes before commit including 
           assert.equal(f.observe().commits, 0);
           await pair(f, prepared, original, oldPlanner);
           assert.deepEqual(await f.read(f.authority), oldAuthority);
+          assert.deepEqual(await f.read(f.bootFile), oldBoot);
+          assert.ok(!f.observe().bootWrites.includes(final));
+          assert.equal(await f.exists(join(root, 'executor/share', final, 'codex')), false);
           assert.deepEqual(await f.read(workerPath), oldWorker);
           assert.deepEqual(await f.read(join(root, 'base/install-production.js')), oldInstaller);
           assert.deepEqual(expected.plan, planSnapshot);
           assert.deepEqual(await f.read(join(target.stagingDir, planner)), target.files[planner]);
           assert.equal(writes, 1, 'tamper must run after production wrote the correct worker');
+          assert.equal(changes, 1);
+          assert.equal(restorations, 1);
           assert.equal(refused?.message, 'boundary-refused');
           assert.equal(decisions, 0);
-          assert.ok(f.observe().reads > 0);
         } else {
           await f.install(final);
           assert.equal(writes, 1);
@@ -331,61 +346,91 @@ test('restores the original pair when interrupted before the decision', async (t
 test('recovers each update after the decision and applies any required migration exactly once', async (t) => {
   for (const step of steps) {
     await t.test(step.label + ' without migration', async (t) => {
-      const f = await fresh(t, step);
-      await interrupted(f, await f.handoff(step.to), 'after');
+      const f = await fresh(t, step, true);
+      const selected = await f.handoff(step.to);
+      await interrupted(f, selected, 'after');
       assert.deepEqual(f.dataState(), { values: ['synthetic'], marks: [] });
       await f.install(step.to);
       await pair(f, step.to, step.from, f.stages.get(step.to)!.files[planner]);
       assert.equal(f.observe().commits, 1);
+      assert.deepEqual(f.observe().ownerAttempts, [{ selection: selected, ready: true }]);
+      assert.deepEqual(f.observe().recoveries, [selected]);
       assert.deepEqual(f.dataState(), { values: ['synthetic'], marks: [] });
     });
     await t.test(step.label + ' with migration', async (t) => {
-      const f = await fresh(t, step);
-      const stateFile = join(f.data, 'activation.json');
-      await put(stateFile, JSON.stringify(f.state()));
-      const calls: string[] = [];
-      let atDecision: ReturnType<Stand['dataState']> | undefined;
-      const migrate = (db: DatabaseSync) => {
-        if (db.prepare('PRAGMA database_list').get()!.file === f.dbPath) {
-          calls.push(
-            String(db.prepare('SELECT current_sha FROM activation_state').get()!.current_sha),
-          );
-        }
-        db.exec("INSERT INTO fixture_data VALUES ('migrated')");
-      };
-      // The public SQLite adapter owns the live transaction and exposes its commit boundaries.
-      const options = {
-        allowed: true,
-        sessionActive: false,
-        sha: step.to,
-        dbPath: f.dbPath,
-        stateFile,
-        migrate,
-        selfCheck: () => {},
-        compatible: () => true,
-      };
-      await f.asOwner(() =>
-        acceptUpdate({
-          ...options,
-          lifecycle: ({ phase }: { phase: string }) => {
-            if (phase === 'after-commit') {
-              atDecision = f.dataState();
-              throw Error('synthetic interruption after activation');
-            }
-          },
-        }),
-      );
-      assert.equal(f.state().current, step.to);
-      const repeated = await f
-        .asOwner(() => acceptUpdate(options))
-        .then(
-          () => null,
-          (error: Error) => error,
-        );
-      assert.deepEqual(atDecision, { values: ['synthetic'], marks: [] });
-      assert.deepEqual(f.dataState(), { values: ['synthetic', 'migrated'], marks: [step.to] });
-      assert.equal(repeated, null);
-      assert.deepEqual(calls, [step.to], 'the live migration must run once after the decision');
+      const f = await fresh(t, step, true);
+      const selected = await f.handoff(step.to);
+      const originalData = f.dataState();
+      const migrated = { values: ['synthetic', 'migrated'], marks: [step.to] };
+      const interruption = 'synthetic interruption after the durable activation';
+      const checks: boolean[] = [];
+      let applied = 0;
+      let marked = 0;
+      f.useMigration({
+        applied(db, selection) {
+          assert.deepEqual(selection, selected);
+          assert.equal(db.prepare('PRAGMA database_list').get()!.file, f.dbPath);
+          assert.equal(db.isTransaction, true);
+          assert.deepEqual(f.state(), { current: step.to, previous: step.from });
+          const exists = !!db
+            .prepare('SELECT target FROM migration_marks WHERE target = ?')
+            .get(step.to);
+          checks.push(exists);
+          if (checks.length === 1) {
+            assert.deepEqual(f.dataState(), originalData);
+            throw Error(interruption);
+          }
+          return exists;
+        },
+        apply(db) {
+          applied++;
+          assert.equal(db.isTransaction, true);
+          db.exec("INSERT INTO fixture_data VALUES ('migrated')");
+          assert.deepEqual(f.dataState(), originalData);
+        },
+        mark(db) {
+          marked++;
+          assert.equal(db.isTransaction, true);
+          assert.ok(db.prepare("SELECT value FROM fixture_data WHERE value = 'migrated'").get());
+          db.prepare('INSERT INTO migration_marks VALUES (?)').run(step.to);
+          assert.deepEqual(f.dataState(), originalData);
+        },
+      });
+      f.hooks({ interrupted: true });
+      await assert.rejects(f.install(step.to), { message: 'restore-failed' });
+      assert.deepEqual(f.observe().ownerAttempts, [
+        { selection: selected, ready: true, error: interruption },
+      ]);
+      assert.deepEqual(f.observe().ownerOperations, ['commit']);
+      assert.deepEqual(f.state(), { current: step.to, previous: step.from });
+      assert.deepEqual(f.dataState(), originalData);
+      assert.deepEqual([applied, marked], [0, 0]);
+      assert.equal(await f.exists(f.fence), true);
+      assert.deepEqual((await f.json(f.pending)).activation, selected);
+
+      f.hooks({
+        recovered: () => {
+          assert.deepEqual(f.dataState(), migrated);
+          throw Error('synthetic interruption before the root journal settles');
+        },
+      });
+      await assert.rejects(f.install(step.to), { message: 'restore-failed' });
+      assert.equal(await f.exists(f.fence), true);
+      assert.deepEqual((await f.json(f.pending)).activation, selected);
+      assert.deepEqual(f.dataState(), migrated);
+      assert.deepEqual([applied, marked], [1, 1]);
+
+      f.hooks({});
+      await f.install(step.to);
+      await pair(f, step.to, step.from, f.stages.get(step.to)!.files[planner]);
+      await f.install(step.to);
+      await pair(f, step.to, step.from, f.stages.get(step.to)!.files[planner]);
+      assert.deepEqual(f.observe().recoveries, [selected, selected]);
+      assert.deepEqual(f.observe().ownerOperations, ['commit']);
+      assert.deepEqual(checks, [false, false, true, true]);
+      assert.deepEqual([applied, marked], [1, 1]);
+      assert.equal(f.observe().commits, 1);
+      assert.deepEqual(f.dataState(), migrated);
     });
   }
 });
@@ -481,13 +526,16 @@ test('recovers both rollbacks without migrating or changing their installed base
 test('rejects incompatible accepted source history before update or rollback', async (t) => {
   for (const kind of ['update', 'previous'] as const) {
     await t.test(kind, async (t) => {
-      const f = await rootStand(t);
+      const f = await rootStand(t, true);
       const source = kind === 'update' ? original : prepared;
       const target = kind === 'update' ? prepared : original;
       const previous = kind === 'update' ? foreign : original;
       const base = kind === 'update' ? originalBase : prepared;
       await f.seeded(base, source, previous);
       const saved = await f.read(f.authority);
+      const savedBoot = await f.read(f.bootFile);
+      const savedData = f.dataState();
+      const savedInventory = await f.read(join(f.data, 'accepted', source + '.json'));
       const proofFile = join(f.updates, source + '.json');
       const proof = await f.json(proofFile);
       const { savedCurrentMetadata } = require('../../base/launcher.js') as {
@@ -501,7 +549,10 @@ test('rejects incompatible accepted source history before update or rollback', a
       const paths = { uid: f.owner.uid, data: f.data, accepted: join(f.data, 'accepted') };
       await savedCurrentMetadata(paths, f.updates, f.state(), await f.json(f.authority));
       await put(proofFile, JSON.stringify({ ...proof, initialSha: foreign }));
-      await f.handoff(target, kind);
+      const selected = await f.handoff(target, kind);
+      const handoff = join(f.updates, 'handoff.json');
+      const selectedBytes = await f.read(handoff);
+      const sourceProof = await f.read(proofFile);
       const ownerFailure = await savedCurrentMetadata(
         paths,
         f.updates,
@@ -511,22 +562,33 @@ test('rejects incompatible accepted source history before update or rollback', a
         () => null,
         (error: Error) => error,
       );
+      let writes = 0;
+      f.hooks({
+        wrote: async () => {
+          writes++;
+        },
+      });
       const rootFailure = await f.install(target).then(
         () => null,
         (error: Error) => error,
       );
-      assert.match(
-        ownerFailure?.message ?? '',
-        /receipt|release-verification|boundary-state/,
-        'accepted metadata must refuse the foreign initial history',
-      );
-      assert.match(
-        rootFailure?.message ?? '',
-        /boundary-state|incompatible|release-verification|receipt/,
-      );
+      assert.equal(ownerFailure?.message, 'receipt');
+      assert.equal(rootFailure?.message, 'boundary-state');
+      assert.deepEqual(f.observe().ownerAttempts, [
+        { selection: selected, ready: false, error: ownerFailure.message },
+      ]);
+      assert.deepEqual(f.observe().ownerOperations, []);
       assert.equal(f.observe().commits, 0);
+      assert.equal(f.observe().boundaries, 0);
+      assert.equal(writes, 0);
+      assert.deepEqual(f.observe().bootWrites, []);
       await pair(f, source, previous, oldPlanner);
       assert.deepEqual(await f.read(f.authority), saved);
+      assert.deepEqual(await f.read(f.bootFile), savedBoot);
+      assert.deepEqual(await f.read(handoff), selectedBytes);
+      assert.deepEqual(await f.read(proofFile), sourceProof);
+      assert.deepEqual(await f.read(join(f.data, 'accepted', source + '.json')), savedInventory);
+      assert.deepEqual(f.dataState(), savedData);
     });
   }
 });
