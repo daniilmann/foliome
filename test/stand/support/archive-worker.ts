@@ -271,6 +271,9 @@ type Segment = {
   tools?: Segment[];
   call_id?: string;
   output?: unknown;
+  status?: string;
+  execution?: string;
+  parameters?: unknown;
 };
 type Body = { model?: string; tools?: Segment[]; input?: Segment[] };
 type Shape = 'tools' | 'additional_tools' | 'legacy';
@@ -299,16 +302,19 @@ function missingHost(output: unknown): boolean {
 const names = ['current_task', 'snapshot', 'readText'] as const;
 const expectedDefaultModel = 'gpt-6.1-sol';
 const outputTypes = ['function_call_output', 'custom_tool_call_output', 'tool_search_output'];
+const typedOutputStage = 'typed HTTP output for prior call';
+
+function flattenTool(tool: Segment): Segment[] {
+  return tool.type === 'namespace'
+    ? (tool.tools ?? []).map((entry) => ({ ...entry, namespace: tool.name }))
+    : [tool];
+}
 
 function inventory(body: Body) {
-  const flatten = (tool: Segment): Segment[] =>
-    tool.type === 'namespace'
-      ? (tool.tools ?? []).map((entry) => ({ ...entry, namespace: tool.name }))
-      : [tool];
-  const top = (body.tools ?? []).flatMap(flatten);
+  const top = (body.tools ?? []).flatMap(flattenTool);
   const added = (body.input ?? [])
     .filter((item) => item.type === 'additional_tools')
-    .flatMap((item) => (item.tools ?? []).flatMap(flatten));
+    .flatMap((item) => (item.tools ?? []).flatMap(flattenTool));
   return { top, added, all: [...top, ...added] };
 }
 
@@ -334,9 +340,9 @@ function strings(value: unknown): string[] {
   return [];
 }
 
-function responses(shape: Shape, observed: Wire[]) {
+function responses(shape: Shape, observed: Wire[], diagnostic?: (message: string) => void) {
   const receipts: { wire: Wire }[] = [];
-  let selected: { id: string; name?: string; search?: true } | undefined;
+  let selected: { id: string; name?: string; search?: (typeof names)[number] } | undefined;
   let emits = 0;
   let legacyFailure = false;
   let hostSelected = false;
@@ -377,7 +383,6 @@ function responses(shape: Shape, observed: Wire[]) {
         }
       }
       if (selected) {
-        stage = 'typed HTTP output for prior call';
         const expectedType = selected.search
           ? 'tool_search_output'
           : shape === 'legacy'
@@ -387,14 +392,36 @@ function responses(shape: Shape, observed: Wire[]) {
           (item) => item.call_id === selected?.id && outputTypes.includes(item.type),
         );
         const [output] = outputs;
-        assert.ok(outputs.length === 1 && output.type === expectedType);
-        assert.ok((output && output.output !== undefined) || (selected.search && output));
+        stage = 'linked HTTP output for prior call';
+        assert.ok(outputs.length === 1);
+        stage = typedOutputStage;
+        assert.ok(output.type === expectedType);
+        stage = 'HTTP output content for prior call';
+        assert.ok(selected.search || output.output !== undefined);
         if (shape === 'legacy') {
           stage = 'Code Mode host failure returned to provider';
           assert.equal(output?.type, 'custom_tool_call_output');
           legacyFailure = missingHost(output.output);
           assert.ok(legacyFailure);
         } else if (selected.search) {
+          stage = 'matching HTTP tool search result for prior call';
+          assert.ok(
+            output.status === 'completed' &&
+              output.execution === 'client' &&
+              Array.isArray(output.tools),
+          );
+          const searched = selected.search;
+          const matches = output.tools
+            .flatMap(flattenTool)
+            .filter((tool) => foliomeName(tool) === searched);
+          const [match] = matches;
+          assert.ok(
+            matches.length === 1 &&
+              match.parameters &&
+              typeof match.parameters === 'object' &&
+              !Array.isArray(match.parameters),
+          );
+          catalog.set(searched, match);
           searchReceipts++;
         } else if (selected.name) {
           stage = 'HTTP call identifier tied to MCP request and reply';
@@ -443,7 +470,7 @@ function responses(shape: Shape, observed: Wire[]) {
         if (!actual) {
           const lookup = all.find((tool) => tool.type === 'tool_search');
           assert.ok(lookup && !selected?.search);
-          selected = { id: callId, search: true };
+          selected = { id: callId, search: name };
           item = {
             type: 'tool_search_call',
             call_id: callId,
@@ -494,10 +521,14 @@ function responses(shape: Shape, observed: Wire[]) {
         events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(''),
       );
     } catch (error) {
-      fault ??= {
-        stage,
-        product: error instanceof assert.AssertionError || error instanceof SyntaxError,
-      };
+      if (!fault) {
+        fault = {
+          stage,
+          product: error instanceof assert.AssertionError || error instanceof SyntaxError,
+        };
+        if (fault.product && stage === typedOutputStage)
+          diagnostic?.('checkpoint=archive-cli-output-wrapper-mismatch');
+      }
       res.writeHead(500).end();
     }
   });
@@ -507,11 +538,26 @@ function responses(shape: Shape, observed: Wire[]) {
     verdict() {
       return { legacyFailure, hostSelected, requests, fault, searchReceipts };
     },
+    async checkExit(finished: Promise<number | null>) {
+      let exit;
+      try {
+        exit = await bounded(finished, 'archive worker final outcome', 45_000);
+      } finally {
+        if (fault?.product && fault.stage === typedOutputStage)
+          assert.fail('archived CLI response mismatch: ' + typedOutputStage);
+      }
+      assert.ok(exit !== null, 'BLOCKED: archived CLI was interrupted');
+      if (fault)
+        assert.fail(
+          (fault.product ? 'archived CLI response mismatch: ' : 'BLOCKED: ') + fault.stage,
+        );
+      return exit;
+    },
   };
 }
 
 function execute(t: TestContext, paths: Inputs, shape: Shape, socket: string, observed: Wire[]) {
-  const fixture = responses(shape, observed);
+  const fixture = responses(shape, observed, (message) => t.diagnostic(message));
   const directory = mkdtemp(join(tmpdir(), 'archive-worker-'));
   const cleanup = new AbortController();
   const signal = AbortSignal.any([t.signal, cleanup.signal]);
@@ -779,14 +825,8 @@ async function launch(
     if (lease) await unlink(lease);
     diagnostic(`checkpoint=archive-worker-process-group-released shape=${shape}`);
   }
-  function check(exit: number | null) {
-    assert.ok(exit !== null, 'BLOCKED: archived CLI was interrupted');
+  function check(exit: number) {
     const result = fixture.verdict();
-    if (result.fault)
-      assert.fail(
-        (result.fault.product ? 'archived CLI response mismatch: ' : 'BLOCKED: ') +
-          result.fault.stage,
-      );
     assert.ok(result.requests > 0, 'BLOCKED: stock CLI did not reach local Responses');
     assert.ok(
       observed.some(
@@ -828,7 +868,7 @@ async function launch(
       return (stopping ??= stop());
     },
     async check() {
-      const exit = await bounded(finished, 'archive worker final outcome', 45_000);
+      const exit = await fixture.checkExit(finished);
       const receipts = check(exit);
       if (catalog)
         diagnostic(

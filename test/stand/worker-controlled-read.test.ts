@@ -191,6 +191,28 @@ test('reproduces the original hostless code mode failure', matrix, async (t) => 
   );
 });
 
+function fixtureRequest(
+  fixture: ReturnType<typeof archiveResponses>,
+  tools: object[],
+  input: object[],
+) {
+  return new Promise<{ status: number; reply: string }>((resolve) => {
+    const body = JSON.stringify({ model: 'gpt-6.1-sol', tools, input });
+    const req = Object.assign(Readable.from([body]), { method: 'POST', url: '/responses' });
+    let status: number;
+    const res = {
+      writeHead(code: number) {
+        status = code;
+        return this;
+      },
+      end(reply = '') {
+        resolve({ status, reply });
+      },
+    };
+    assert.ok(fixture.server.emit('request', req, res));
+  });
+}
+
 test('requires the direct Responses output wrapper even with matching MCP content', async () => {
   const content = 'Synthetic task receipt';
   const wire: Wire[] = [
@@ -209,27 +231,13 @@ test('requires the direct Responses output wrapper even with matching MCP conten
     name: 'mcp__foliome__' + name,
   }));
   for (const type of ['function_call_output', 'custom_tool_call_output', 'tool_search_output']) {
-    const fixture = archiveResponses('tools', wire);
-    const request = (input: object[]) =>
-      new Promise<number>((resolve) => {
-        const body = JSON.stringify({ model: 'gpt-6.1-sol', tools, input });
-        const req = Object.assign(Readable.from([body]), { method: 'POST', url: '/responses' });
-        let status: number;
-        const res = {
-          writeHead(code: number) {
-            status = code;
-            return this;
-          },
-          end() {
-            resolve(status ?? 500);
-          },
-        };
-        assert.ok(fixture.server.emit('request', req, res));
-      });
-    assert.equal(await request([]), 200);
+    const diagnostics: string[] = [];
+    const fixture = archiveResponses('tools', wire, (message) => diagnostics.push(message));
+    assert.equal((await fixtureRequest(fixture, tools, [])).status, 200);
     const valid = type === 'function_call_output';
     assert.equal(
-      await request([{ type, call_id: 'fixture_call_1', output: content }]),
+      (await fixtureRequest(fixture, tools, [{ type, call_id: 'fixture_call_1', output: content }]))
+        .status,
       valid ? 200 : 500,
     );
     assert.equal(fixture.receipts.length, valid ? 1 : 0);
@@ -237,6 +245,53 @@ test('requires the direct Responses output wrapper even with matching MCP conten
       fixture.verdict().fault,
       valid ? undefined : { stage: 'typed HTTP output for prior call', product: true },
     );
+    if (valid) {
+      assert.equal(await fixture.checkExit(Promise.resolve(0)), 0);
+      assert.deepEqual(diagnostics, []);
+    } else {
+      const mismatch = /^archived CLI response mismatch: typed HTTP output for prior call$/;
+      await assert.rejects(fixture.checkExit(Promise.resolve(null)), { message: mismatch });
+      await assert.rejects(fixture.checkExit(Promise.reject(Error('late cleanup'))), {
+        message: mismatch,
+      });
+      assert.deepEqual(diagnostics, ['checkpoint=archive-cli-output-wrapper-mismatch']);
+    }
+  }
+});
+
+test('requires a linked tool search result containing the requested Foliome function', async () => {
+  const tool = {
+    type: 'function',
+    name: 'current_task',
+    defer_loading: true,
+    parameters: { type: 'object', properties: {} },
+  };
+  const namespace = { type: 'namespace', name: 'mcp__foliome', tools: [tool] };
+  const lookup = [{ type: 'tool_search' }];
+  for (const [result, valid] of [
+    [{ tools: [namespace] }, true],
+    [{ tools: [] }, false],
+    [{ tools: [{ ...namespace, tools: [{ ...tool, name: 'snapshot' }] }] }, false],
+    [{ tools: [namespace], call_id: 'unrelated' }, false],
+    [{ tools: [namespace], execution: 'server' }, false],
+  ] as const) {
+    const fixture = archiveResponses('tools', []);
+    const emitted = await fixtureRequest(fixture, lookup, []);
+    assert.equal(emitted.status, 200);
+    assert.match(emitted.reply, /"type":"tool_search_call","call_id":"fixture_call_1"/);
+    const returned = await fixtureRequest(fixture, lookup, [
+      {
+        type: 'tool_search_output',
+        call_id: 'fixture_call_1',
+        execution: 'client',
+        status: 'completed',
+        ...result,
+      },
+    ]);
+    assert.equal(returned.status, valid ? 200 : 500);
+    assert.equal(fixture.verdict().searchReceipts, valid ? 1 : 0);
+    assert.equal(fixture.receipts.length, 0);
+    if (valid) assert.match(returned.reply, /"type":"function_call".*"name":"current_task"/);
   }
 });
 

@@ -17,6 +17,7 @@ type Row = Omit<Check, 'run'> & {
   state: 'PASS' | 'FAIL' | 'BLOCKED';
   actual?: string;
   reason?: string;
+  observation?: { subcases?: { name: string; state: string; reason: string }[] };
 };
 type Gate = (
   argv: string[],
@@ -115,10 +116,14 @@ test('reports all independent rows and blocks a missing required observation', a
     });
   }
   await t.test('production reporter binds evidence to its branch', reporterContract);
+  await t.test(
+    'verified final installer observations remain independent of missing historical source',
+    installerContract,
+  );
   await t.test('required suite omissions need exact independent evidence', suiteContract);
   await t.test(
     'documents metadata grants no official execution and missing source stays blocked',
-    async () => {
+    async (t) => {
       const tools = join(dir, 'tools');
       await fs.mkdir(tools);
       await fs.writeFile(join(tools, 'check.py'), 'raise AssertionError("metadata executed")\n');
@@ -135,7 +140,22 @@ test('reports all independent rows and blocks a missing required observation', a
           },
         }),
       );
+      const rm = fs.rm;
+      let scratch: string | undefined;
+      const cleanup = t.mock.method(
+        fs,
+        'rm',
+        async (path: string, options: import('node:fs').RmOptions) => {
+          if (!/\/foliome-g-[^/]+$/.test(path)) return rm(path, options);
+          scratch = path;
+          throw Object.assign(Error('private scratch location: ' + path), { code: 'EACCES' });
+        },
+      );
+      t.after(async () => {
+        if (scratch) await rm(scratch, { recursive: true, force: true });
+      });
       const report = await runFirstReadGate(argv);
+      assert.equal(cleanup.mock.callCount(), 1);
       const find = (id: string) => {
         const row = report.rows.find((row) => row.id === id);
         assert.ok(row, id);
@@ -151,6 +171,20 @@ test('reports all independent rows and blocks a missing required observation', a
         assert.equal(find(id).state, 'BLOCKED');
         assert.equal(find(id).reason, 'installer-source-evidence-missing');
       }
+      assert.deepEqual(
+        find('5.9').observation?.subcases?.map(({ name, state, reason }) => [name, state, reason]),
+        [
+          ['preparation', 'BLOCKED', 'installer-source-evidence-missing'],
+          ['final', 'BLOCKED', 'installer-source-evidence-missing'],
+        ],
+      );
+      const cleanupRow = find('report-scratch-cleanup');
+      assert.equal(cleanupRow.state, 'BLOCKED');
+      assert.equal(cleanupRow.reason, 'report-scratch-cleanup-failed');
+      assert.equal(cleanupRow.actual, undefined);
+      assert.ok(scratch);
+      assert.ok(!JSON.stringify(report).includes(scratch));
+      assert.ok(report.rows.every(({ state }) => state !== 'FAIL'));
       assert.equal(find('5.13').reason, 'release-pair-unverified');
       assert.equal(find('native-pre-tag').reason, 'external-evidence-missing');
       assert.equal(find('target-publication').reason, 'future-phase');
@@ -158,6 +192,89 @@ test('reports all independent rows and blocks a missing required observation', a
     },
   );
 });
+
+type Branch = { name: string; state: string; reason: string };
+type Observed = { actual?: string; reason?: string; metadata: { subcases: Branch[] } };
+
+const { observeInstallerSteps, nativeSuiteEvidence, testCase } =
+  require('../first-read-gate.cjs') as {
+    testCase(
+      cwd: string,
+      row: string[],
+      env: NodeJS.ProcessEnv,
+      signal: AbortSignal,
+      extra?: NodeJS.ProcessEnv,
+      timeout?: number,
+      selected?: string,
+    ): Promise<Observed>;
+    observeInstallerSteps(
+      id: string,
+      commits: Record<string, string>,
+      trees: Record<string, { files: Map<string, { blob: string }> }>,
+      verifier: string,
+      runFinal: () => Promise<Observed>,
+    ): Promise<Observed>;
+    nativeSuiteEvidence(
+      role: string,
+      commits: Record<string, string>,
+      archives: Record<string, object>,
+      rows: object[],
+    ): Map<string, { row?: string; reason?: string; verifierSha: string; artifactSha: string }>;
+  };
+const { environment } = require('../first-read-process.cjs') as {
+  environment(home: string): NodeJS.ProcessEnv;
+};
+
+async function installerContract(t: import('node:test').TestContext) {
+  const dir = await fs.realpath(await fs.mkdtemp(join(tmpdir(), 'first-read-steps-')));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const checkSet = 'scripts/checks/check-set.cjs';
+  await fs.mkdir(join(dir, 'test/stand'), { recursive: true });
+  await fs.mkdir(join(dir, 'scripts/checks'), { recursive: true });
+  for (const path of [checkSet, 'package-lock.json'])
+    await fs.copyFile(join(__dirname, '../../..', path), join(dir, path));
+  const file = 'test/stand/steps.test.ts';
+  await fs.writeFile(
+    join(dir, file),
+    `
+    const { test } = require('node:test');
+    test('selected', async (t) => {
+      await t.test('preparation', () => { throw Error('unverified step ran'); });
+      await t.test('final', (t) => t.diagnostic('checkpoint=verified-installation-fixture'));
+    });
+  `,
+  );
+  const commits = { baselineBase: '1'.repeat(40), prepare: '2'.repeat(40), target: '3'.repeat(40) };
+  const tree = (blob: string) => ({ files: new Map([['base/install-production.js', { blob }]]) });
+  const trees = { baselineBase: tree('a'), prepare: tree('b'), target: tree('c') };
+  const result = await observeInstallerSteps('5.9', commits, trees, 'prepare', () =>
+    testCase(
+      dir,
+      ['5.9', 'installation-rollback', file, 'selected'],
+      environment(dir),
+      t.signal,
+      {},
+      30_000,
+      'final',
+    ),
+  );
+  assert.equal(result.actual, undefined);
+  assert.equal(result.reason, 'installer-source-blob-mismatch');
+  assert.deepEqual(
+    result.metadata.subcases.map(({ name, state, reason }) => [name, state, reason]),
+    [
+      ['preparation', 'BLOCKED', 'installer-source-blob-mismatch'],
+      ['final', 'PASS', 'test-completed'],
+    ],
+  );
+  const unavailable = await observeInstallerSteps('5.9', commits, trees, 'target', async () =>
+    assert.fail('mismatched second step must not run'),
+  );
+  assert.deepEqual(
+    unavailable.metadata.subcases.map(({ state }) => state),
+    ['BLOCKED', 'BLOCKED'],
+  );
+}
 
 async function reporterContract(t: import('node:test').TestContext) {
   const dir = await fs.realpath(await fs.mkdtemp(join(tmpdir(), 'first-read-events-')));
@@ -170,24 +287,6 @@ async function reporterContract(t: import('node:test').TestContext) {
   for (const path of [checkSet, 'package-lock.json'])
     await fs.copyFile(join(fixtureRoot, path), join(dir, path));
 
-  type Branch = { name: string; state: string; reason: string };
-  type Observed = {
-    actual?: string;
-    reason?: string;
-    metadata: { subcases: Branch[] };
-  };
-  const entrypoint = join(__dirname, '../first-read-gate.cjs');
-  const { testCase } = require(entrypoint) as {
-    testCase(
-      cwd: string,
-      row: string[],
-      env: NodeJS.ProcessEnv,
-      signal: AbortSignal,
-    ): Promise<Observed>;
-  };
-  const { environment } = require('../first-read-process.cjs') as {
-    environment(home: string): NodeJS.ProcessEnv;
-  };
   const row = ['6.11', 'browser-policy', file, 'selected'];
   const event = "t.diagnostic('checkpoint=specified-browser-navigation-failure');";
   const complete = `await t.test('navigation deadline', (t) => { ${event} ${event} });`;
@@ -249,6 +348,49 @@ async function reporterContract(t: import('node:test').TestContext) {
     );
     assert.ok(!JSON.stringify(result).includes('private'));
   }
+  await fs.writeFile(
+    join(dir, file),
+    `
+    const { test } = require('node:test');
+    test('selected', async (t) => {
+      await t.test('declarations in tools', (t) => {
+        t.diagnostic('checkpoint=archive-cli-output-wrapper-mismatch');
+        throw Error('BLOCKED: private cleanup detail');
+      });
+    });
+  `,
+  );
+  const mismatch = await testCase(
+    dir,
+    ['6.3', 'cli-mcp', file, 'selected'],
+    environment(dir),
+    t.signal,
+  );
+  assert.equal(mismatch.actual, 'test-failed');
+  assert.equal(mismatch.reason, 'archived-cli-output-wrapper-mismatch');
+  assert.ok(!JSON.stringify(mismatch).includes('private'));
+
+  await fs.writeFile(
+    join(dir, file),
+    `
+    const { test } = require('node:test');
+    test('selected', async (t) => {
+      await t.test('final normal', (t) => {
+        t.diagnostic('checkpoint=verified-installation-fixture');
+        t.diagnostic('checkpoint=rollback-exact-repeat-preserved-base-and-data');
+      });
+    });
+  `,
+  );
+  const rollback = await testCase(
+    dir,
+    ['5.13', 'installation-rollback', file, 'selected'],
+    environment(dir),
+    t.signal,
+  );
+  const repeat = rollback.metadata.subcases.find(({ name }) => name === 'final normal');
+  assert.equal(repeat?.state, 'BLOCKED');
+  assert.equal(repeat?.reason, 'rollback-migration-observation-missing');
 }
 
 async function suiteContract(t: import('node:test').TestContext) {
@@ -275,9 +417,6 @@ async function suiteContract(t: import('node:test').TestContext) {
       evidence?: Map<string, { row: string }>,
     ): Promise<{ actual?: string; reason?: string; metadata: { resolved: unknown[] } }>;
   };
-  const { environment } = require('../first-read-process.cjs') as {
-    environment(home: string): NodeJS.ProcessEnv;
-  };
   const omitted = "await t.test('native branch', { skip: true }, () => {});";
   const todo = "await t.test('native branch', { todo: true }, () => {});";
   for (const [body, key, expected, resolved] of [
@@ -302,4 +441,53 @@ async function suiteContract(t: import('node:test').TestContext) {
     assert.equal(result.actual ?? result.reason, expected);
     assert.equal(result.metadata.resolved.length, resolved);
   }
+
+  const commits = { prepare: '1'.repeat(40), target: '2'.repeat(40), baselineApp: '3'.repeat(40) };
+  const name = 'stock legacy Code Mode without host';
+  const legacyFile = 'test/stand/worker-controlled-read.test.ts';
+  const root = 'reproduces the original hostless code mode failure';
+  const legacyKey = JSON.stringify([legacyFile, root, name, 1]);
+  const archiveSha256 = 'a'.repeat(64);
+  const archives = {
+    baselineApp: {
+      observation: {
+        actual: 'artifact-bytes-verified',
+        metadata: { codexArchive: { sha256: archiveSha256 } },
+      },
+    },
+  };
+  const binarySha256 = 'b'.repeat(64);
+  const nativePass = {
+    id: '6.4',
+    state: 'PASS',
+    file: legacyFile,
+    test: root,
+    verifierSha: commits.target,
+    artifactSha: commits.baselineApp,
+    observation: {
+      subcases: [
+        {
+          name,
+          state: 'PASS',
+          count: 1,
+          runtime: [{ sha: commits.baselineApp, binarySha256 }],
+        },
+      ],
+    },
+  };
+  const expected = { verifierSha: commits.prepare, artifactSha: commits.baselineApp };
+  for (const row of [
+    nativePass,
+    { ...nativePass, verifierSha: commits.prepare, artifactSha: commits.target },
+  ])
+    assert.deepEqual(nativeSuiteEvidence('prepare', commits, archives, [row]).get(legacyKey), {
+      ...expected,
+      reason: 'native-test-evidence-missing',
+    });
+  assert.deepEqual(
+    nativeSuiteEvidence('prepare', commits, archives, [
+      { ...nativePass, verifierSha: commits.prepare },
+    ]).get(legacyKey),
+    { ...expected, row: '6.4', archiveSha256, binarySha256 },
+  );
 }

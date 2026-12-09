@@ -2,6 +2,7 @@
 
 const { realpathSync } = require('node:fs');
 const { relative } = require('node:path');
+const wrapperMismatch = { state: 'FAIL', reason: 'archived-cli-output-wrapper-mismatch' };
 
 function failure(error) {
   const cause = error?.cause;
@@ -33,7 +34,7 @@ function failure(error) {
     cause?.code === 'ERR_ASSERTION' &&
     message === 'archived CLI response mismatch: typed HTTP output for prior call'
   )
-    return { state: 'FAIL', reason: 'archived-cli-output-wrapper-mismatch' };
+    return wrapperMismatch;
   if (
     /(?:^|\n)BLOCKED:|^source-url$/.test(message) ||
     ['ENOENT', 'EPERM', 'EACCES', 'EADDRINUSE', 'ENOSPC'].includes(cause?.code)
@@ -49,6 +50,13 @@ function failure(error) {
 function observe(branch, message) {
   if (!message.startsWith('checkpoint=')) return;
   const value = message.slice('checkpoint='.length);
+  if (
+    value === 'archive-cli-output-wrapper-mismatch' &&
+    branch.expected.some(
+      (event) => event.kind === 'output' || (event.kind === 'runtime' && event.shape === 'legacy'),
+    )
+  )
+    branch.wrapperMismatch = true;
   if (branch.expected.some((event) => event.kind === 'checkpoint' && event.value === value))
     branch.checkpoints.push(value);
   const binary = /^(arm64-(node|codex)-executable) sha256=([a-f0-9]{64}) size=([1-9]\d{0,8})$/.exec(
@@ -221,6 +229,7 @@ module.exports = async function* (events) {
     binaries,
     catalogs,
     outputs,
+    wrapperMismatch: mismatched,
   }) => ({
     name,
     count,
@@ -232,6 +241,7 @@ module.exports = async function* (events) {
     binaries,
     catalogs,
     outputs,
+    ...(mismatched && wrapperMismatch),
   });
   yield JSON.stringify({
     root: clean(root),
@@ -247,12 +257,16 @@ if (require.main === module) {
   const file = process.env.FOLIOME_GATE_FILE;
   const name = process.env.FOLIOME_GATE_TEST;
   const timeout = Number(process.env.FOLIOME_GATE_TEST_TIMEOUT);
+  const excluded = JSON.parse(process.env.FOLIOME_GATE_EXCLUDED_SUBCASES ?? '[]');
   if (!suite && (!file || !name || !parse(file).base.endsWith('.test.ts'))) process.exit(2);
   const events = run({
     files: suite ? JSON.parse(process.env.FOLIOME_GATE_FILES) : [file],
     concurrency: 1,
     execArgv: ['--require', './scripts/checks/check-set.cjs'],
     ...(!suite && { testNamePatterns: [new RegExp('^' + RegExp.escape(name) + '$', 'u')] }),
+    ...(excluded.length && {
+      testSkipPatterns: excluded.map((name) => new RegExp('^' + RegExp.escape(name) + '$', 'u')),
+    }),
     ...(Number.isSafeInteger(timeout) && timeout > 0 && { timeout }),
   });
   events.on('test:fail', () => {

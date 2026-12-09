@@ -1,6 +1,6 @@
 type Shape = 'tools' | 'additional_tools' | 'legacy';
 type Event =
-  | { kind: 'checkpoint'; value: string }
+  | { kind: 'checkpoint'; value: string; missingReason?: string }
   | { kind: 'exit'; shape: Shape; code: number }
   | { kind: 'runtime'; shape: Shape }
   | { kind: 'catalog' }
@@ -42,6 +42,7 @@ const subcases: Record<string, Subcase[]> = {
     'an unreached required check alone gates the release',
     'all required observations reached',
     'production reporter binds evidence to its branch',
+    'verified final installer observations remain independent of missing historical source',
     'required suite omissions need exact independent evidence',
     'documents metadata grants no official execution and missing source stays blocked',
   ]),
@@ -88,7 +89,15 @@ const subcases: Record<string, Subcase[]> = {
   ),
   '5.13': branch(
     installationSteps.flatMap((step) => ['normal', ...phases].map((phase) => step + ' ' + phase)),
-    [verified, checkpoint('rollback-exact-repeat-preserved-base-and-data')],
+    [
+      {
+        kind: 'checkpoint',
+        value: 'rollback-migration-effects apply=0 mark=0',
+        missingReason: 'rollback-migration-observation-missing',
+      },
+      verified,
+      checkpoint('rollback-exact-repeat-preserved-base-and-data'),
+    ],
   ),
   '5.14': [
     ...branch(
