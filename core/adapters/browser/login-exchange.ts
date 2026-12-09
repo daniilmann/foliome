@@ -45,7 +45,10 @@ function exchangeStatus(
   )
     return 'refused';
   if (exchange.finishedAt === undefined) return 'pending';
-  return exchange.finishedAt >= exchange.responseAt ? 'matched' : 'refused';
+  // The response notification can arrive after loadingFinished for the same request.
+  return exchange.finishedAt >= exchange.timestamp && exchange.finishedAt <= documentRequestedAt
+    ? 'matched'
+    : 'refused';
 }
 
 export declare const loginExchangeStatus: typeof exchangeStatus;

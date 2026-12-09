@@ -797,6 +797,7 @@ test('подтверждение владельца привязано к сог
 
   for (const stage of [
     'complete exchange',
+    'completion timestamp precedes response timestamp',
     'old-world binding after commit',
     'response marker delivered late',
     'completion delivered late',
@@ -839,10 +840,16 @@ test('подтверждение владельца привязано к сог
       });
       if (stage === 'duplicate POST') browser.fetchPost(submitUrl, 'competing');
       if (stage !== 'response marker delivered late') {
+        const responseAt =
+          stage === 'server response after navigation started'
+            ? 50
+            : stage === 'completion timestamp precedes response timestamp'
+              ? 30
+              : 25;
         browser.fetchResponse(
           stage === 'different request ID' ? 'unrelated' : 'exchange',
           stage === 'HTTP failure' ? 503 : 200,
-          stage === 'server response after navigation started' ? 50 : 25,
+          responseAt,
         );
       }
       if (stage !== 'completion delivered late') browser.fetchFinished();
@@ -868,6 +875,7 @@ test('подтверждение владельца привязано к сог
         browser.commit(returnUrl, 'replacement');
       const opens = [
         'complete exchange',
+        'completion timestamp precedes response timestamp',
         'old-world binding after commit',
         'response marker delivered late',
         'completion delivered late',

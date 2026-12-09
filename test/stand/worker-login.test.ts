@@ -119,7 +119,7 @@ test('allows only the agreed https redirects and the current document', matrix, 
                     ${
                       transition === 'page-timer'
                         ? 'setTimeout(go, 400);'
-                        : 'exchange.then(response => { if (response.ok) go(); });'
+                        : 'exchange.then(async response => { await response.text(); if (response.ok) go(); });'
                     }
                   });
                 </script>`,
@@ -158,11 +158,12 @@ test('allows only the agreed https redirects and the current document', matrix, 
               success.add(event.requestId);
           });
           cdp.on('Network.loadingFinished', ({ requestId }) => {
-            if (success.has(requestId)) complete.add(requestId);
+            if (posts.includes(requestId)) complete.add(requestId);
           });
           cdp.on('Page.frameNavigated', ({ frame }) => {
             if (frame.id === initial.id && frame.url === source + '/account') {
-              completedBeforeCommit = posts.length === 1 && complete.has(posts[0]);
+              completedBeforeCommit =
+                posts.length === 1 && complete.has(posts[0]) && success.has(posts[0]);
               commits.push(frame.loaderId);
             }
           });
@@ -170,7 +171,11 @@ test('allows only the agreed https redirects and the current document', matrix, 
           await page.getByRole('button', { name: 'Continue', exact: true }).click();
           await page.getByRole('heading', { name: 'Account dashboard' }).waitFor();
           await until(
-            () => complete.size === 1 && (!crossDocument || commits.length === 1),
+            () =>
+              posts.length === 1 &&
+              complete.has(posts[0]) &&
+              success.has(posts[0]) &&
+              (!crossDocument || commits.length === 1),
             'Chrome reached POST 200, loadingFinished and the expected document',
           );
           assert.equal(posts.length, 1);
@@ -208,34 +213,39 @@ test('allows only the agreed https redirects and the current document', matrix, 
     });
   }
 
+  const nativeReturn =
+    'fetch(form.action, post).then(async response => { await response.text(); go(); })';
   const exchanges = {
     'HTTP failure': {
-      script: 'fetch(form.action, post).then(go)',
+      script: nativeReturn,
       posts: ['/finish'],
       status: 503,
     },
-    'different action': { script: "fetch('/background', post).then(go)", posts: ['/background'] },
+    'different action': {
+      script: "fetch('/background', post).then(async response => { await response.text(); go(); })",
+      posts: ['/background'],
+    },
     'competing requests': {
-      script: 'Promise.all([fetch(form.action, post), fetch(form.action, post)]).then(go)',
+      script:
+        'Promise.all([fetch(form.action, post), fetch(form.action, post)].map(async request => (await request).text())).then(go)',
       posts: ['/finish', '/finish'],
     },
     'background POST': {
-      script: 'setTimeout(() => fetch(form.action, post).then(go), 50)',
+      script:
+        'setTimeout(() => fetch(form.action, post).then(async response => { await response.text(); go(); }), 50)',
       posts: ['/finish'],
     },
     'timer without an exchange': { script: 'setTimeout(go, 0)', posts: [] },
     'cancelled POST': {
-      script: `const abort = new AbortController();
-        document.querySelector('#cancel').onclick = () => abort.abort();
-        fetch(form.action, { ...post, signal: abort.signal }).catch(go)`,
+      script: 'fetch(form.action, post).catch(go)',
       posts: ['/finish'],
     },
-    'foreign redirect': { script: 'fetch(form.action, post).then(go)', posts: ['/finish'] },
+    'foreign redirect': { script: nativeReturn, posts: ['/finish'] },
     'return asks for another code': {
-      script: 'fetch(form.action, post).then(go)',
+      script: nativeReturn,
       posts: ['/finish'],
     },
-    'replacement loader': { script: 'fetch(form.action, post).then(go)', posts: ['/finish'] },
+    'replacement loader': { script: nativeReturn, posts: ['/finish'] },
   };
   for (const [mode, exchange] of Object.entries(exchanges)) {
     await t.test(`refused fetch return: ${mode}`, timeout, async (t) => {
@@ -250,7 +260,7 @@ test('allows only the agreed https redirects and the current document', matrix, 
             if (request.url === loginOrigin + '/login')
               return {
                 status: 200,
-                html: `${loginForm}<button id="cancel">Cancel exchange</button><script>
+                html: `${loginForm}<script>
                   const form = document.querySelector('form');
                   const post = { method: 'POST' };
                   const go = () => location.assign(${JSON.stringify(account)});
@@ -265,7 +275,7 @@ test('allows only the agreed https redirects and the current document', matrix, 
               exchange.posts.some((path) => request.url === loginOrigin + path)
             )
               return mode === 'cancelled POST'
-                ? { stall: true }
+                ? { abort: true }
                 : { status: 'status' in exchange ? exchange.status : 200, html: 'exchange' };
             if (request.url === account)
               return mode === 'foreign redirect'
@@ -298,7 +308,6 @@ test('allows only the agreed https redirects and the current document', matrix, 
               () => fixture.requests.some(({ url }) => url === loginOrigin + '/finish'),
               'POST reached the intercept before cancellation',
             );
-            await page.getByRole('button', { name: 'Cancel exchange', exact: true }).click();
             assert.match((await failed).failure()?.errorText ?? '', /ERR_ABORTED/);
           }
           if (mode === 'foreign redirect') {

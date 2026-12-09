@@ -30,7 +30,7 @@ export type ToolRequest = {
 };
 export type Wire = { request: ToolRequest; reply?: ToolReply };
 export type FixtureResponse =
-  { status: number; html?: string; location?: string } | { stall: true };
+  { status: number; html?: string; location?: string } | { stall: true } | { abort: true };
 type Request = { method: string; url: string };
 
 function createSupport() {
@@ -608,6 +608,9 @@ function createSupport() {
           : [`${source}/next`, `${source}/event`].includes(request.url)
             ? { status: 200, html: defaultPage }
             : { status: 404 });
+      if ('abort' in reply) {
+        return send('Fetch.failRequest', { requestId: id, errorReason: 'Aborted' });
+      }
       if ('stall' in reply) {
         stalled.add(id);
         t.diagnostic('checkpoint=source-request-held-without-response');
