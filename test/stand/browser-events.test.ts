@@ -222,7 +222,7 @@ test(
       await openAndConfirm(kernel, calls);
       const old = await connect();
       await active(old);
-      assert.equal(snapshot(await old.call('snapshot')).snapshot, 1);
+      const oldNumber = snapshot(await old.call('snapshot')).snapshot;
       await assert.rejects(kernel.openSource(), /session-unavailable/);
       const oldPage = kernel.sourcePage();
       const oldBrowser = oldPage.context().browser();
@@ -244,12 +244,16 @@ test(
       assert.notEqual(kernel.sourcePage(), oldPage);
       const fresh = await connect();
       await active(fresh);
-      assert.equal(snapshot(await fresh.call('snapshot')).snapshot, 1);
+      const freshNumber = snapshot(await fresh.call('snapshot')).snapshot;
       const db = new DatabaseSync(paths.database, { readOnly: true });
       try {
         const sessions = db
-          .prepare('SELECT session_id, snapshot_number FROM text_snapshots ORDER BY rowid')
+          .prepare('SELECT id, session_id, snapshot_number FROM text_snapshots ORDER BY id')
           .all();
+        assert.deepEqual(
+          [oldNumber, freshNumber],
+          sessions.map((row: any) => row.id),
+        );
         assert.deepEqual(
           sessions.map((row: any) => row.snapshot_number),
           [1, 1],

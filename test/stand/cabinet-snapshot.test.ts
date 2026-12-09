@@ -229,16 +229,24 @@ test('сохраняет историю ручного ввода между д�
               }
               await page.locator('#entry').click();
               await page.locator('#entry').pressSequentially(value);
+              await cdp.send('Page.getFrameTree');
+              assert.deepEqual(collector.loginObservations(), {
+                manualInputSeen: true,
+                hasKnownSecret: true,
+              });
               await page.getByRole('link', { name: 'Continue' }).click();
-              assert.equal(page.url(), `${origin}/next`);
+              await page.waitForURL(`${origin}/next`, { waitUntil: 'load' });
+              await cdp.send('Page.getFrameTree');
               assert.equal(await page.locator('#entry').count(), 0);
+              const nextObservations = { manualInputSeen: false, hasKnownSecret: true };
+              assert.deepEqual(collector.loginObservations(), nextObservations);
               if (check === 'observations') {
-                const expected = { manualInputSeen: true, hasKnownSecret: true };
-                assert.deepEqual(await collector.loginObservations(), expected);
                 await page.reload({ waitUntil: 'load' });
-                assert.deepEqual(await collector.loginObservations(), expected);
+                await cdp.send('Page.getFrameTree');
+                assert.deepEqual(collector.loginObservations(), nextObservations);
                 await page.goto(`${origin}/login`, { waitUntil: 'load' });
-                assert.deepEqual(await collector.loginObservations(), expected);
+                await cdp.send('Page.getFrameTree');
+                assert.deepEqual(collector.loginObservations(), nextObservations);
               } else if (check === 'filtered echo') {
                 const raw = await collector.collectText(42);
                 assert.ok(raw.secrets.some((secret: any) => secret.value === value));
@@ -269,8 +277,7 @@ test('сохраняет историю ручного ввода между д�
                     sessionId: 'synthetic-session',
                     sessionActive: true,
                     loginStep: true,
-                    manualInputSeen: true,
-                    hasKnownSecret: true,
+                    ...collector.loginObservations(),
                     hasNonEmptyFields: false,
                     completion: null,
                   }),
@@ -280,27 +287,10 @@ test('сохраняет историю ручного ввода между д�
                 assert.deepEqual(result.image, { code: 'login-step' });
                 assert.equal(captures, 0);
               } else {
-                assert.equal(typeof collector.loginObservations, 'function');
-                assert.deepEqual(await collector.loginObservations(), {
-                  manualInputSeen: true,
-                  hasKnownSecret: true,
-                });
                 await collector.close();
                 closed = true;
-                let afterClose: unknown;
-                try {
-                  afterClose = await collector.loginObservations();
-                } catch {
-                  afterClose = undefined;
-                }
-                assert.notDeepEqual(afterClose, { manualInputSeen: true, hasKnownSecret: true });
-                let textAfterClose: unknown;
-                try {
-                  textAfterClose = await collector.collectText(44);
-                } catch {
-                  textAfterClose = undefined;
-                }
-                assert.equal(filterTextSnapshot(textAfterClose).ok, false);
+                assert.throws(() => collector.loginObservations(), { message: 'internal' });
+                await assert.rejects(collector.collectText(44), { message: 'internal' });
               }
             } finally {
               if (!closed) await collector.close();

@@ -510,31 +510,31 @@ async function rootStand(t: TestContext, realOwner = false, exact?: Exact) {
   const expectedPlan = (sha: string, direct: boolean) => {
     const input = planInput(sha);
     const tree = exact && (direct ? exact.target : exact.prepare);
-    const result = tree
-      ? (JSON.parse(
-          exec(
-            nodeProgram,
-            [
-              '--require',
-              './scripts/checks/check-set.cjs',
-              '-e',
-              'process.stdout.write(JSON.stringify(require("./base/system-install-layout.js").planInstalledSystemInstall(JSON.parse(process.argv[1]))))',
-              JSON.stringify(input),
-            ],
-            {
-              cwd: tree.checkout,
-              encoding: 'utf8',
-              env: { PATH: '/usr/bin:/bin' },
-              timeout: 15_000,
-            },
-          ),
-        ) as ReturnType<Planner>)
-      : planInstalledSystemInstall(input);
+    const result =
+      tree || direct
+        ? (JSON.parse(
+            exec(
+              nodeProgram,
+              [
+                ...(tree ? ['--require', './scripts/checks/check-set.cjs'] : []),
+                '-e',
+                'process.stdout.write(JSON.stringify(require("./base/system-install-layout.js").planInstalledSystemInstall(JSON.parse(process.argv[1]))))',
+                JSON.stringify(input),
+              ],
+              {
+                cwd: tree ? tree.checkout : stagePath(syntheticTarget),
+                encoding: 'utf8',
+                env: { PATH: '/usr/bin:/bin' },
+                timeout: 15_000,
+              },
+            ),
+          ) as ReturnType<Planner>)
+        : planInstalledSystemInstall(input);
     assert.ok(result.ok);
     const plan = result.plan;
     const worker = plan.files.find((file) => file.path === workerPath);
     assert.ok(worker);
-    if (tree) {
+    if (tree || direct) {
       assert.equal(worker.content.includes(setting), direct);
       return { plan, worker };
     }

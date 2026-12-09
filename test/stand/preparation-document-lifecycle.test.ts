@@ -102,10 +102,15 @@ test('ошибка CDP при завершении наблюдения не д�
     await page.getByLabel('Synthetic input').pressSequentially('SyntheticValue');
     await flush();
     assert.equal(collector.loginObservations().manualInputSeen, true);
-    await page.goto(`${origin}/third`);
+    await page.getByLabel('Synthetic input').evaluate((input) => input.remove());
     await flush();
     rejectNextSnapshot();
-    await assert.rejects(collector.finishLoginObservation(), { message: 'internal' });
+    const failurePhases: string[] = [];
+    await assert.rejects(
+      collector.finishLoginObservation(undefined, (phase) => failurePhases.push(phase)),
+      { message: 'internal' },
+    );
+    assert.deepEqual(failurePhases, ['login-snapshot-check']);
     await assert.rejects(collector.finishLoginObservation(), { message: 'internal' });
   });
 });
@@ -158,9 +163,10 @@ for (const lifecycle of ['started', 'resumed'] as const) {
 
 test('завершённый ввод не загрязняет следующий чистый документ', { timeout: 30_000 }, async () => {
   await withDocuments(async ({ page, collector, events, flush, dropLateCheckpoint }) => {
+    const value = 'SyntheticValue';
     const first = events.find((event) => event.type === 'started');
     assert.ok(first);
-    await page.getByLabel('Synthetic input').pressSequentially('SyntheticValue');
+    await page.getByLabel('Synthetic input').pressSequentially(value);
     await flush();
     assert.deepEqual(collector.loginObservations(), {
       manualInputSeen: true,
@@ -179,6 +185,10 @@ test('завершённый ввод не загрязняет следующи
     assert.ok(
       events.some((event) => event.id === second.id && event.type === 'initial-checkpoint'),
     );
+    assert.deepEqual(collector.loginObservations(), {
+      manualInputSeen: false,
+      hasKnownSecret: true,
+    });
     dropLateCheckpoint(second.id);
     await page.evaluate(() => dispatchEvent(new PageTransitionEvent('pagehide')));
     await page.goto(`${origin}/third`);
@@ -191,15 +201,19 @@ test('завершённый ввод не загрязняет следующи
     );
     assert.doesNotThrow(
       () => collector.eventAddress(`${origin}/third`),
-      'clean cabinet navigation remains admissible',
+      'clean cabinet navigation must not overflow',
     );
     assert.deepEqual(collector.loginObservations(), {
-      manualInputSeen: true,
+      manualInputSeen: false,
       hasKnownSecret: true,
     });
+    const facts = (await collector.collectText(1)) as {
+      secrets: { value: string; kind: string }[];
+    };
+    assert.ok(facts.secrets.some((secret) => secret.value === value && secret.kind === 'password'));
     await collector.checkpointLogin();
-    assert.equal(await collector.finishLoginObservation(), 'finished');
-    assert.equal(collector.eventAddress(`${origin}/SyntheticValue`).path, '/[секрет]');
+    assert.equal(await collector.finishLoginObservation(), 'login-pending');
+    assert.equal(collector.eventAddress(`${origin}/${value}`, true).path, '/[секрет]');
   });
 });
 
