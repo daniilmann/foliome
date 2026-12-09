@@ -869,11 +869,17 @@ async function readRecoveryDisplayReceipt(confirmation, ownerUid) {
 }
 
 async function publishRecoveryDisplayReceipt(confirmation, ownerUid, committed) {
-  let temporary;
+  const temporary = path.join(admin, '.recovery-display');
   let created = false;
   try {
-    temporary = path.join(root, '.recovery-display-' + randomBytes(16).toString('hex'));
     await rootParents(root);
+    const pending = await stat(temporary);
+    if (pending) {
+      if (pending.size > 1024 || ![0o600, 0o644].some((mode) => fileMode(pending, 0, mode, 0)))
+        throw Error('boundary-base');
+      await requireAcl(temporary, []);
+      await fs.unlink(temporary);
+    }
     const handle = await fs.open(temporary, 'wx', 0o600);
     created = true;
     try {
@@ -889,6 +895,7 @@ async function publishRecoveryDisplayReceipt(confirmation, ownerUid, committed) 
     await fs.rename(temporary, recoveryDisplayFile);
     created = false;
     await syncDirectory(root);
+    await syncDirectory(admin);
   } catch {
     // This observation cannot change the already verified recovery result.
   } finally {
@@ -1061,8 +1068,8 @@ async function recoverApprovedTransition(journal, fence, pending, request, activ
     if (committed && !state) await finishApprovedActivation(owner, handoff);
     await saveTransitionResult({ ...result, phase: 'complete' });
   }
-  await clearRootFence();
   if (nonce !== null) await publishRecoveryDisplayReceipt(confirmation, owner.uid, committed);
+  await clearRootFence();
 }
 
 async function verifyCompletedRecovery(request) {

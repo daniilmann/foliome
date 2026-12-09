@@ -932,12 +932,14 @@ async function askAdministrator(sha, run = promisify(execFile), recovery) {
   }
 }
 
-async function confirmDialog(prompt, button) {
+async function confirmDialog(prompt, button, cancel = 'Отмена') {
   const script =
     'try\n' +
     'display dialog ' +
     JSON.stringify(prompt) +
-    ' buttons {"Отмена", ' +
+    ' buttons {' +
+    JSON.stringify(cancel) +
+    ', ' +
     JSON.stringify(button) +
     '} default button 1 cancel button 1\nreturn "confirm"\non error number -128\nreturn "cancel"\nend try';
   const result = await promisify(execFile)('/usr/bin/osascript', ['-e', script], {
@@ -1534,27 +1536,65 @@ async function recoverApprovedRelease({ from, sha, version, readArchive, checkBo
 
 // This presentation is partial: initial installation and separately admitted retry
 // have their own confirmation paths and are not represented by this observation.
-async function presentRecoveryOutcome(attempt) {
+async function readRecoveryOutcome(attempt, ports = {}) {
   const { recoveryConfirmation, readRecoveryDisplayReceipt } = require('./install-production.js');
-  let message = 'Результат восстановления пока не подтверждён.';
-  while (await confirmDialog(message, 'Проверить ещё раз').catch(() => false)) {
-    message = 'Результат восстановления пока не подтверждён.';
-    try {
-      const pending = await recoveryConfirmation(attempt.handoff);
-      if (pending === attempt.confirmation) {
-        message = 'Ожидается подтверждение результата восстановления.';
-      } else if (pending === undefined) {
-        const outcome = await readRecoveryDisplayReceipt(attempt.confirmation, attempt.uid);
-        if ((await recoveryConfirmation(attempt.handoff)) !== undefined) continue;
-        if (outcome) {
-          const version =
-            outcome === 'target' ? attempt.handoff.version : attempt.handoff.fromVersion;
-          message = `Эта операция завершилась с версией ${version}. Это исторический результат.`;
-        }
-      }
-    } catch {
-      // A missing, changed or unreadable observation remains unconfirmed.
+  const { currentConfirmation = recoveryConfirmation, readReceipt = readRecoveryDisplayReceipt } =
+    ports;
+  try {
+    const pending = await currentConfirmation(attempt.handoff);
+    if (pending === attempt.confirmation) return 'pending';
+    if (pending !== undefined) return;
+    const outcome = await readReceipt(attempt.confirmation, attempt.uid);
+    if ((await currentConfirmation(attempt.handoff)) !== undefined) return;
+    if (outcome === 'source' || outcome === 'target') return outcome;
+  } catch {
+    // A missing, changed or unreadable observation remains unconfirmed.
+  }
+}
+
+async function showRecoveryResult(message) {
+  await promisify(execFile)(
+    '/usr/bin/osascript',
+    ['-e', 'display alert ' + JSON.stringify(message)],
+    {
+      cwd: '/',
+      env: {},
+      maxBuffer: 4096,
+      timeout: 120000,
+    },
+  );
+}
+
+async function presentRecoveryOutcome(attempt, ports = {}) {
+  const {
+    readStatus = readRecoveryOutcome,
+    confirmRetry = (message) => confirmDialog(message, 'Проверить ещё раз', 'Закрыть'),
+    showResult = showRecoveryResult,
+  } = ports;
+  while (true) {
+    const status = await Promise.resolve()
+      .then(() => readStatus(attempt))
+      .catch(() => undefined);
+    if (status === 'source' || status === 'target') {
+      const message =
+        status === 'source'
+          ? `После этой операции осталась версия v${attempt.handoff.fromVersion}.`
+          : `Операция завершилась на версии v${attempt.handoff.version}.`;
+      await Promise.resolve()
+        .then(() => showResult(message))
+        .catch(() => {});
+      return;
     }
+    const message =
+      status === 'pending'
+        ? 'Ожидается подтверждение результата восстановления.'
+        : 'Результат восстановления пока не подтверждён.';
+    if (
+      !(await Promise.resolve()
+        .then(() => confirmRetry(message))
+        .catch(() => false))
+    )
+      return;
   }
 }
 
@@ -1565,6 +1605,8 @@ module.exports = {
   launchOwner,
   preflightAcceptedRelease,
   preflightSelection,
+  presentRecoveryOutcome,
+  readRecoveryOutcome,
   releaseProof,
   savedCurrentMetadata,
   verifyInventory,
