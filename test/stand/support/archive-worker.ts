@@ -28,6 +28,7 @@ const {
   noRaw,
   protectedResult,
   select,
+  until,
 }: typeof import('./worker-preparation.ts') = require('./worker-preparation.ts');
 
 type Tree = { tree: string; sha: string };
@@ -160,7 +161,7 @@ function plannedFile(
   return matching[0].content;
 }
 
-async function plannedWorker(t: TestContext, paths: Inputs, prior: boolean) {
+async function plannedWorker(dir: string, paths: Inputs, prior: boolean, signal: AbortSignal) {
   const tree = prior ? paths.previous : paths.current;
   const manifest = json<Manifest>(
     blob(tree, 'release/manifest.json').toString(),
@@ -170,14 +171,16 @@ async function plannedWorker(t: TestContext, paths: Inputs, prior: boolean) {
     /^26\.13\.\d+$/.test(manifest.node.version) && /^\d+\.\d+\.\d+$/.test(manifest.codex.version),
     'BLOCKED: invalid runtime manifest',
   );
-  const dir = await realpath(await mkdtemp(join(tmpdir(), 'archive-worker-')));
-  t.after(() => rm(dir, { recursive: true, force: true }));
   const nodeArchive = join(dir, 'node.tar.gz');
   const codexArchive = join(dir, 'codex.tar.gz');
-  await Promise.all([
+  const archives = await Promise.allSettled([
     verifyArchive(paths.nodeArchive, nodeArchive, manifest.node, 128 * 1024 * 1024),
     verifyArchive(paths.codexArchive, codexArchive, manifest.codex, 256 * 1024 * 1024),
   ]);
+  for (const archive of archives) {
+    if (archive.status === 'rejected') throw archive.reason;
+  }
+  signal.throwIfAborted();
   assert.ok(!dir.includes("'"), 'BLOCKED: fixture directory is not a shell literal');
   const nodeMember = `node-v${manifest.node.version}-darwin-arm64/bin/node`;
   const codexMember = 'codex-aarch64-apple-darwin';
@@ -241,7 +244,6 @@ async function plannedWorker(t: TestContext, paths: Inputs, prior: boolean) {
     'BLOCKED: exact tree planner did not produce an install plan',
   );
   return {
-    dir,
     codex,
     tree,
     worker: plannedFile(result.plan.files, 'launch'),
@@ -260,6 +262,9 @@ type Segment = {
 type Body = { model?: string; tools?: Segment[]; input?: Segment[] };
 type Shape = 'tools' | 'additional_tools' | 'legacy';
 const names = ['current_task', 'snapshot', 'readText'] as const;
+// In the bundled Codex 0.167.0 catalog, gpt-5.5 disables Responses Lite.
+// Select it only for the loopback fixture that exercises top-level tools.
+const topToolsModel = 'gpt-5.5';
 
 function inventory(body: Body) {
   const flatten = (tool: Segment): Segment[] =>
@@ -273,11 +278,11 @@ function inventory(body: Body) {
   return { top, added, all: [...top, ...added] };
 }
 
-function comesFromFoliome(tool: Segment, name: string) {
-  return (
-    (['mcp__foliome', 'foliome'].includes(tool.namespace ?? '') && tool.name === name) ||
-    tool.name === `mcp__foliome__${name}`
-  );
+function foliomeName(tool: Segment) {
+  if (tool.type !== 'function') return;
+  if (['mcp__foliome', 'foliome'].includes(tool.namespace ?? '')) return tool.name;
+  if (tool.namespace === undefined && tool.name?.startsWith('mcp__foliome__'))
+    return tool.name.slice('mcp__foliome__'.length);
 }
 
 function strings(value: unknown): string[] {
@@ -299,12 +304,11 @@ function responses(shape: Shape, observed: Wire[]) {
   const receipts: { wire: Wire }[] = [];
   let selected: { id: string; name?: string; search?: true } | undefined;
   let emits = 0;
-  let sawShape = false;
   let legacyFailure = false;
   let hostSelected = false;
   let fault = '';
   let requests = 0;
-  const catalog: Segment[] = [];
+  const catalog = new Map<string, Segment>();
   const server = createServer(async (req, res) => {
     let stage = 'local Responses request shape';
     try {
@@ -322,10 +326,21 @@ function responses(shape: Shape, observed: Wire[]) {
       requests++;
       assert.ok(requests <= 9);
       const { all, top, added } = inventory(body);
-      catalog.push(...all);
-      const branch = shape === 'tools' ? top : added;
-      if (branch.some((tool) => names.some((name) => comesFromFoliome(tool, name))))
-        sawShape = true;
+      if (shape !== 'legacy') {
+        stage = 'model and direct Foliome inventory on the expected Responses shape';
+        assert.ok(body.model === (shape === 'tools' ? topToolsModel : 'gpt-6.1-sol'));
+        const [branch, other] = shape === 'tools' ? [top, added] : [added, top];
+        assert.ok(!other.some(foliomeName));
+        const declared = branch.flatMap((tool) => {
+          const name = foliomeName(tool);
+          return name ? [[name, tool] as const] : [];
+        });
+        if (declared.length) {
+          const tools = new Map(declared);
+          assert.ok(declared.length === names.length && names.every((name) => tools.has(name)));
+          for (const [name, tool] of tools) catalog.set(name, tool);
+        }
+      }
       if (selected) {
         stage = 'matching HTTP function output for prior call';
         const output = body.input.find(
@@ -388,10 +403,8 @@ function responses(shape: Shape, observed: Wire[]) {
         };
       } else if (shape !== 'legacy' && receipts.length < names.length) {
         const name = names[receipts.length];
-        stage = 'real inventory for next direct Foliome tool';
-        const actual =
-          all.find((tool) => comesFromFoliome(tool, name)) ??
-          catalog.find((tool) => comesFromFoliome(tool, name));
+        stage = 'complete direct Foliome inventory on the expected Responses shape';
+        const actual = catalog.get(name);
         if (!actual) {
           const lookup = all.find((tool) => tool.type === 'tool_search');
           assert.ok(lookup && !selected?.search);
@@ -454,27 +467,63 @@ function responses(shape: Shape, observed: Wire[]) {
     server,
     receipts,
     verdict() {
-      return { sawShape, legacyFailure, hostSelected, requests, fault };
+      return { legacyFailure, hostSelected, requests, fault };
     },
   };
 }
 
-async function execute(
-  t: TestContext,
+function execute(t: TestContext, paths: Inputs, shape: Shape, socket: string, observed: Wire[]) {
+  const fixture = responses(shape, observed);
+  const directory = mkdtemp(join(tmpdir(), 'archive-worker-'));
+  const cleanup = new AbortController();
+  const signal = AbortSignal.any([t.signal, cleanup.signal]);
+  let closing: Promise<void> | undefined;
+  function closeServer() {
+    if (!fixture.server.listening) return closing;
+    closing = new Promise<void>((resolve, reject) => {
+      fixture.server.close((error) => (error ? reject(error) : resolve()));
+    });
+    fixture.server.closeAllConnections();
+    return closing;
+  }
+  const starting = directory.then(async (dir) =>
+    launch(signal, await realpath(dir), paths, shape, socket, observed, fixture, closeServer),
+  );
+  t.after(async () => {
+    cleanup.abort();
+    try {
+      await (await starting.catch(() => undefined))?.stop();
+    } finally {
+      try {
+        await closeServer();
+      } finally {
+        const dir = await directory.catch(() => undefined);
+        if (dir) await rm(dir, { recursive: true, force: true });
+      }
+    }
+  });
+  return starting;
+}
+
+async function launch(
+  signal: AbortSignal,
+  dir: string,
   paths: Inputs,
   shape: Shape,
   socket: string,
   observed: Wire[],
+  fixture: ReturnType<typeof responses>,
+  closeServer: () => Promise<void> | undefined,
 ) {
-  const { dir, codex, tree, worker, client } = await plannedWorker(t, paths, shape === 'legacy');
-  const fixture = responses(shape, observed);
+  const { codex, tree, worker, client } = await plannedWorker(
+    dir,
+    paths,
+    shape === 'legacy',
+    signal,
+  );
+  signal.throwIfAborted();
   fixture.server.listen(0, '127.0.0.1');
   await once(fixture.server, 'listening');
-  const closeServer = () => {
-    fixture.server.closeAllConnections();
-    fixture.server.close();
-  };
-  t.after(closeServer);
   const port = (fixture.server.address() as AddressInfo).port;
   const provider = `model_providers.fixture={name="Local fixture",base_url="http://127.0.0.1:${port}",wire_api="responses",request_max_retries=0,stream_max_retries=0}`;
   const plannedCodex = `${root}/executor/share/${tree.sha}/codex`;
@@ -509,9 +558,10 @@ async function execute(
   invocation = replacePath(invocation, plannedWork, work);
   invocation = replacePath(invocation, plannedClient, clientPath);
   invocation = replacePath(invocation, plannedCodex, codex);
+  const model = shape === 'tools' ? ` -c 'model="${topToolsModel}"'` : '';
   invocation = invocation.replace(
     `'${codex}' exec`,
-    `'${codex}' -c 'model_provider="fixture"' -c '${provider}' exec`,
+    `'${codex}' -c 'model_provider="fixture"' -c '${provider}'${model} exec`,
   );
   await writeFile(clientPath, `#!/bin/sh\n${matchClient[1]}'${socket}'\n`, { mode: 0o700 });
   const launcher = join(dir, 'launch');
@@ -527,14 +577,40 @@ async function execute(
     ['#!/bin/sh', 'set -eu', 'umask 077', ...guard, invocation].join('\n'),
     { mode: 0o700 },
   );
-  const child = spawn('/bin/sh', [launcher], { cwd: dir, env: cleanEnv, stdio: 'ignore' });
-  const finished = once(child, 'close').then(
+  signal.throwIfAborted();
+  // Keep the archived CLI and its stdio MCP child in a fixture-owned process group.
+  const child = spawn('/bin/sh', [launcher], {
+    cwd: dir,
+    env: cleanEnv,
+    stdio: 'ignore',
+    detached: true,
+  });
+  const exited = once(child, 'close').then(
     ([code]) => (typeof code === 'number' ? code : null),
     () => null,
   );
-  t.after(() => {
-    child.kill();
+  const finished = exited.then(async (code) => {
+    await closeServer();
+    return code;
   });
+  function signalGroup(signal: 0 | 'SIGTERM') {
+    if (child.pid === undefined) return false;
+    try {
+      process.kill(-child.pid, signal);
+      return true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ESRCH') return false;
+      throw error;
+    }
+  }
+  const groupClosed = () => until(() => !signalGroup(0), 'archive worker process group released');
+  let stopping: Promise<void> | undefined;
+  async function stop() {
+    signalGroup('SIGTERM');
+    await closeServer();
+    await bounded(finished, 'archive worker stopped', 8_000);
+    await groupClosed();
+  }
   function check(exit: number | null) {
     const result = fixture.verdict();
     assert.ok(!result.fault, `BLOCKED: ${result.fault || 'Responses fixture'}`);
@@ -570,15 +646,19 @@ async function execute(
       );
       protectedResult(read.reply!, args.snapshotNumber);
     }
-    return { receipts: fixture.receipts, sawShape: result.sawShape };
+    return fixture.receipts;
   }
   return {
     started: true as const,
     finished,
     stop() {
-      child.kill();
+      return (stopping ??= stop());
     },
-    check: async () => check(await bounded(finished, 'archive worker final outcome', 45_000)),
+    async check() {
+      const exit = await bounded(finished, 'archive worker final outcome', 45_000);
+      await groupClosed();
+      return check(exit);
+    },
   };
 }
 

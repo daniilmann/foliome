@@ -36,7 +36,7 @@ async function nativeCase(t: TestContext, shape: 'tools' | 'additional_tools' | 
     return;
   }
   const allWire: Wire[] = [];
-  const launch = signal<Promise<Awaited<ReturnType<typeof startArchiveWorker>>>>();
+  const launch = signal<{ starting: ReturnType<typeof startArchiveWorker> }>();
   let socket = '';
   let sshConfig = '';
   await workerStand(
@@ -55,7 +55,7 @@ async function nativeCase(t: TestContext, shape: 'tools' | 'additional_tools' | 
           'fixed SSH process contract',
         );
         const starting = startArchiveWorker(t, inputs, shape, socket, allWire);
-        launch.resolve(starting);
+        launch.resolve({ starting });
         return starting;
       },
     },
@@ -64,13 +64,14 @@ async function nativeCase(t: TestContext, shape: 'tools' | 'additional_tools' | 
       sshConfig = fixture.paths.sshConfig;
       await fixture.open();
       await fixture.finishInput();
+      const source = fixture.sourcePage();
       await fixture.confirm();
       const worker = await bounded(
-        launch.promise,
+        launch.promise.then(({ starting }) => starting),
         'native worker launch after owner confirmation',
         45_000,
       );
-      const { receipts, sawShape } = await worker.check();
+      const receipts = await worker.check();
       const rows = reads(fixture.paths.database);
       if (shape === 'legacy') {
         assert.equal(rows.length, 0, 'legacy control must have no read effect');
@@ -79,30 +80,45 @@ async function nativeCase(t: TestContext, shape: 'tools' | 'additional_tools' | 
         return;
       }
       const wire = receipts[2].wire;
-      const args = select(receipts[1].wire.reply?.result?.content?.[0]?.text);
+      const initial = receipts[1].wire.reply?.result?.content?.[0]?.text;
+      const args = select(initial);
       const successor = protectedResult(wire.reply!, args.snapshotNumber);
+      const [row] = rows;
       assert.ok(
         rows.length === 1 &&
-          rows[0].session_id === fixture.scope.sessionId &&
-          rows[0].decision === 'allowed' &&
-          rows[0].status === 'ok' &&
-          rows[0].snapshot_number === args.snapshotNumber &&
-          rows[0].node_number === args.nodeNumber,
+          row.session_id === fixture.scope.sessionId &&
+          row.decision === 'allowed' &&
+          row.status === 'ok' &&
+          row.snapshot_number === args.snapshotNumber &&
+          row.node_number === args.nodeNumber,
         'HTTP receipt must match durable verdict and outcome',
       );
+      const [before, after] = savedSnapshots(fixture.paths.database).filter(
+        (snapshot) => snapshot.session_id === row.session_id,
+      );
       assert.ok(
-        savedSnapshots(fixture.paths.database).some(
-          (row) =>
-            row.session_id === rows[0].session_id &&
-            row.snapshot_number === successor.snapshot &&
-            row.snapshot_json === wire.reply?.result?.content?.[1]?.text,
-        ),
-        'HTTP receipt must match the saved protected snapshot',
+        before?.snapshot_number === args.snapshotNumber &&
+          before.snapshot_json === initial &&
+          after?.snapshot_number === successor.snapshot &&
+          after.snapshot_json === wire.reply?.result?.content?.[1]?.text,
+        'HTTP receipts must match both saved snapshots',
       );
-      await until(
-        async () => (await fixture.ownerPage.locator('tbody tr').count()) >= 1,
-        'trusted UI projection after archive call',
-      );
+      const matching = fixture.ownerPage.locator('tbody tr').filter({
+        has: fixture.ownerPage.getByRole('cell', {
+          name: new Date(Number(row.at_ms)).toISOString(),
+          exact: true,
+        }),
+      });
+      await until(async () => {
+        const cells = await matching.getByRole('cell').allTextContents();
+        return (
+          cells[4] === 'readText' &&
+          cells[5] === String(args.snapshotNumber) &&
+          cells[6] === String(args.nodeNumber) &&
+          cells.at(-2) === 'allowed' &&
+          cells.at(-1) === 'ok'
+        );
+      }, 'trusted UI row for the archive verdict');
       await until(
         () =>
           fixture.ownerPage
@@ -110,9 +126,9 @@ async function nativeCase(t: TestContext, shape: 'tools' | 'additional_tools' | 
             .isVisible(),
         'archive worker exit revokes source',
       );
+      assert.ok(source.isClosed(), 'archive worker exit closes its source');
       refused(await (await fixture.connect()).call('snapshot'), 'session-unavailable');
-      t.diagnostic('checkpoint=archive-mcp-receipt-projection-revocation');
-      assert.ok(sawShape, 'BLOCKED: required declaration shape was not observed on the stock CLI');
+      t.diagnostic(`checkpoint=archive-mcp-receipt-projection-revocation shape=${shape}`);
     },
   );
 }
