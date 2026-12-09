@@ -6,7 +6,12 @@ const { EventEmitter }: typeof import('node:events') = require('node:events');
 const fs: typeof import('node:fs/promises') = require('node:fs/promises');
 const { tmpdir }: typeof import('node:os') = require('node:os');
 const { dirname, isAbsolute, join, resolve }: typeof import('node:path') = require('node:path');
-const { constants, readFileSync }: typeof import('node:fs') = require('node:fs');
+const {
+  constants,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+}: typeof import('node:fs') = require('node:fs');
 const { DatabaseSync }: typeof import('node:sqlite') = require('node:sqlite');
 const { deserialize }: typeof import('node:v8') = require('node:v8');
 const { PassThrough, Writable }: typeof import('node:stream') = require('node:stream');
@@ -46,11 +51,98 @@ const asBlob = (bytes: Buffer) =>
     .update(bytes)
     .digest('hex');
 const workspace = join(__dirname, '../../..');
+function historyRepository() {
+  const commits = [originalBase, original];
+  const available = (repo: string, sha: string) => {
+    const result = child.spawnSync(
+      '/usr/bin/git',
+      ['--no-replace-objects', '-C', repo, 'cat-file', '-t', sha],
+      {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+      },
+    );
+    if (result.error) throw result.error;
+    return result.status === 0 && result.stdout.trim() === 'commit';
+  };
+  if (commits.every((sha) => available(workspace, sha))) return workspace;
+  const shallow = exec('/usr/bin/git', ['-C', workspace, 'rev-parse', '--is-shallow-repository'], {
+    encoding: 'utf8',
+  }).trim();
+  if (shallow !== 'true') throw Error('baseline commits unavailable in non-shallow repository');
+
+  const directory = mkdtempSync(join(tmpdir(), 'foliome-history-'));
+  const cleanup = () => rmSync(directory, { recursive: true, force: true });
+  process.once('exit', cleanup);
+  try {
+    const env = {
+      PATH: '/usr/bin:/bin',
+      HOME: directory,
+      LC_ALL: 'C',
+      GIT_CONFIG_NOSYSTEM: '1',
+      GIT_CONFIG_GLOBAL: '/dev/null',
+      GIT_NO_REPLACE_OBJECTS: '1',
+      GIT_TERMINAL_PROMPT: '0',
+    };
+    const git = (...args: string[]) =>
+      exec(
+        '/usr/bin/git',
+        [
+          '--no-optional-locks',
+          '--no-replace-objects',
+          '-C',
+          directory,
+          '-c',
+          'core.hooksPath=/dev/null',
+          '-c',
+          'core.templateDir=/dev/null',
+          '-c',
+          'protocol.allow=never',
+          '-c',
+          'protocol.https.allow=always',
+          '-c',
+          'credential.helper=',
+          '-c',
+          'http.followRedirects=false',
+          '-c',
+          'http.sslVerify=true',
+          '-c',
+          'http.proxy=',
+          '-c',
+          'fetch.fsckObjects=true',
+          ...args,
+        ],
+        { env, stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8' },
+      );
+    git('init', '--bare');
+    git(
+      'fetch',
+      '--depth=1',
+      '--no-tags',
+      '--no-write-fetch-head',
+      'https://github.com/daniilmann/foliome.git',
+      ...commits,
+    );
+    for (const sha of commits) {
+      if (
+        git('cat-file', '-t', sha).trim() !== 'commit' ||
+        git('rev-parse', '--verify', sha).trim() !== sha
+      )
+        throw Error('baseline commit verification failed');
+    }
+    return directory;
+  } catch (error) {
+    process.removeListener('exit', cleanup);
+    cleanup();
+    throw error;
+  }
+}
+const history = historyRepository();
 const { isReleaseCheckPath } = require('../../../core/domain/release.ts') as {
   isReleaseCheckPath(file: string): boolean;
 };
 const pins = Object.fromEntries(
-  exec('/usr/bin/git', ['-C', workspace, 'ls-tree', '-r', original], { encoding: 'utf8' })
+  exec('/usr/bin/git', ['-C', history, 'ls-tree', '-r', original], { encoding: 'utf8' })
     .trim()
     .split('\n')
     .flatMap((line) => {
@@ -175,7 +267,7 @@ const archives = {
 };
 
 const baselineManifest = JSON.parse(
-  exec('/usr/bin/git', ['-C', workspace, 'show', original + ':release/manifest.json'], {
+  exec('/usr/bin/git', ['-C', history, 'show', original + ':release/manifest.json'], {
     encoding: 'utf8',
   }),
 ) as {
@@ -190,7 +282,7 @@ function historical(sha: string, file: string) {
   const object = sha + ':' + file;
   let bytes = historicalFiles.get(object);
   if (!bytes) {
-    bytes = exec('/usr/bin/git', ['-C', workspace, 'show', object]);
+    bytes = exec('/usr/bin/git', ['-C', history, 'show', object]);
     historicalFiles.set(object, bytes);
   }
   return bytes;
