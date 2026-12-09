@@ -216,7 +216,13 @@ async function observe(
 }
 
 function sameWorkflow(left, right) {
-  return left?.id === right.id && left.runId === right.runId && left.attempt === right.attempt;
+  return (
+    left &&
+    right &&
+    left.id === right.id &&
+    left.runId === right.runId &&
+    left.attempt === right.attempt
+  );
 }
 
 function sameRecoveryHandoff(left, right) {
@@ -231,7 +237,7 @@ function sameRecoveryHandoff(left, right) {
   );
 }
 
-async function compareBase(tree) {
+async function compareBase(tree, except) {
   const observed = new Map(tree.map((entry) => [entry.path, entry]));
   if (
     tree.some(
@@ -244,7 +250,7 @@ async function compareBase(tree) {
     const entry = observed.get(name);
     await trustedFile(installed, name === 'base/launch' ? 0o755 : 0o644);
     if (!entry || entry.mode !== '100644') throw Error('boundary-base');
-    if (hash(await fs.readFile(installed)) !== entry.sha256) {
+    if (name !== except && hash(await fs.readFile(installed)) !== entry.sha256) {
       if (name === 'base/bootstrap-root.pl') throw Error('boundary-base');
       changed = true;
     }
@@ -254,7 +260,9 @@ async function compareBase(tree) {
 
 const plannerPath = 'base/system-install-layout.js';
 const installedPlannerPath = path.join(root, plannerPath);
+const originalBase = '65ee175bf8843234ff1eded46d7bada244d48835';
 const originalApplication = 'c8f7a2674a6abcba01dea13912c0b9bc70c05493';
+const originalVersion = '1.0.25';
 const legacyPlanner = 'cc6bcdd5252602c79d5f6ecdc070ccb7a77ee471d71f9b9604e14875c2994476';
 const directPlanner = '2bbe5ac75c6e979905310e0e46a2989d5ba052eca24f2a46b9505c9d7c5357c8';
 const workerPath = path.join(root, 'executor/root/launch');
@@ -315,7 +323,7 @@ async function verifyInstalledWorkerAndCommit(plan, { readSystemFile, commit }) 
   await commit();
 }
 
-async function readVerifiedFile(file, mode, limit) {
+async function readVerifiedFile(file, mode, limit, recheckPath = false) {
   const handle = await openProtectedFile(file, mode, limit);
   try {
     const before = await handle.stat();
@@ -326,8 +334,13 @@ async function readVerifiedFile(file, mode, limit) {
       if (bytesRead === 0) throw Error('boundary-base');
       offset += bytesRead;
     }
-    const after = await handle.stat();
-    if (after.size !== before.size || after.ctimeMs !== before.ctimeMs)
+    const after = await (recheckPath ? fs.lstat(file) : handle.stat());
+    if (
+      after.dev !== before.dev ||
+      after.ino !== before.ino ||
+      after.size !== before.size ||
+      after.ctimeMs !== before.ctimeMs
+    )
       throw Error('boundary-base');
     return bytes;
   } finally {
@@ -361,7 +374,77 @@ async function installedRuntime(current) {
   return runtime;
 }
 
-async function needsRoot({ stage, manifest, runtime, kind, selection, previous }, current) {
+function fromOriginalApplication(selection) {
+  return (
+    selection?.kind === 'update' &&
+    selection.current === originalApplication &&
+    selection.fromVersion === originalVersion
+  );
+}
+
+function isPreparationReceipt(info) {
+  return (
+    !info.workerDigest &&
+    info.runtime?.planner === legacyPlanner &&
+    info.sha !== info.initialSha &&
+    info.sha !== originalApplication &&
+    isReleaseNewer(info.version, originalVersion)
+  );
+}
+
+async function verifyLegacyPreparation(info, owner, scratch) {
+  if (!isPreparationReceipt(info) || !owner || info.ownerUid !== owner.uid)
+    throw Error('incompatible');
+  const directory = await fs.mkdtemp(path.join(scratch, '.prepare-'));
+  try {
+    const prefix = 'install-staging/' + info.sha + '/.release-artifacts/';
+    const stage = await stageReleaseFromOrigin(
+      { commit: info.sha, version: info.version },
+      {
+        mode: 'admin',
+        stagingRoot: directory,
+        scratchRoot: directory,
+        policy: releasePolicy(originalVersion, info),
+        productionErrors: true,
+      },
+      { readArchive: (name, limit) => readRecoveryOwnerData(owner, prefix + name, limit) },
+    );
+    if (!stage.ok || stage.sha !== info.sha || stage.version !== info.version)
+      throw Error(stage.code ?? 'release-verification');
+    const manifest = JSON.parse(
+      await fs.readFile(path.join(stage.stagingDir, 'release/manifest.json'), 'utf8'),
+    );
+    const proof = await readRecoveryOwnerRecord(owner, 'updates/' + info.sha + '.json', 4096);
+    if (
+      manifest.baseChange !== true ||
+      stage.workflow?.id !== info.initialWorkflow.id ||
+      proof.previous !== originalApplication ||
+      (proof.initialSha !== undefined && proof.initialSha !== info.initialSha) ||
+      proof.checks !== stage.checks ||
+      !sameWorkflow(stage.workflow, proof.workflow) ||
+      !['node', 'codex', 'pfHelper'].every(
+        (name) =>
+          info.runtime[name] === stage.runtime?.[name] &&
+          info.runtime[name] === proof.runtime?.[name],
+      ) ||
+      proof.runtime?.planner !== legacyPlanner ||
+      (await compareBase(stage.tree))
+    )
+      throw Error('incompatible');
+  } finally {
+    await fs.rm(directory, { recursive: true, force: true });
+  }
+}
+
+async function requirePreparationReceipt(current, owner, scratch) {
+  if (current.transition) {
+    if (!fromOriginalApplication(current.transition)) throw Error('incompatible');
+  } else {
+    await verifyLegacyPreparation(current, owner, scratch);
+  }
+}
+
+async function needsRoot({ stage, manifest, runtime, kind, selection, owner, scratch }, current) {
   const installed = await installedRuntime(current);
   const planners = stage.tree.filter((entry) => entry.path === plannerPath);
   const [planner] = planners;
@@ -373,13 +456,13 @@ async function needsRoot({ stage, manifest, runtime, kind, selection, previous }
     runtime.pfHelper !== installed.pfHelper
   )
     throw Error('incompatible');
+  const sameRuntime = runtime.node === installed.node && runtime.codex === installed.codex;
+  const verifiedStage =
+    shaPattern.test(stage.sha) &&
+    stage.sha !== current.sha &&
+    ['pinned', 'changed'].includes(stage.checks) &&
+    stage.workflow?.id === current.initialWorkflow.id;
   if (planner.sha256 !== installed.planner) {
-    const sameRuntime = runtime.node === installed.node && runtime.codex === installed.codex;
-    const verifiedStage =
-      shaPattern.test(stage.sha) &&
-      stage.sha !== current.sha &&
-      ['pinned', 'changed'].includes(stage.checks) &&
-      stage.workflow?.id === current.initialWorkflow.id;
     const forward =
       installed.planner === legacyPlanner &&
       planner.sha256 === directPlanner &&
@@ -387,22 +470,27 @@ async function needsRoot({ stage, manifest, runtime, kind, selection, previous }
       manifest.baseChange === true &&
       manifest.rootChange === true &&
       selection?.current === current.sha &&
+      selection.previous === originalApplication &&
       selection.fromVersion === current.version &&
-      current.sha !== originalApplication &&
-      isReleaseNewer(current.version, '1.0.25') &&
+      stage.parent === current.sha &&
       isReleaseNewer(manifest.version, current.version);
     const reverse =
       installed.planner === directPlanner &&
       planner.sha256 === legacyPlanner &&
       kind === 'previous' &&
-      (selection
-        ? selection.current === current.sha && selection.previous === stage.sha
-        : previous === stage.sha) &&
-      (!current.transition ||
-        (current.transition.kind === 'update' && current.transition.current === stage.sha)) &&
+      selection?.current === current.sha &&
+      selection.previous === stage.sha &&
+      selection.fromVersion === current.version &&
+      current.transition?.kind === 'update' &&
+      current.transition.previous === originalApplication &&
+      current.transition.current === stage.sha &&
+      current.transition.fromVersion === manifest.version &&
       isReleaseNewer(current.version, manifest.version);
     if (!sameRuntime || !verifiedStage || !(forward || reverse)) throw Error('incompatible');
-    if (forward) await compareBase(stage.tree);
+    if (forward) {
+      if (await compareBase(stage.tree, plannerPath)) throw Error('incompatible');
+      await requirePreparationReceipt(current, owner, scratch);
+    }
     return true;
   }
   const baseChanged =
@@ -413,14 +501,23 @@ async function needsRoot({ stage, manifest, runtime, kind, selection, previous }
     ((baseChanged && !manifest.baseChange) || (rootChanged && !manifest.rootChange))
   )
     throw Error('boundary-base');
-  return (
-    baseChanged ||
-    rootChanged ||
-    (kind === 'previous' &&
-      installed.planner === legacyPlanner &&
-      selection?.current === current.sha &&
-      selection.previous === stage.sha)
-  );
+  if (
+    kind === 'previous' &&
+    installed.planner === legacyPlanner &&
+    selection?.current === current.sha &&
+    selection.fromVersion === current.version &&
+    selection.previous === originalApplication &&
+    stage.sha === originalApplication &&
+    manifest.version === originalVersion &&
+    (current.transition
+      ? fromOriginalApplication(current.transition)
+      : isPreparationReceipt(current))
+  ) {
+    if (!sameRuntime || !verifiedStage) throw Error('incompatible');
+    await requirePreparationReceipt(current, owner, scratch);
+    return true;
+  }
+  return baseChanged || rootChanged;
 }
 
 const ownerDataRelative = 'Library/Application Support/Foliome/data/';
@@ -584,11 +681,9 @@ async function activationStatus(owner, sha, selection) {
   return JSON.parse(result.toString('utf8'));
 }
 
-async function recoverActivation(selection, checkBoot) {
+async function recoverActivation(selection) {
   parseHandoff(selection);
   const owner = await localOwner();
-  if (checkBoot !== undefined && (await approvedState())?.sha === selection.sha)
-    await verifySettledTransition(owner, selection, true, checkBoot);
   const state = await activationStatus(owner, selection.sha, selection);
   return activationDecision(state, selection);
 }
@@ -599,51 +694,128 @@ function activationDecision(state, selection) {
   throw Error('restore-failed');
 }
 
-async function verifySettledTransition(owner, selection, committed, checkBoot = true) {
+async function verifySettledTransition(owner, selection, committed, binding, legacyJournal) {
   const info = await readInstallationRelease();
-  // The preceding installer publishes the preparation receipt in the old format.
-  const preparedByPredecessor =
-    !info.workerDigest &&
-    info.runtime?.planner === legacyPlanner &&
-    selection.kind === 'update' &&
-    selection.current === originalApplication &&
-    selection.fromVersion === '1.0.25' &&
-    info.sha === selection.sha &&
-    info.version === selection.version;
-  if (
-    info.ownerUid !== owner.uid ||
-    (committed
-      ? !(info.transition ? sameRecoveryHandoff(info.transition, selection) : preparedByPredecessor)
-      : info.sha === selection.sha ||
-        (info.sha === selection.current && info.version !== selection.fromVersion))
-  )
+  if (info.ownerUid !== owner.uid) throw Error('restore-failed');
+  if (committed) {
+    if (info.transition) {
+      if (!sameRecoveryHandoff(info.transition, selection)) throw Error('restore-failed');
+    } else {
+      // Only the archived installer can write this receipt. While its journal
+      // exists, the protected activation record includes the entire workflow.
+      if (
+        !legacyJournal ||
+        !fromOriginalApplication(selection) ||
+        !isPreparationReceipt(info) ||
+        info.sha !== selection.sha ||
+        info.version !== selection.version ||
+        info.initialWorkflow.id !== selection.workflow.id
+      )
+        throw Error('restore-failed');
+    }
+  } else if (binding) {
+    if ((await authorityDigest()) !== binding.sourceReceipt) throw Error('restore-failed');
+    if (!info.workerDigest && hash(await readSystemWorker(workerPath)) !== binding.sourceWorker)
+      throw Error('restore-failed');
+  } else if (
+    !legacyJournal ||
+    !fromOriginalApplication(selection) ||
+    info.sha !== originalBase ||
+    info.version !== '1.0.24' ||
+    info.runtime?.planner !== legacyPlanner ||
+    info.transition ||
+    info.workerDigest ||
+    info.initialWorkflow.id !== selection.workflow.id
+  ) {
     throw Error('restore-failed');
+  }
   const agent = await localExecutor(owner);
   if (agent.uid !== info.executorUid || agent.guid !== info.executorGuid)
     throw Error('restore-failed');
   await checkInstalledRuntime(info);
   await checkApprovedBootFiles(info);
-  if (checkBoot) await requireBootEvidence(info);
+  return info;
 }
 
-async function recoverApprovedTransition(journal, owner, handoff, checkBoot = true) {
+async function authorityDigest() {
+  return hash(await readVerifiedFile(authority, 0o644, 131072, true));
+}
+
+async function readTransitionFence() {
+  await trustedFile(rootFence, 0o644);
+  if ((await fs.lstat(rootFence)).size === 0) return null;
+  const record = JSON.parse(await readVerifiedFile(rootFence, 0o644, 8192));
+  if (
+    !/^[a-f0-9]{64}$/.test(record.sourceReceipt) ||
+    (record.sourceWorker !== undefined && !/^[a-f0-9]{64}$/.test(record.sourceWorker))
+  )
+    throw Error('restore-failed');
+  return { ...record, handoff: parseHandoff(record.handoff) };
+}
+
+async function finishApprovedActivation(owner, selection) {
+  if (selection.kind === 'update') {
+    const state = await asUser(owner, 'finish-activation', selection.sha, serialize(selection));
+    if (!activationCommitted(JSON.parse(state.toString('utf8')), selection))
+      throw Error('restore-failed');
+  }
+}
+
+async function recoverApprovedTransition(journal, owner, handoff, checkBoot = true, activation) {
+  const binding = await readTransitionFence();
+  if (binding && !sameRecoveryHandoff(binding.handoff, handoff)) throw Error('restore-failed');
+  let committed;
+  let legacyJournal = false;
+  let verified;
+  async function verify(committed) {
+    verified = await verifySettledTransition(owner, handoff, committed, binding, legacyJournal);
+    if (checkBoot && (!committed || (await stat(bootEvidence))))
+      await requireBootEvidence(verified);
+  }
   await settleSystem(
     journal,
     async (selection) => {
       if (!sameRecoveryHandoff(parseHandoff(selection), handoff)) throw Error('restore-failed');
-      const committed = await recoverActivation(handoff, checkBoot);
-      if (committed) await verifySettledTransition(owner, handoff, true, checkBoot);
+      legacyJournal = !binding;
+      const state = await activation?.select('status');
+      if (!state) {
+        await activation?.close();
+        activation = undefined;
+      }
+      committed = activationDecision(
+        state ?? (await activationStatus(owner, handoff.sha, handoff)),
+        handoff,
+      );
       return committed;
     },
-    !checkBoot,
-    async () => {
-      const committed = activationDecision(await activationStatus(owner, handoff.sha), handoff);
-      await verifySettledTransition(owner, handoff, committed, checkBoot);
-    },
+    true,
+    { verify, missingCommittedFile: bootEvidence },
   );
+  if (!verified) {
+    if (!binding) throw Error('restore-failed');
+    committed = activationDecision(await activationStatus(owner, handoff.sha, handoff), handoff);
+    await verify(committed);
+  }
+  if (!checkBoot) return committed ? handoff : null;
+  if (committed && !(await stat(bootEvidence))) {
+    await applyBootBoundary(
+      { journal, settle: () => settleSystem(journal, recoverActivation, true) },
+      (tx) => restoreApprovedBootEvidence(tx, verified),
+    );
+  }
+  if (committed && !activation) await finishApprovedActivation(owner, handoff);
+  await clearRootFence();
 }
 
-async function settleSystem(journal, resolve = recoverActivation, keepFence = false, verify) {
+async function clearRootFence() {
+  if (await stat(rootFence)) {
+    await trustedFile(rootFence, 0o644);
+    await fs.unlink(rootFence);
+    await syncDirectory(root);
+  }
+}
+
+async function settleSystem(journal, resolve = recoverActivation, keepFence = false, activation) {
   try {
     await journal.recover(
       restoreExternal,
@@ -671,13 +843,9 @@ async function settleSystem(journal, resolve = recoverActivation, keepFence = fa
         await asUser(owner, 'finish-initial', initial.sha);
         await executorInstaller(admin).finish(info, agent);
       },
+      activation,
     );
-    if (verify) await verify();
-    if (!keepFence && (await stat(rootFence))) {
-      await trustedFile(rootFence, 0o644);
-      await fs.unlink(rootFence);
-      await syncDirectory(root);
-    }
+    if (!keepFence) await clearRootFence();
   } catch {
     throw Error('restore-failed');
   }
@@ -878,7 +1046,7 @@ async function planFor(selected, owner, agent, scratch, networkRecovery = false,
       const generated = plannedWorker(plan).content.includes(directSetting) ? 'direct' : 'legacy';
       plan = transitionWorkerPlan(plan, generated, targetMode);
       const sourceMode = workerMode(boundary?.runtime.planner);
-      if (sourceMode && sourceMode !== targetMode) {
+      if (sourceMode) {
         const source = await readSystemWorker(workerPath);
         const prior = source.toString('utf8');
         const sourceCodex = path.join(root, 'executor/share', boundary.sha, 'codex');
@@ -1258,29 +1426,70 @@ async function waitForSystemPf() {
   throw Error('boundary-pf');
 }
 
+async function restoreApprovedBootEvidence(tx, info) {
+  const { sha, runtime } = info;
+  if (!runtime?.pfHelper) throw Error('boundary-base');
+  const owner = await installedOwner(info.ownerUid);
+  const agent = await localExecutor(owner);
+  if (agent.uid !== info.executorUid || agent.guid !== info.executorGuid)
+    throw Error('boundary-account');
+  const boot = await bootId();
+  const helper = await readPfHelper(pfHelperFile, 0o755);
+  if (hash(helper) !== runtime.pfHelper) throw Error('boundary-base');
+  const config = await checkApprovedBootFiles(info);
+  if (info.workerDigest) await checkInstalledRuntime(info);
+  await lintProfiles();
+  await checkSshContexts();
+  await waitForSystemPf();
+  const ssh = await sshSnapshot();
+  await withPfConfig(
+    config,
+    (file) =>
+      preparePf(
+        tx,
+        { boot, sha, helperSha: runtime.pfHelper },
+        helper,
+        file,
+        config,
+        ssh,
+        agent.uid,
+      ),
+    admin,
+  );
+  await startSsh(ssh);
+  const host = await verifyHostKey(hostFile);
+  const live = await checkBootBoundary(host, agent, owner);
+  if (live.rules !== info.pfRules) throw Error('boundary-pf');
+  await publishBootEvidence(tx, info, boot);
+  await requireBootEvidence(info);
+  return owner;
+}
+
 async function restoreBootBoundary() {
   if (!dirMode(await stat(admin), 0, 0o700, 0)) throw Error('boundary-entry');
   await requireAcl(admin, []);
   await trustedFile(path.join(admin, 'install.lease.sqlite'), 0o600);
   await exclusive(path.join(admin, 'install'), async () => {
     const journal = installationJournal(admin, authorize, swapDirectories);
+    let completed;
     await applyBootBoundary(
       {
         async fence() {
           if (await stat(rootFence)) await trustedFile(rootFence, 0o644);
           else await publishRootFence();
+          const binding = await readTransitionFence();
           const pendingFile = path.join(admin, 'pending.json');
-          if (await stat(pendingFile)) {
-            const pending = JSON.parse(await readVerifiedFile(pendingFile, 0o600, 1024 * 1024));
-            if (pending.activation) {
-              const owner = await localOwner();
-              const handoff = await readOwnerHandoff(owner);
-              if (!handoff.password) throw Error('restore-failed');
-              await recoverApprovedTransition(journal, owner, handoff, false);
-              return;
-            }
+          const pending =
+            (await stat(pendingFile)) &&
+            JSON.parse(await readVerifiedFile(pendingFile, 0o600, 1024 * 1024));
+          if (binding || pending?.activation) {
+            const owner = await localOwner();
+            const handoff = await readOwnerHandoff(owner);
+            if (!handoff.password) throw Error('restore-failed');
+            completed = await recoverApprovedTransition(journal, owner, handoff, false);
+          } else {
+            await settleSystem(journal, recoverActivation, true);
           }
-          await settleSystem(journal, recoverActivation, true);
         },
         async revoke() {
           if (await stat(bootEvidence)) {
@@ -1290,44 +1499,11 @@ async function restoreBootBoundary() {
           }
         },
         journal,
-        settle: () => settleSystem(journal),
+        settle: (committed) => settleSystem(journal, recoverActivation, !committed),
       },
       async (tx) => {
-        const info = await readInstallationRelease();
-        const { sha, runtime } = info;
-        if (!runtime?.pfHelper) throw Error('boundary-base');
-        const owner = await installedOwner(info.ownerUid);
-        const agent = await localExecutor(owner);
-        if (agent.uid !== info.executorUid || agent.guid !== info.executorGuid)
-          throw Error('boundary-account');
-        const boot = await bootId();
-        const helper = await readPfHelper(pfHelperFile, 0o755);
-        if (hash(helper) !== runtime.pfHelper) throw Error('boundary-base');
-        const config = await checkApprovedBootFiles(info);
-        if (info.workerDigest) await checkInstalledRuntime(info);
-        await lintProfiles();
-        await checkSshContexts();
-        await waitForSystemPf();
-        const ssh = await sshSnapshot();
-        await withPfConfig(
-          config,
-          (file) =>
-            preparePf(
-              tx,
-              { boot, sha, helperSha: runtime.pfHelper },
-              helper,
-              file,
-              config,
-              ssh,
-              agent.uid,
-            ),
-          admin,
-        );
-        await startSsh(ssh);
-        const host = await verifyHostKey(hostFile);
-        const live = await checkBootBoundary(host, agent, owner);
-        if (live.rules !== info.pfRules) throw Error('boundary-pf');
-        await publishBootEvidence(tx, info, boot);
+        const owner = await restoreApprovedBootEvidence(tx, await readInstallationRelease());
+        if (completed) await finishApprovedActivation(owner, completed);
       },
     );
   });
@@ -1365,19 +1541,11 @@ async function checkInstalledFile(file) {
 async function readSystemWorker(file) {
   if (file !== workerPath) throw Error('boundary-config');
   await authorize(file);
-  const before = await fs.lstat(file);
-  if (!fileMode(before, 0, 0o755, 0) || before.size > 65536) throw Error('boundary-refused');
-  await requireAcl(file, []);
-  const bytes = await fs.readFile(file);
-  const after = await fs.lstat(file);
-  if (
-    bytes.length !== before.size ||
-    after.dev !== before.dev ||
-    after.ino !== before.ino ||
-    after.ctimeMs !== before.ctimeMs
-  )
+  try {
+    return await readVerifiedFile(file, 0o755, 65536, true);
+  } catch {
     throw Error('boundary-refused');
-  return bytes;
+  }
 }
 
 async function checkInstalledRuntime(info) {
@@ -1517,7 +1685,10 @@ async function apply(sha, initialInstall, scratch, journal, accounts, recovery) 
     handoff &&
     !(await (network
       ? verifyNetworkRecoveryCandidate({ ...selected, runtime: runtimeDigests }, current)
-      : needsRoot({ ...selected, kind: handoff.kind, selection: handoff }, current)))
+      : needsRoot(
+          { ...selected, kind: handoff.kind, selection: handoff, owner, scratch },
+          current,
+        )))
   )
     throw Error('boundary-base');
   const replaceBase =
@@ -1525,6 +1696,13 @@ async function apply(sha, initialInstall, scratch, journal, accounts, recovery) 
     (selected.replacesBase || !(await fs.readFile(node)).equals(runtime.node));
   if (replaceBase && (!current || selected.manifest.baseChange !== true))
     throw Error('boundary-base');
+  if (
+    replaceBase &&
+    runtimeDigests.planner === legacyPlanner &&
+    fromOriginalApplication(handoff) &&
+    (current.sha !== originalBase || current.version !== '1.0.24')
+  )
+    throw Error('incompatible');
 
   const materializedRoot = await fs.mkdtemp(path.join(scratch, 'materialized-'));
   const materialized = await materializeForInstaller({
@@ -1584,7 +1762,15 @@ async function apply(sha, initialInstall, scratch, journal, accounts, recovery) 
           runtime: installed,
         })
       : null;
-  await publishRootFence();
+  const binding =
+    handoff && !recovery
+      ? {
+          handoff,
+          sourceReceipt: await authorityDigest(),
+          ...(!current.workerDigest && { sourceWorker: hash(await readSystemWorker(workerPath)) }),
+        }
+      : undefined;
+  await publishRootFence(binding);
   const tx = await journal.begin(handoff ?? undefined, initial);
   let activation;
   try {
@@ -1650,7 +1836,7 @@ async function apply(sha, initialInstall, scratch, journal, accounts, recovery) 
       if (network && !executorCommands.includes(file.path)) await checkInstalledFile(file);
       else await systemFile(tx, file);
     }
-    if (runtime.pfHelper && !replaceBase) {
+    if (runtime.pfHelper && !current) {
       await systemDirectory(tx, {
         path: path.dirname(pfHelperFile),
         uid: 0,
@@ -1735,50 +1921,44 @@ async function apply(sha, initialInstall, scratch, journal, accounts, recovery) 
     });
   } finally {
     try {
-      await settleSystem(
-        journal,
-        async (selection) => {
+      if (binding) {
+        await recoverApprovedTransition(journal, owner, handoff, true, activation);
+      } else {
+        await settleSystem(journal, async (selection) => {
           if (!sameRecoveryHandoff(parseHandoff(selection), handoff)) throw Error('restore-failed');
           const state = await activation?.select('status');
           if (!state) await activation?.close();
           const committed = state
             ? activationDecision(state, selection)
-            : await recoverActivation(selection, recovery ? undefined : true);
+            : await recoverActivation(selection);
           if (network)
             await verifyRecoveryInventory(
               owner,
               committed ? selection.sha : selection.current,
               committed ? targetReceipt : currentReceipt,
             );
-          if (!recovery && committed) await verifySettledTransition(owner, selection, true);
           return committed;
-        },
-        false,
-        handoff && !recovery
-          ? async () => {
-              const committed = activationDecision(await activationStatus(owner, sha), handoff);
-              await verifySettledTransition(owner, handoff, committed);
-            }
-          : undefined,
-      );
+        });
+      }
     } finally {
       await activation?.close();
     }
   }
 }
 
-async function publishRootFence() {
+async function publishRootFence(binding) {
   if (await stat(rootFence)) throw Error('restore-failed');
   const temporary = path.join(admin, '.update-pending');
   const pending = await stat(temporary);
   if (pending) {
-    if (pending.size !== 0 || ![0o600, 0o644].some((mode) => fileMode(pending, 0, mode, 0)))
+    if (pending.size > 8192 || ![0o600, 0o644].some((mode) => fileMode(pending, 0, mode, 0)))
       throw Error('boundary-base');
     await requireAcl(temporary, []);
     await fs.unlink(temporary);
   }
   const fence = await fs.open(temporary, 'wx', 0o600);
   try {
+    if (binding) await fence.writeFile(JSON.stringify(binding));
     await fence.chmod(0o644);
     await trustedFile(temporary, 0o644);
     await fence.sync();
@@ -1860,14 +2040,14 @@ async function installApprovedSystem(sha, initialInstall, recovery) {
       const handoff = await readOwnerHandoff(owner);
       if (handoff.sha !== sha || !handoff.password) throw Error('boundary-state');
       if (recovering) {
-        await trustedFile(rootFence, 0o644);
         await recoverApprovedTransition(journal, owner, handoff);
         return;
       }
       if (await stat(path.join(admin, 'pending.json'))) throw Error('restore-failed');
       const state = await activationStatus(owner, sha);
       if (activationCommitted(state, handoff)) {
-        await verifySettledTransition(owner, handoff, true);
+        const info = await verifySettledTransition(owner, handoff, true);
+        await requireBootEvidence(info);
         return;
       }
       if (!sameSelection(state, handoff)) throw Error('boundary-state');

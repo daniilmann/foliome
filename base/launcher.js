@@ -723,6 +723,8 @@ async function stageOwnerRelease(
       },
       kind: 'update',
       selection: { ...paths.state, fromVersion: activeVersion },
+      owner: paths,
+      scratch,
     };
     const password = networkRecovery
       ? await verifyNetworkRecoveryCandidate(candidate, authority)
@@ -780,7 +782,7 @@ async function stageOwnerRelease(
       )
         throw Error('receipt');
     } else await atomicRecord(proofFile, proof);
-    return { password, proof, tree: stage.tree, ...metadata };
+    return { password, proof, tree: stage.tree, parent: stage.parent, ...metadata };
   } finally {
     await fs.rm(scratch, { recursive: true, force: true });
   }
@@ -832,6 +834,8 @@ async function ownOffer(paths, updates, authority, active, kind, rejected) {
           kind,
           runtime: proof.runtime,
           selection: { ...paths.state, fromVersion: active.manifest.version },
+          owner: paths,
+          scratch: path.join(paths.data, 'install-staging'),
         },
         authority,
       );
@@ -862,6 +866,7 @@ async function ownOffer(paths, updates, authority, active, kind, rejected) {
     files: target.files,
     manifest: target.manifest,
     tree: target.tree,
+    parent: target.parent,
     handoff: parseHandoff({
       kind,
       sha: selection.commit,
@@ -1022,6 +1027,7 @@ async function validateOwnerOffer(paths, updates, offer, authority) {
         stage: {
           tree: offer.tree,
           sha: handoff.sha,
+          parent: offer.parent,
           workflow: handoff.workflow,
           checks: offer.card?.checks,
         },
@@ -1029,6 +1035,8 @@ async function validateOwnerOffer(paths, updates, offer, authority) {
         runtime: offer.runtime,
         kind: handoff.kind,
         selection: handoff,
+        owner: paths,
+        scratch: path.join(paths.data, 'install-staging'),
       },
       now,
     )) !== handoff.password
@@ -1374,6 +1382,7 @@ async function recoverApprovedRelease({ from, sha, version, readArchive, checkBo
             files: target.files,
             manifest: target.manifest,
             tree: target.tree,
+            parent: target.parent,
           };
           let current;
           if (network) {

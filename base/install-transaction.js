@@ -57,7 +57,7 @@ function installationJournal(directory, authorize, swapDirectories) {
     await syncDirectory(directory);
   }
 
-  async function settleFiles(value, restoreExternal, beforeRollback) {
+  async function settleFiles(value, restoreExternal, beforeRollback, missingCommittedFile) {
     if (!value.committed) {
       if ((value.initial || value.external?.machine) && !beforeRollback)
         throw Error('restore-failed');
@@ -98,7 +98,8 @@ function installationJournal(directory, authorize, swapDirectories) {
       if ((old && !same(old, before)) || (pending && after && !same(pending, after)))
         throw Error('restore-failed');
       if (value.committed) {
-        if (!same(installed, after)) throw Error('restore-failed');
+        if (!same(installed, after) && (installed || !after || target !== missingCommittedFile))
+          throw Error('restore-failed');
         if (old) {
           if (tree) await fs.rm(backup, { recursive: true });
           else await fs.unlink(backup);
@@ -127,9 +128,9 @@ function installationJournal(directory, authorize, swapDirectories) {
     if (!value.committed && value.external !== null) await restoreExternal(value.external);
   }
 
-  async function settle(value, restoreExternal, beforeRollback, settleInitial) {
+  async function settle(value, restoreExternal, beforeRollback, settleInitial, activation) {
     if (!value.systemRestored) {
-      await settleFiles(value, restoreExternal, beforeRollback);
+      await settleFiles(value, restoreExternal, beforeRollback, activation?.missingCommittedFile);
       if (value.initial && !value.committed) {
         value.systemRestored = true;
         await save(value);
@@ -139,11 +140,18 @@ function installationJournal(directory, authorize, swapDirectories) {
       if (!settleInitial) throw Error('restore-failed');
       await settleInitial(value.initial, value.committed);
     }
+    if (value.activation !== undefined) await activation?.verify(value.committed);
     await fs.unlink(record);
     await syncDirectory(directory);
   }
 
-  async function recover(restoreExternal, selectActivation, beforeRollback, settleInitial) {
+  async function recover(
+    restoreExternal,
+    selectActivation,
+    beforeRollback,
+    settleInitial,
+    activation,
+  ) {
     const s = await stat(record);
     if (!s) return;
     if (
@@ -183,7 +191,7 @@ function installationJournal(directory, authorize, swapDirectories) {
       if (typeof committed !== 'boolean') throw Error('restore-failed');
       value.committed = committed;
     }
-    await settle(value, restoreExternal, beforeRollback, settleInitial);
+    await settle(value, restoreExternal, beforeRollback, settleInitial, activation);
   }
 
   async function begin(activation, initial) {
@@ -248,14 +256,16 @@ function installationJournal(directory, authorize, swapDirectories) {
 }
 
 async function applyBootBoundary({ fence, revoke, journal, settle }, verify) {
-  await fence();
-  await revoke();
+  await fence?.();
+  await revoke?.();
+  let committed = false;
   try {
     const tx = await journal.begin();
     await verify(tx);
     await tx.commit();
+    committed = true;
   } finally {
-    await settle();
+    await settle(committed);
   }
 }
 

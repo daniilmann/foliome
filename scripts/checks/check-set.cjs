@@ -9,6 +9,7 @@ const { fileURLToPath, pathToFileURL } = require('node:url');
 const publicEntries = new Set([
   'base/activation-state.js',
   'base/installation-release.js',
+  'base/install-owner.js',
   'base/install-platform.js',
   'base/install-production.js',
   'base/install-root.js',

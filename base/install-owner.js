@@ -479,7 +479,7 @@ async function ownerActivation(mode, paths, migration) {
   const file = path.join(data, 'core.db');
   const lease = path.join(data, 'activation.json');
   if (mode !== 'activate-update') {
-    async function status(recover, selection) {
+    async function status(recover, selection, finish = false) {
       if (!ownedFile(await fs.lstat(file), 0o600)) throw Error('owner-database');
       if (recover) {
         for (const suffix of ['-journal', '-wal', '-shm']) {
@@ -491,7 +491,7 @@ async function ownerActivation(mode, paths, migration) {
       if (!selected) throw Error('owner-database');
       if (selection) {
         if (activationCommitted(selected, selection)) {
-          if (migration && selection.kind === 'update') {
+          if (finish && migration && selection.kind === 'update') {
             const authority = await readInstallationRelease();
             if (
               authority.ownerUid !== uid ||
@@ -507,17 +507,18 @@ async function ownerActivation(mode, paths, migration) {
               db.close();
             }
           }
-        } else if (!sameSelection(selected, selection)) throw Error('owner-database');
+        } else if (finish || !sameSelection(selected, selection)) throw Error('owner-database');
       }
       process.stdout.write(JSON.stringify(selected));
     }
     // SQLite may have to roll back an interrupted write before it can read its marker.
-    if (mode === 'recover-activation') {
+    if (mode === 'recover-activation' || mode === 'finish-activation') {
       const pending = await input(8192, true);
       const selection = pending && parseHandoff(pending);
-      if (selection && (selection.sha !== sha || !selection.password))
+      const finish = mode === 'finish-activation';
+      if ((finish && !selection) || (selection && (selection.sha !== sha || !selection.password)))
         throw Error('owner-authority');
-      return exclusive(lease, () => status(true, selection));
+      return exclusive(lease, () => status(true, selection, finish));
     }
     return status(false);
   }
@@ -642,6 +643,7 @@ async function main() {
       'activate-update',
       'activation-status',
       'recover-activation',
+      'finish-activation',
     ].includes(mode) ||
     !shaPattern.test(sha) ||
     !uid ||
@@ -671,7 +673,11 @@ async function main() {
   await requireDir(data);
   const app = path.join(application, 'app');
   const releases = path.join(app, 'releases');
-  if (['activate-update', 'activation-status', 'recover-activation'].includes(mode))
+  if (
+    ['activate-update', 'activation-status', 'recover-activation', 'finish-activation'].includes(
+      mode,
+    )
+  )
     return ownerActivation(mode, { home, sha, data, app, releases });
   if (mode === 'prepare-initial') requireRootParent();
   await exclusive(path.join(data, 'activation.json'), async () => {

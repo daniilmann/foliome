@@ -256,22 +256,26 @@ function observeTree({
   const commitBytes = readObject('commit', commit, maxBlob);
   const head = /^tree ([a-f0-9]{40})\n$/.exec(commitBytes.toString('latin1', 0, 46));
   if (!head) throw Error('release-invalid');
+  const parent = /^parent ([a-f0-9]{40})\n(?!parent )/.exec(
+    commitBytes.toString('latin1', 46, 101),
+  )?.[1];
   visit(head[1]);
   if (!result.length || (manifest && result.length !== expectedPaths.size))
     throw Error('release-invalid');
   result.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
-  return result;
+  return { entries: result, parent };
 }
 
 async function observeRelease(input, prepare) {
-  let tree;
+  let observed;
   try {
     if (!prepare && input.manifest === undefined) throw Error();
-    tree = observeTree(input);
+    observed = observeTree(input);
   } catch (error) {
     if (input.productionErrors) throw error;
     return { ok: false, code: 'tree' };
   }
+  const { entries: tree, parent } = observed;
   const checked = [];
   let configuration;
   try {
@@ -372,6 +376,7 @@ async function observeRelease(input, prepare) {
       ok: true,
       tree: tree.map(({ path, mode, blobSha, sha256 }) => ({ path, mode, blobSha, sha256 })),
       stagingDir: stage,
+      ...(prepare && parent && { parent }),
     };
   } catch {
     if (stage) await fs.rm(stage, { recursive: true, force: true }).catch(() => {});
