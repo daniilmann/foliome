@@ -42,7 +42,7 @@ Prepare `~/foliome-first-install.json` in the owner's private home with mode `06
 
 Optionally prepare `~/foliome-archives` as a private directory (mode `0700`) containing the release files named `node`, `codex`, `playwrightCore`, and `pfHelper` (regular files, mode `0600`). Save the release asset `foliome-pf-arm64` as `pfHelper`. The files must be nonempty, with size limits of 128 MiB, 256 MiB, 32 MiB, and 1 MiB respectively. When the directory is absent, the installer downloads the release files under the owner account. A prepared directory with a missing or invalid file stops installation. Keep the originals for retries.
 
-Replace `APPROVED_INITIAL_SHA` in the command below. For approved recovery of an interrupted v1.0.12 installation, change the fourth argument from `fresh` to `reuse-v1.0.12`. That path verifies the previous base and binds the existing executor to the approved SHA. It moves the former root files into a protected backup and keeps the executor identity, home, and developer SSH configuration. Enter the administrator password at the Terminal prompt. Then open the official device sign-in link shown by Codex and complete sign-in in the browser. The command opens Foliome after the sign-in attempt. A failed Codex sign-in leaves the local application available.
+Replace `APPROVED_INITIAL_SHA` in the command below. For approved recovery of an interrupted v1.0.12 installation, change the fourth argument from `fresh` to `reuse-v1.0.12`. That path verifies the previous base and binds the existing executor to the approved SHA. It moves the former root files into a protected backup and keeps the executor identity, home, and developer SSH configuration. For a fresh installation, save the attempt ID printed before setup. Enter the administrator password at the Terminal prompt. Then open the official device sign-in link shown by Codex and complete sign-in in the browser. The command opens Foliome after the sign-in attempt. A failed Codex sign-in leaves the local application available.
 
 ```sh
 /usr/bin/env -i PATH=/usr/bin:/bin LC_ALL=C HOME=/dev/null \
@@ -50,6 +50,66 @@ Replace `APPROVED_INITIAL_SHA` in the command below. For approved recovery of an
   GIT_ALLOW_PROTOCOL=https /bin/sh -se -- 'APPROVED_INITIAL_SHA' "$HOME/foliome-first-install.json" "$HOME/foliome-archives" fresh <<'FOLIOME'
 sha=$1
 input=$2
+# Initial installation observation
+initial_result() {
+  /usr/bin/perl - "$@" <<'INITIAL_RESULT'
+use strict;
+use warnings;
+use Fcntl qw(O_CREAT O_EXCL O_NOFOLLOW O_RDONLY O_WRONLY);
+my ($action, $dir, $id) = @ARGV;
+my $unknown = "The result of this installation attempt is not confirmed.\n";
+sub fail { print $unknown if $action eq 'show'; exit($action eq 'validate' ? 1 : 0); }
+$id =~ /\A[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}\z/ or fail();
+if ($action eq 'validate') { exit 0; }
+if ($action eq 'record' && !lstat($dir)) { mkdir($dir, 0700) or fail(); }
+my @d = lstat($dir);
+@d && -d _ && $d[4] == $< && ($d[2] & 07777) == 0700 or fail();
+my $path = "$dir/$id";
+my $expected = "foliome-initial-install-result-v1\n$id\n";
+if ($action eq 'record') {
+  my $temp = "$dir/.$id.$$";
+  sysopen(my $out, $temp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600) or fail();
+  my $ok = print($out $expected);
+  $ok = close($out) && $ok;
+  link($temp, $path) if $ok;
+  unlink($temp);
+  exit 0;
+}
+$action eq 'show' or fail();
+my @s = lstat($path);
+@s && -f _ && $s[4] == $< && ($s[2] & 07777) == 0600 && $s[7] == length($expected) or fail();
+sysopen(my $in, $path, O_RDONLY | O_NOFOLLOW) or fail();
+my @opened = stat($in);
+@opened && $opened[0] == $s[0] && $opened[1] == $s[1] && -f $in &&
+  $opened[4] == $< && ($opened[2] & 07777) == 0600 && $opened[7] == length($expected) or fail();
+my $bytes = '';
+while (length($bytes) <= length($expected)) {
+  my $n = sysread($in, my $chunk, length($expected) + 1 - length($bytes));
+  defined($n) or fail();
+  last if $n == 0;
+  $bytes .= $chunk;
+}
+close($in) && $bytes eq $expected or fail();
+print "This installation attempt completed.\n";
+INITIAL_RESULT
+}
+record_initial_result() { initial_result record "$1" "$2"; }
+show_initial_result() { initial_result show "$1" "$2"; }
+# End initial installation observation
+owner_home=${input%/*}
+results="$owner_home/Library/Application Support/Foliome/data/initial-install-results"
+if [ "${4-}" = status ]; then
+  show_initial_result "$results" "${5-}"
+  exit 0
+fi
+attempt=
+if [ "${4-}" = fresh ]; then
+  candidate=$(/usr/bin/uuidgen 2>/dev/null) || candidate=
+  if [ -n "$candidate" ] && initial_result validate '' "$candidate"; then
+    attempt=$candidate
+    /usr/bin/printf 'Installation attempt ID: %s\n' "$attempt" || :
+  fi
+fi
 case "$sha" in *[!0-9a-f]*|'') echo 'Use the approved 40-character SHA.' >&2; exit 1 ;; esac
 [ "${#sha}" -eq 40 ] || { echo 'Use the approved 40-character SHA.' >&2; exit 1; }
 umask 077
@@ -103,9 +163,17 @@ blob=$(/usr/bin/perl -0777 -ne 'if (/\A100644 blob ([a-f0-9]{40})\tbase\/bootstr
 [ "${#blob}" -eq 40 ]
 git_object_store cat-file blob "$blob" > "$work/bootstrap-root.pl"
 [ "$(git_object_store hash-object -t blob --stdin < "$work/bootstrap-root.pl")" = "$blob" ]
-/usr/bin/env -i /usr/bin/perl "$work/bootstrap-root.pl" --owner "$sha" "$input" "$work" "$4"
+if /usr/bin/env -i /usr/bin/perl "$work/bootstrap-root.pl" --owner "$sha" "$input" "$work" "$4"; then
+  if [ -n "$attempt" ]; then
+    record_initial_result "$results" "$attempt" || :
+  fi
+else
+  exit $?
+fi
 FOLIOME
 ```
+
+To look up a fresh attempt after closing Terminal, run the same complete command with the fourth argument `status` and add the saved attempt ID as the fifth argument. The SHA may remain `APPROVED_INITIAL_SHA`; the input path must be the same. This lookup does not start installation or ask for a password. A completed result means that this attempt's checked bootstrap returned successfully; it does not confirm current readiness. An unknown result includes missing or damaged records and attempts whose result was not saved. Recovery attempts are not recorded.
 
 Release downloads have no programmed time limit; press Ctrl+C to cancel.
 
