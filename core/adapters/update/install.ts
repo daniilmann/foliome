@@ -304,7 +304,7 @@ const ownerUpdateCodes = {
   'release-verification': 'Проверка выпуска не пройдена.',
   'boundary-failed': 'Проверка системных файлов не пройдена.',
   'update-failed': 'Переход не выполнен.',
-  'restore-failed': 'Требуется восстановление системных файлов.',
+  'restore-failed': 'Результат восстановления пока не подтверждён.',
 } as const;
 
 function ownerUpdateStatus(value: Record<string, unknown>): string {
