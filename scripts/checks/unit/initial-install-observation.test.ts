@@ -26,6 +26,11 @@ function readmeParts() {
   const readme = readFileSync('README.md', 'utf8');
   const body = readme.split("<<'FOLIOME'\n")[1]?.split('\nFOLIOME')[0];
   assert.ok(body, 'initial installation shell body is present');
+  assert.equal(
+    createHash('sha256').update(body).digest('hex'),
+    'dbfc1cd5f9210c43e1cf55b098f10c6618481078f3bd8d1d7f569308ea3e086a',
+    'unexpected shell body is never executed',
+  );
   const start = '# Initial installation observation';
   const end = '# End initial installation observation';
   assert.equal(body.split(start).length, 2, 'one observation start marker');
@@ -37,23 +42,6 @@ function readmeParts() {
   assert.match(functions, /\brecord_initial_result\s*\(\s*\)/);
   assert.match(functions, /\bshow_initial_result\s*\(\s*\)/);
   return { body, functions };
-}
-
-function assertNoEarlyResultWrite(body: string, bootstrapStart: number) {
-  const start = '# Initial installation observation';
-  const end = '# End initial installation observation';
-  assert.equal(body.split(start).length, 2, 'one observation start marker');
-  assert.equal(body.split(end).length, 2, 'one observation end marker');
-  const begin = body.indexOf(start);
-  const finish = body.indexOf(end) + end.length;
-  assert.ok(begin < finish && finish <= bootstrapStart, 'definitions precede bootstrap');
-  const beforeBootstrap = body.slice(0, begin) + body.slice(finish, bootstrapStart);
-  assert.doesNotMatch(beforeBootstrap, /\brecord_initial_result\b/, 'no early public writer');
-  assert.doesNotMatch(
-    beforeBootstrap,
-    /\binitial_result\s+['"]?record\b/,
-    'no early underlying record call',
-  );
 }
 
 function shell(script: string, args: string[], home: string) {
@@ -186,49 +174,43 @@ test('status executes the README body against owner fixture without installation
 });
 
 test('wrapper records only a successful bootstrap return, without changing its outcome', () => {
-  const { body, functions } = readmeParts();
-  assert.equal(
-    createHash('sha256').update(functions).digest('hex'),
-    'f22cc144a9c9c83d3f1cef8d243d52c4d98ca205c128a9dc43a0c3b44f3af7ee',
-    'unexpected observer code is never executed',
-  );
+  const { body } = readmeParts();
+  const gitFunction = String.raw`git_object_store() {
+  /usr/bin/git --no-optional-locks --no-replace-objects -C "$work" \
+    -c core.hooksPath=/dev/null -c protocol.allow=never -c protocol.https.allow=always \
+    -c credential.helper= -c http.followRedirects=false -c http.sslVerify=true -c http.proxy= \
+    -c fetch.fsckObjects=true "$@"
+}`;
   const invocation =
     '/usr/bin/env -i /usr/bin/perl "$work/bootstrap-root.pl" --owner "$sha" "$input" "$work" "$4"';
-  const expectedTail = `if ${invocation}; then
-  if [ -n "$attempt" ]; then
-    record_initial_result "$results" "$attempt" || :
-  fi
-else
-  exit $?
-fi`;
-  const start = body.indexOf(`if ${invocation}; then`);
-  assert.ok(start >= 0, 'known bootstrap boundary exists');
-  assertNoEarlyResultWrite(body, start);
-  for (const call of [
-    'record_initial_result "$results" "$attempt"',
-    'initial_result record "$results" "$attempt"',
-  ]) {
-    const mutated = `${body.slice(0, start)}${call}\n${body.slice(start)}`;
-    assert.throws(() => assertNoEarlyResultWrite(mutated, start + call.length + 1));
+  const work = 'work=$(/usr/bin/mktemp -d /private/tmp/foliome-first.XXXXXXXX)';
+  function replaceOnce(source: string, original: string, replacement: string) {
+    assert.equal(source.split(original).length, 2, `one exact boundary: ${original}`);
+    return source.replace(original, () => replacement);
   }
-  assert.equal(body.slice(start).trim(), expectedTail, 'unexpected wrapper tail is never executed');
-  assert.equal(body.split(invocation).length, 2, 'one known bootstrap invocation');
-  const signalTrap = "trap 'exit 1' HUP INT TERM";
-  assert.equal(body.split(signalTrap).length, 2, 'one known signal trap');
-  const tail = body
-    .slice(start)
-    .replace(invocation, 'local_bootstrap --owner "$sha" "$input" "$work" "$4"');
+  const fakeGit = `git_object_store() {
+  case "$1:$2" in
+    init:*|fetch:*|fsck:*) return 0 ;;
+    cat-file:commit) printf 'fixture commit' ;;
+    cat-file:blob) printf 'fixture blob' ;;
+    hash-object:-t) if [ "$3" = commit ]; then printf '%s' "$sha"; else printf '%s' "$fixture_blob"; fi ;;
+    ls-tree:*) printf '100644 blob %s\\tbase/bootstrap-root.pl\\0' "$fixture_blob" ;;
+    *) return 99 ;;
+  esac
+}`;
+  let safe = replaceOnce(body, gitFunction, fakeGit);
+  safe = replaceOnce(safe, work, 'work=$6');
+  safe = replaceOnce(safe, invocation, 'local_bootstrap --owner "$sha" "$input" "$work" "$4"');
   const sha = '0123456789abcdef0123456789abcdef01234567';
 
   fixture((parent, results) => {
-    function run(id: string, outcome: 'success' | 'failure' | 'interrupt') {
-      const script = `${functions}
-sha=$1 input=$2 work=$3 attempt=$5 results=$6 outcome=$7
-${signalTrap}
+    function run(outcome: 'success' | 'failure' | 'interrupt', mutated = false) {
+      const workDir = mkdtempSync(join(parent, 'work-'));
+      const callback = `fixture_blob=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 local_bootstrap() {
   [ "$#" -eq 5 ] && [ "$1" = --owner ] && [ "$2" = "$sha" ] &&
     [ "$3" = "$input" ] && [ "$4" = "$work" ] && [ "$5" = fresh ] || return 90
-  [ ! -e "$results/$attempt" ] && [ ! -L "$results/$attempt" ] || return 91
+  [ -n "$attempt" ] && [ ! -e "$results/$attempt" ] && [ ! -L "$results/$attempt" ] || return 91
   show_initial_result "$results" "$attempt"
   case "$outcome" in
     success) return 0 ;;
@@ -237,40 +219,58 @@ local_bootstrap() {
     *) return 93 ;;
   esac
 }
-${tail}
+outcome=$7
 `;
+      const script = mutated
+        ? replaceOnce(
+            safe,
+            'if local_bootstrap --owner',
+            'action=record\ninitial_result "$action" "$results" "$attempt"\nif local_bootstrap --owner',
+          )
+        : safe;
       return shell(
-        script,
-        [sha, 'inert-input', 'inert-work', 'fresh', id, results, outcome],
+        callback + script,
+        [
+          sha,
+          join(parent, 'input'),
+          join(parent, 'missing-archives'),
+          'fresh',
+          '',
+          workDir,
+          outcome,
+        ],
         parent,
       );
     }
-
-    const success = run(first, 'success');
+    function attempt(stdout: string) {
+      const match = stdout.match(/Installation attempt ID: ([0-9A-F-]+)\n/);
+      assert.ok(match, stdout);
+      return match[1];
+    }
+    const success = run('success');
+    const successId = attempt(success.stdout);
     assert.equal(success.status, 0, success.stderr);
-    assert.equal(success.stdout, unknown);
-    assert.equal(show(results, first, parent), completed);
-    assert.equal(readFileSync(join(results, first), 'utf8'), receipt(first));
-
-    const failure = run(second, 'failure');
-    assert.equal(failure.status, 47, failure.stderr);
-    assert.equal(failure.stdout, unknown);
-    assert.equal(existsSync(join(results, second)), false);
-    assert.equal(show(results, second, parent), unknown);
-
-    const interrupted = run(second, 'interrupt');
-    assert.equal(interrupted.status, 1, interrupted.stderr);
-    assert.equal(interrupted.stdout, unknown);
-    assert.equal(existsSync(join(results, second)), false);
-    assert.equal(show(results, second, parent), unknown);
-    assert.equal(readFileSync(join(results, first), 'utf8'), receipt(first));
-
+    assert.ok(success.stdout.endsWith(unknown));
+    assert.equal(readFileSync(join(results, successId), 'utf8'), receipt(successId));
+    for (const [outcome, status] of [
+      ['failure', 47],
+      ['interrupt', 1],
+    ] as const) {
+      const result = run(outcome);
+      const id = attempt(result.stdout);
+      assert.equal(result.status, status, result.stderr);
+      assert.ok(result.stdout.endsWith(unknown));
+      assert.equal(existsSync(join(results, id)), false);
+      assert.equal(show(results, id, parent), unknown);
+    }
     chmodSync(results, 0o755);
-    const unavailable = run(second, 'success');
+    const unavailable = run('success');
+    const unavailableId = attempt(unavailable.stdout);
     assert.equal(unavailable.status, 0, unavailable.stderr);
-    assert.equal(unavailable.stdout, unknown);
+    assert.ok(unavailable.stdout.endsWith(unknown));
     chmodSync(results, 0o700);
-    assert.equal(existsSync(join(results, second)), false);
-    assert.equal(show(results, second, parent), unknown);
+    assert.equal(existsSync(join(results, unavailableId)), false);
+    const mutation = run('success', true);
+    assert.equal(mutation.status, 91, mutation.stderr);
   });
 });
