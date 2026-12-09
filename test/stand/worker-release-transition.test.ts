@@ -502,8 +502,19 @@ test('recovers both rollbacks without migrating or changing their installed base
     if (selection && selection !== (step.label === 'preparation' ? 'prepare' : 'target')) continue;
     for (const phase of ['normal', 'before', 'after'] as const) {
       await t.test(step.label + ' ' + phase, async (t) => {
-        const f = await rootStand(t);
+        const f = await rootStand(t, true);
         await f.seeded(step.to, step.to, step.from);
+        let applied = 0;
+        let marked = 0;
+        f.useMigration({
+          applied: () => false,
+          apply: () => {
+            applied++;
+          },
+          mark: () => {
+            marked++;
+          },
+        });
         const savedBase = await f.read(join(root, planner));
         const tools = await f.read(join(root, 'base/install-production.js'));
         const originalReceipt = await f.json(f.authority);
@@ -519,6 +530,7 @@ test('recovers both rollbacks without migrating or changing their installed base
         if (phase !== 'normal') {
           await interrupted(f, selected, phase);
           await f.recover(step.from, await f.installer.recoveryConfirmation(selected));
+          assert.deepEqual([applied, marked], [0, 0]);
         }
         if (phase === 'before') await pair(f, step.to, step.from, savedBase);
         if (phase !== 'after') await f.install(step.from);
@@ -531,12 +543,15 @@ test('recovers both rollbacks without migrating or changing their installed base
         assert.deepEqual(await f.read(join(root, 'base/install-production.js')), tools);
         assert.deepEqual(f.dataState(), baselineData);
         assert.equal(f.observe().commits, 1);
+        assert.deepEqual([applied, marked], [0, 0]);
         await f.install(step.from);
         await pair(f, step.from, null, savedBase);
         assert.deepEqual(await f.read('/private/etc/ssh/authorized_keys/dev'), devKey);
         assert.deepEqual(await f.read(join(root, 'base/install-production.js')), tools);
         assert.deepEqual(f.dataState(), baselineData);
         assert.equal(f.observe().commits, 1);
+        assert.deepEqual([applied, marked], [0, 0]);
+        t.diagnostic('checkpoint=rollback-migration-effects apply=0 mark=0');
         t.diagnostic('checkpoint=rollback-exact-repeat-preserved-base-and-data');
         await f.handoff(step.to);
         await assert.rejects(
