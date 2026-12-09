@@ -117,7 +117,7 @@ function errorCode(value: unknown) {
   return object(object(value).error).code;
 }
 
-test('согласует MCP и объявляет только ограниченные инструменты', async () => {
+async function checkRestrictedInventory() {
   const create = await loadMcp();
   const f = fixture();
   const handler = create(f.ports);
@@ -152,9 +152,9 @@ test('согласует MCP и объявляет только ограниче
   assert.deepEqual(Object.keys(object(options.properties)), ['deep']);
   assert.equal(object(object(options.properties).deep).type, 'boolean');
   assert.deepEqual(f.calls, []);
-});
+}
 
-test('tools/list объявляет для всех трёх инструментов ровно readOnlyHint: true', async () => {
+async function checkReadOnlyAnnotations() {
   const create = await loadMcp();
   const f = fixture();
   const handler = create(f.ports);
@@ -165,7 +165,7 @@ test('tools/list объявляет для всех трёх инструмен�
     assert.deepEqual(tool.annotations, { readOnlyHint: true }, string(tool.name));
   }
   assert.deepEqual(f.calls, []);
-});
+}
 
 test('tools/list с числовым progressToken возвращает тот же список инструментов', async () => {
   const create = await loadMcp();
@@ -378,7 +378,7 @@ test('tools/list отклоняет каждый ключ метаданных, 
   assert.deepEqual(f.calls, []);
 });
 
-test('tools/list и tools/call отклоняют неверные метаданные и неизвестные параметры', async () => {
+async function checkInvalidMetadataEnvelopes() {
   const invalidParams = [
     { _meta: null },
     { _meta: [] },
@@ -407,6 +407,21 @@ test('tools/list и tools/call отклоняют неверные метада�
     }
   }
   assert.deepEqual(f.calls, []);
+}
+
+test('keeps three read only tools and rejects invalid metadata envelopes', async (t: import('node:test').TestContext) => {
+  await t.test(
+    'согласует MCP и объявляет только ограниченные инструменты',
+    checkRestrictedInventory,
+  );
+  await t.test(
+    'tools/list объявляет для всех трёх инструментов ровно readOnlyHint: true',
+    checkReadOnlyAnnotations,
+  );
+  await t.test(
+    'tools/list и tools/call отклоняют неверные метаданные и неизвестные параметры',
+    checkInvalidMetadataEnvelopes,
+  );
 });
 
 test('tools/call с progressToken сохраняет строгую проверку инструментов и аргументов', async () => {
