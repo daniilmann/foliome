@@ -230,6 +230,8 @@ async function createInstalled(options: Options) {
   let finishLogin: Collector['finishLoginObservation'] | undefined;
   let clearSourceNavigation: ((failure?: NavigationFailure) => void) | undefined;
   let closeLoginDiagnostic: (() => void) | undefined;
+  let interruptLoginDiagnostic: (() => void) | undefined;
+  let debugEnabled = false;
   let finishLoginDiagnostic: ((result: ConfirmationResult | 'failed') => void) | undefined;
   let sourceNavigationPending = () => false;
   let preparationBusy = false;
@@ -443,6 +445,7 @@ async function createInstalled(options: Options) {
     trace({ operation: 'session-revoke', outcome: 'closed' });
     closeLoginDiagnostic?.();
     closeLoginDiagnostic = undefined;
+    interruptLoginDiagnostic = undefined;
     finishLoginDiagnostic = undefined;
     revokeChannel();
     clearSourceNavigation?.();
@@ -576,7 +579,10 @@ async function createInstalled(options: Options) {
           if (closed || generation !== token || diagnosticEnded || sequence >= 2_000) return;
           if (event.reason === 'document-commit' || event.reason === 'document-opened')
             diagnosticDocument = event.document;
-          if (event.reason === 'confirmation-slice') {
+          if (
+            event.reason === 'confirmation-slice' ||
+            event.reason === 'confirmation-unavailable'
+          ) {
             if (confirmationDocument !== undefined) return;
             confirmationDocument = event.document;
           }
@@ -600,11 +606,13 @@ async function createInstalled(options: Options) {
             return;
           }
         };
-        const sliceConfirmation = () => {
+        interruptLoginDiagnostic = () => diagnose({ reason: 'trace-gap' });
+        const noteUnavailableConfirmation = () => {
           if (diagnosticDocument !== undefined)
-            diagnose({ reason: 'confirmation-slice', document: diagnosticDocument });
+            diagnose({ reason: 'confirmation-unavailable', document: diagnosticDocument });
         };
         finishLoginDiagnostic = (outcome) => {
+          if (confirmationDocument === undefined) noteUnavailableConfirmation();
           if (confirmationDocument === undefined) return;
           const document = confirmationDocument;
           const decision = outcome === 'failed' ? 'internal' : outcome;
@@ -1033,7 +1041,7 @@ async function createInstalled(options: Options) {
             ) {
               discardNavigation(
                 navigation?.committed && !navigation.transferred
-                  ? 'target-context-replaced'
+                  ? 'navigation-replaced'
                   : 'document-replaced',
               );
               navigation = nextForm ?? newNavigation();
@@ -1665,7 +1673,7 @@ async function createInstalled(options: Options) {
           diagnose({ reason: 'navigation-listeners-ready' });
           finishLogin = async (_finalize, _report, _trace, _loader, pendingReason) => {
             const waiting = () => {
-              sliceConfirmation();
+              noteUnavailableConfirmation();
               pendingReason?.('waiting-navigation');
               return 'login-pending' as const;
             };
@@ -1682,7 +1690,8 @@ async function createInstalled(options: Options) {
               // Only this already committed form can benefit from delayed CDP delivery.
               const currentTransfer = () =>
                 sourceCurrent() && navigation === attempt && attempt.matching;
-              if (!attempt.transferred) sliceConfirmation();
+              if (!attempt.transferred && diagnosticDocument !== undefined)
+                diagnose({ reason: 'confirmation-waiting', document: diagnosticDocument });
               const ready = attempt.transferred
                 ? currentTransfer()
                 : await waitForCommittedLoginTransition(attempt, currentTransfer);
@@ -1758,7 +1767,7 @@ async function createInstalled(options: Options) {
               })
               .catch(() => {
                 if (!closed && generation === token) {
-                  sliceConfirmation();
+                  noteUnavailableConfirmation();
                   finishLoginDiagnostic?.('failed');
                   trace(
                     {
@@ -1964,7 +1973,11 @@ async function createInstalled(options: Options) {
       page: owner,
       rows: runtime.rows,
       logEvents: runtime.logEvents,
-      onLogLevel: log.setLevel,
+      onLogLevel: (level) => {
+        if (debugEnabled && level !== 'debug') interruptLoginDiagnostic?.();
+        log.setLevel(level);
+        debugEnabled = level === 'debug';
+      },
       onOpen: () => openSource(false),
       onRelease: options.supervisedRelease
         ? async (sha) => {

@@ -513,13 +513,34 @@ test('verifies saved login trace continuity and rejects incomplete or mixed reco
 
   await withLog(async ({ log, directory, unavailable }) => {
     log.beginSession('synthetic-debug-off');
+    log.write({ level: 'debug', code: 'browser-event' });
     for (const row of chain) log.write(row);
+    log.write({ level: 'error', code: 'protocol-unavailable' });
     await log.drain();
-    const disabled = savedDiagnostics((await records(directory)).rows);
+    const disabledRows = (await records(directory)).rows;
+    assert.deepEqual(
+      disabledRows.map(({ code }: { code: string }) => code),
+      ['browser-event', 'protocol-unavailable'],
+    );
+    const disabled = savedDiagnostics(disabledRows);
     assert.throws(() => verifySavedLoginTrace(disabled), {
       message: 'incomplete saved Debug login trace: begin',
     });
-    assert.deepEqual(await readdir(directory), []);
+    log.endSession();
+
+    log.beginSession('synthetic-debug-switch');
+    log.setLevel('debug');
+    for (const row of chain.slice(0, 4)) log.write(row);
+    log.write(diagnostic({ reason: 'trace-gap' }, 4));
+    log.setLevel('error');
+    log.write(diagnostic({ reason: 'observer-ready', ...context }, 5));
+    log.setLevel('debug');
+    for (const [index, row] of chain.slice(4).entries()) log.write({ ...row, sequence: index + 7 });
+    await log.drain();
+    const switched = savedDiagnostics((await records(directory)).rows);
+    assert.throws(() => verifySavedLoginTrace(switched), {
+      message: 'incomplete saved Debug login trace: recording gap',
+    });
     log.endSession();
 
     log.beginSession('synthetic-disk-loss');

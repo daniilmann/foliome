@@ -599,7 +599,7 @@ test('traces observer readiness and one manual evidence outcome per context and 
   ];
   const checks: (() => void)[] = [];
 
-  for (const kind of ['input', 'click', 'enter', 'unavailable'] as const) {
+  for (const kind of ['input', 'click', 'enter', 'unavailable', 'rejected-checkpoint'] as const) {
     const diagnostics: { reason: string }[] = [];
     // The collector port reports semantic rows. The installed application adds the sequence.
     const config = {
@@ -607,7 +607,7 @@ test('traces observer readiness and one manual evidence outcome per context and 
       onLoginDiagnostic: (event: { reason: string }) => diagnostics.push(event),
     };
     const browser = sourceBrowser({
-      holdInitialCheckpoint: kind === 'input',
+      holdInitialCheckpoint: kind === 'input' || kind === 'rejected-checkpoint',
       failInitialScan: kind === 'unavailable',
     });
     browser.commit(sourceUrl, 'original');
@@ -635,6 +635,17 @@ test('traces observer readiness and one manual evidence outcome per context and 
       if (kind === 'unavailable') {
         await assert.rejects(collector.checkpointLogin(), { message: 'internal' });
         check('scan failed', [row('observer-waiting'), row('observer-unavailable')]);
+        continue;
+      }
+      if (kind === 'rejected-checkpoint') {
+        check('initial checkpoint held', [row('observer-waiting')]);
+        browser.source.dispatch('input', browser.password);
+        browser.releaseInitialCheckpoint();
+        check('affected initial checkpoint rejected', [
+          row('manual-input'),
+          row('manual-accepted'),
+          row('observer-unavailable'),
+        ]);
         continue;
       }
       if (kind === 'input') {

@@ -1387,7 +1387,7 @@ test(
         script:
           'void fetch(form.action, post).catch(() => {}); status.textContent = "Review available";',
         posts: 1,
-        code: 'form-cancelled',
+        code: 'navigation-replaced',
       },
       {
         name: 'same document during exchange',
@@ -1611,7 +1611,7 @@ test(
                   {
                     reason: 'attempt-reset',
                     attempt: candidate.attempt,
-                    decision: 'form-cancelled',
+                    decision: 'navigation-replaced',
                   },
                   { reason: 'contexts-cleared', direct: 'lost', transfer: 'none' },
                   { reason: 'document-commit', direct: 'none', transfer: 'none' },
@@ -1836,7 +1836,10 @@ test(
         );
         const [activeLogin, directCurrent, transferCurrent] = scenario.flags;
         const [slice, flags, decision] = findInOrder(full.saved, [
-          { reason: 'confirmation-slice' },
+          {
+            reason:
+              activeLogin === 'unavailable' ? 'confirmation-unavailable' : 'confirmation-slice',
+          },
           {
             reason: 'confirmation-inputs',
             activeLogin,
@@ -1851,6 +1854,10 @@ test(
           },
         ]);
         assert.ok(slice.document);
+        assert.equal(
+          full.saved.filter(({ reason }) => reason === 'confirmation-slice').length,
+          activeLogin === 'unavailable' ? 0 : 1,
+        );
         assert.equal(flags.document, slice.document);
         assert.equal(decision.document, slice.document);
         if (activeLogin !== 'unavailable') {

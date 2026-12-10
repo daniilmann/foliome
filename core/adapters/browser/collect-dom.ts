@@ -2139,7 +2139,9 @@ async function prepare(
       else if (data.type === 'initial-checkpoint') {
         const document = loginDocuments.get(id);
         if (document && !document.affected && !overflow) document.checked = true;
-        if (document) contextRow(context.diagnostic, 'observer-ready', true);
+        if (document && !document.affected && !overflow)
+          contextRow(context.diagnostic, 'observer-ready', true);
+        else contextRow(context.diagnostic, 'observer-unavailable', true);
         if (context.frameId === mainFrameId && context.origin === sourceOrigin)
           config.onLoginDocumentReady?.();
       } else if (data.type === 'edit' || data.type === 'manual') {
@@ -2574,11 +2576,6 @@ async function prepare(
       expectedLoader?: string,
       pendingReason?: (reason: LoginPendingReason) => void,
     ): Promise<'finished' | 'login-pending' | undefined> {
-      const sliceDocument = observedDocument;
-      if (finish && sliceDocument > 0) {
-        confirmationSliced = true;
-        diagnostic({ reason: 'confirmation-slice', document: sliceDocument });
-      }
       if (loginOrigin && frameOrigins.get(mainFrameId) === loginOrigin) {
         if (finish) pendingReason?.('waiting-login-origin');
         return finish ? 'login-pending' : undefined;
@@ -2622,6 +2619,11 @@ async function prepare(
         });
       emit('start');
       phaseStartedAt = performance.now();
+      const sliceDocument = observedDocument;
+      if (finish && sliceDocument > 0) {
+        confirmationSliced = true;
+        diagnostic({ reason: 'confirmation-slice', document: sliceDocument });
+      }
       const manualAtConfirmation = new Map(manualDocuments);
       const loaderAtConfirmation = mainLoaderId;
       const transferredAtConfirmation = transferredLoaderId;

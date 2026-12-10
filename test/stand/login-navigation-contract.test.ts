@@ -13,7 +13,6 @@ const {
   refused,
   signal,
   source,
-  traces: readTraces,
   until,
   workerStand,
 } = require('./support/worker-preparation.ts') as typeof import('./support/worker-preparation.ts');
@@ -451,9 +450,8 @@ async function nativeDiagnostics(t: TestContext, mode: NativeCase) {
             if (mode !== 'after commit deadline') {
               await until(
                 async () =>
-                  (await readTraces(fixture.paths.data)).some(
-                    ({ operation, outcome }) =>
-                      operation === 'login-confirmation' && outcome === 'start',
+                  (await loginDiagnostics(fixture.paths.data)).some(
+                    ({ reason }) => reason === 'confirmation-waiting',
                   ),
                 'owner confirmation reached the waiting collector',
               );
@@ -474,7 +472,7 @@ async function nativeDiagnostics(t: TestContext, mode: NativeCase) {
               await until(
                 async () =>
                   (await loginDiagnostics(fixture.paths.data)).some(
-                    ({ reason }) => reason === 'confirmation-slice',
+                    ({ reason }) => reason === 'confirmation-waiting',
                   ),
                 'owner confirmation reached the waiting collector',
               );
@@ -674,9 +672,12 @@ test(
           'native-post',
           'document-commit',
           'target-context-waiting',
-          'confirmation-slice',
+          'confirmation-waiting',
           'observer-ready',
           'transfer-applied',
+          'confirmation-slice',
+          'confirmation-inputs',
+          'confirmation-result',
         ],
       ],
       [
@@ -685,8 +686,10 @@ test(
           'native-post',
           'document-commit',
           'target-context-waiting',
-          'confirmation-slice',
+          'confirmation-waiting',
           'attempt-reset',
+          'confirmation-unavailable',
+          'confirmation-inputs',
           'confirmation-result',
         ],
       ],
@@ -708,8 +711,10 @@ test(
           'native-post',
           'document-commit',
           'form-evidence-missing',
-          'confirmation-slice',
+          'confirmation-waiting',
           'attempt-expired',
+          'confirmation-unavailable',
+          'confirmation-inputs',
           'confirmation-result',
         ],
       ],
@@ -736,6 +741,14 @@ test(
           assert.ok(
             rows.every(({ attempt }) => attempt === undefined || attempt === first.attempt),
           );
+          if (mode === 'replaced target' || mode === 'after commit deadline') {
+            const inputs = rows.find(({ reason }) => reason === 'confirmation-inputs')!;
+            assert.deepEqual(
+              [inputs.activeLogin, inputs.directCurrent, inputs.transferCurrent],
+              ['unavailable', 'unavailable', 'unavailable'],
+            );
+            assert.ok(saved.every(({ reason }) => reason !== 'confirmation-slice'));
+          }
           if (mode === 'replaced target') {
             assert.equal(rows.at(-1)?.decision, 'waiting-navigation');
             assert.equal(

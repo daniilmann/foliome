@@ -108,6 +108,7 @@ function verifySavedLoginTraceImpl(
   const attempts = new Map<number, { terminal: boolean; openAtSlice: boolean }>();
   let confirmation: number | undefined;
   let inputsSeen = false;
+  let confirmationUnavailable = false;
   const local = (value: number) => Number.isSafeInteger(value) && value > 0;
   const projection = saved.map(({ at, sessionId: preparation, ...row }, index) => {
     incomplete(preparation === sessionId, 'mixed preparations');
@@ -168,9 +169,10 @@ function verifySavedLoginTraceImpl(
         attempt.openAtSlice = true;
       }
     }
-    if (row.reason === 'confirmation-slice') {
+    if (row.reason === 'confirmation-slice' || row.reason === 'confirmation-unavailable') {
       incomplete(confirmation === undefined && row.document !== undefined, 'confirmation slice');
       confirmation = row.document;
+      confirmationUnavailable = row.reason === 'confirmation-unavailable';
     }
     if (row.reason === 'confirmation-inputs' || row.reason === 'confirmation-result') {
       incomplete(
@@ -185,6 +187,10 @@ function verifySavedLoginTraceImpl(
           'confirmation input states',
         );
         incomplete(!flags.includes('unavailable') || row.decision, 'unavailable input reason');
+        incomplete(
+          !confirmationUnavailable || flags.every((flag) => flag === 'unavailable'),
+          'unavailable confirmation inputs',
+        );
         inputsSeen = true;
       } else {
         incomplete(index === saved.length - 1, 'extra confirmation result');

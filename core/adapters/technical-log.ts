@@ -416,6 +416,12 @@ function create({ directory, now, onUnavailable }: Options) {
       const event = checked(value);
       const session = current;
       if (!session || session.failed || session.failurePending) return;
+      if (
+        event.code === 'preparation-trace' &&
+        event.operation === 'login-diagnostic' &&
+        level !== 'debug'
+      )
+        return;
       try {
         const item = entry(session, event);
         if (session.day !== item.day) {
