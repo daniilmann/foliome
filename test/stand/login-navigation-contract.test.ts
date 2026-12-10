@@ -5,17 +5,8 @@ const { test }: typeof import('node:test') = require('node:test');
 const {
   setTimeout: sleep,
 }: typeof import('node:timers/promises') = require('node:timers/promises');
-const {
-  bounded,
-  content,
-  loginOrigin,
-  noRaw,
-  refused,
-  signal,
-  source,
-  until,
-  workerStand,
-} = require('./support/worker-preparation.ts') as typeof import('./support/worker-preparation.ts');
+const { bounded, content, loginOrigin, noRaw, refused, signal, source, until, workerStand } =
+  require('./support/worker-preparation.ts') as typeof import('./support/worker-preparation.ts');
 
 const {
   findInOrder,
@@ -255,6 +246,7 @@ type NativeCase =
   | 'after request'
   | 'after commit'
   | 'late target'
+  | 'manual before cut'
   | 'replaced target'
   | 'next form';
 
@@ -264,7 +256,12 @@ async function nativeDiagnostics(t: TestContext, mode: NativeCase) {
   const finish = `${loginOrigin}/finish`;
   const account = `${source}/account`;
   const isAccount = (url: string) => url.split('?')[0] === account;
-  const heldMode = ['after request', 'after commit', 'after commit deadline'].includes(mode);
+  const heldMode = [
+    'after request',
+    'after commit',
+    'after commit deadline',
+    'manual before cut',
+  ].includes(mode);
   const targetMode = mode === 'late target' || mode === 'replaced target';
   const outcomes: unknown[] = [];
   let posts = 0;
@@ -310,7 +307,11 @@ async function nativeDiagnostics(t: TestContext, mode: NativeCase) {
         if (isAccount(url))
           return {
             status: 200,
-            html: '<h1>Account information</h1><a href="/next">Next document</a>',
+            html:
+              '<h1>Account information</h1><a href="/next">Next document</a>' +
+              (mode === 'manual before cut'
+                ? '<label>Verification name <input autocomplete="username"></label>'
+                : ''),
           };
         if (url === `${source}/next`) return { status: 200, html: '<h1>Account summary</h1>' };
       },
@@ -442,7 +443,7 @@ async function nativeDiagnostics(t: TestContext, mode: NativeCase) {
           if (mode !== 'after commit deadline')
             refused(await client.call('snapshot'), 'session-unavailable');
           assert.equal(fixture.launches.length, 0);
-          if (targetMode || mode === 'after commit deadline') {
+          if (targetMode || mode === 'after commit deadline' || mode === 'manual before cut') {
             const confirm = fixture.confirm(
               mode === 'after commit deadline' ? navigationDeadlineMs + 6_000 : undefined,
             );
@@ -459,6 +460,24 @@ async function nativeDiagnostics(t: TestContext, mode: NativeCase) {
               if (mode === 'replaced target') {
                 await page.getByRole('link', { name: 'Next document' }).click();
                 await page.getByRole('heading', { name: 'Account summary' }).waitFor();
+              } else if (mode === 'manual before cut') {
+                await page
+                  .getByLabel('Verification name', { exact: true })
+                  .fill('fixture-operator');
+                await until(async () => {
+                  const trace = await loginDiagnostics(fixture.paths.data);
+                  const waiting = trace.find(({ reason }) => reason === 'confirmation-waiting');
+                  return (
+                    waiting !== undefined &&
+                    trace.some(
+                      ({ reason, sequence, document }) =>
+                        reason === 'manual-accepted' &&
+                        sequence > waiting.sequence &&
+                        document === waiting.document,
+                    )
+                  );
+                }, 'ordinary manual evidence reaches the target before the confirmation cut');
+                browser.release();
               } else browser.release();
             }
             if (mode === 'after commit deadline') {
@@ -492,7 +511,16 @@ async function nativeDiagnostics(t: TestContext, mode: NativeCase) {
             }
             await fixture.confirm();
           }
-          if (['GET', 'after request', 'after commit', 'late target', 'next form'].includes(mode)) {
+          if (
+            [
+              'GET',
+              'after request',
+              'after commit',
+              'late target',
+              'manual before cut',
+              'next form',
+            ].includes(mode)
+          ) {
             assert.deepEqual(outcomes, ['confirmed']);
             await until(
               () => fixture.launches.length === 1,
@@ -681,6 +709,20 @@ test(
         ],
       ],
       [
+        'manual before cut',
+        [
+          'native-post',
+          'document-commit',
+          'confirmation-waiting',
+          'manual-accepted',
+          'form-evidence-late',
+          'transfer-applied',
+          'confirmation-slice',
+          'confirmation-inputs',
+          'confirmation-result',
+        ],
+      ],
+      [
         'replaced target',
         [
           'native-post',
@@ -749,11 +791,18 @@ test(
             );
             assert.ok(saved.every(({ reason }) => reason !== 'confirmation-slice'));
           }
+          if (mode === 'manual before cut') {
+            assert.equal(
+              rows.find(({ reason }) => reason === 'confirmation-inputs')?.directCurrent,
+              'yes',
+            );
+            assert.ok(saved.every(({ reason }) => reason !== 'manual-after-slice'));
+          }
           if (mode === 'replaced target') {
             assert.equal(rows.at(-1)?.decision, 'waiting-navigation');
             assert.equal(
               rows.find(({ reason }) => reason === 'attempt-reset')?.decision,
-              'target-context-replaced',
+              'navigation-replaced',
             );
             assert.ok(saved.every(({ reason }) => reason !== 'transfer-applied'));
           }

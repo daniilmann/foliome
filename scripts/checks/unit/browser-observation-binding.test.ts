@@ -830,6 +830,9 @@ test('traces document generations and the exact causes of lost login evidence', 
               : { reason: 'binding-context-unavailable', document: 1 };
           check('late binding ignored', [ignored], 'manual-accepted', 'manual-repeat');
         }
+        // Losing an unchecked edited context preserves the refusal to accept a checkpoint.
+        const readiness = evidence === 'direct' ? 'observer-unavailable' : 'observer-ready';
+        const otherReadiness = evidence === 'direct' ? 'observer-ready' : 'observer-unavailable';
         if (
           reason === 'document-commit' ||
           reason === 'document-opened' ||
@@ -845,14 +848,14 @@ test('traces document generations and the exact causes of lost login evidence', 
             document: reason === 'context-destroyed' ? 1 : 2,
             context: 3,
           };
-          check('replacement ready', [{ reason: 'observer-ready', ...replacement }]);
+          check('replacement checkpoint', [{ reason: readiness, ...replacement }], otherReadiness);
           report(nextId, 'manual');
           assert.equal(marked(), true);
           check('manual evidence in replacement', [{ reason: 'manual-accepted', ...replacement }]);
         }
         if (reason === 'observer-resumed' || reason === 'observer-restored') {
           report(mainId, 'initial-checkpoint');
-          check('resumed context ready', [{ reason: 'observer-ready', ...main }]);
+          check('resumed context checkpoint', [{ reason: readiness, ...main }], otherReadiness);
         }
       } finally {
         await collector.close();

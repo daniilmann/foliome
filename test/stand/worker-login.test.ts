@@ -993,7 +993,7 @@ test(
   'reconstructs one complete login diagnostic chain from the actual Chrome run',
   matrix,
   async (t) => {
-    async function run(debug: boolean) {
+    async function run(debug: boolean, switchDebug = false) {
       const browser = watchLoginDelivery();
       const outcomes: unknown[] = [];
       const overview = `${source}/overview`;
@@ -1157,6 +1157,10 @@ test(
 
           refused(await client.call('snapshot'), 'session-unavailable');
           assert.equal(fixture.launches.length, 0);
+          if (switchDebug) {
+            await fixture.debug('error');
+            await fixture.debug();
+          }
           await fixture.confirm();
           await visiblePending(fixture.ownerPage);
           confirmationView = await fixture.ownerPage.locator('body').innerText();
@@ -1180,6 +1184,8 @@ test(
     const full = await run(true);
     const debugOff = await run(false);
     assert.equal(debugOff.confirmationView, full.confirmationView);
+    const switched = await run(true, true);
+    assert.equal(switched.confirmationView, full.confirmationView);
     function verifyPreTag(observed: Awaited<ReturnType<typeof run>>) {
       const results = observed.saved.filter(({ reason }) => reason === 'confirmation-result');
       assert.ok(results.length <= 1, 'one saved confirmation decision');
@@ -1296,6 +1302,15 @@ test(
     assert.throws(() => verifyPreTag(debugOff), {
       message: 'incomplete saved Debug login trace: begin',
     });
+    const [gap, resumed] = findInOrder(switched.saved, [
+      { reason: 'trace-gap' },
+      { reason: 'confirmation-slice' },
+    ]);
+    assert.equal(switched.saved.filter(({ reason }) => reason === 'trace-gap').length, 1);
+    assert.equal(resumed.sequence, gap.sequence + 1);
+    assert.throws(() => verifyPreTag(switched), {
+      message: 'incomplete saved Debug login trace: recording gap',
+    });
     const chain = verifyPreTag(full);
     const missingFragment = full.saved
       .filter(({ reason, transfer }) => reason !== 'same-document' || transfer !== 'preserved')
@@ -1387,7 +1402,7 @@ test(
         script:
           'void fetch(form.action, post).catch(() => {}); status.textContent = "Review available";',
         posts: 1,
-        code: 'navigation-replaced',
+        code: 'form-cancelled',
       },
       {
         name: 'same document during exchange',

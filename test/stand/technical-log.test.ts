@@ -528,21 +528,6 @@ test('verifies saved login trace continuity and rejects incomplete or mixed reco
     });
     log.endSession();
 
-    log.beginSession('synthetic-debug-switch');
-    log.setLevel('debug');
-    for (const row of chain.slice(0, 4)) log.write(row);
-    log.write(diagnostic({ reason: 'trace-gap' }, 4));
-    log.setLevel('error');
-    log.write(diagnostic({ reason: 'observer-ready', ...context }, 5));
-    log.setLevel('debug');
-    for (const [index, row] of chain.slice(4).entries()) log.write({ ...row, sequence: index + 7 });
-    await log.drain();
-    const switched = savedDiagnostics((await records(directory)).rows);
-    assert.throws(() => verifySavedLoginTrace(switched), {
-      message: 'incomplete saved Debug login trace: recording gap',
-    });
-    log.endSession();
-
     log.beginSession('synthetic-disk-loss');
     log.setLevel('debug');
     await rm(directory, { recursive: true });

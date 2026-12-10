@@ -545,11 +545,13 @@ function createSupport() {
       const headers = await reply.request().allHeaders();
       assert.ok(headers.origin === owner, 'trusted owner origin');
     }
-    async function debug() {
-      await ownerPage.goto(`${owner}/`);
-      await ownerPage.getByRole('link', { name: 'Технический журнал' }).click();
-      await ownerPage.locator('select').selectOption('debug');
+    async function debug(level: 'debug' | 'error' = 'debug') {
+      if (new URL(ownerPage.url()).origin !== owner) await ownerPage.goto(`${owner}/`);
+      const diagnostics = ownerPage.getByRole('link', { name: 'Технический журнал' });
+      await diagnostics.click();
+      await ownerPage.locator('select').selectOption(level);
       await ownerAction('Установить уровень', '/diagnostics/log-level');
+      await diagnostics.waitFor();
     }
     async function open() {
       if (new URL(ownerPage.url()).origin !== owner) await ownerPage.goto(`${owner}/`);
