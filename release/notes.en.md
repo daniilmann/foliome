@@ -1,5 +1,5 @@
-# Foliome 1.0.27
+# Foliome 1.0.26
 
-The installed worker uses direct Foliome tools for controlled reading after the owner confirms the source session. The installer reads back the new worker command and verifies it before confirming the transition.
+After a fresh installation, the Terminal command can look up the result using its attempt ID. After an interrupted update or rollback, the launcher can reread the confirmed result of the same attempt. An update canceled at the password prompt can be retried from its current verified card.
 
-Install this release from the verified v1.0.26 base and app. The update and recovery checks still apply. The read-only status lookup can show a saved result of an earlier attempt.
+The trusted base retains the existing worker command on this first step. Accept the update from the v1.0.25 app on the v1.0.24 base. The installation checks still apply. Lookup of a prior attempt requires a saved result for that attempt.
