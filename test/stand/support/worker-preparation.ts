@@ -244,6 +244,7 @@ function createSupport() {
     ports?(ports: Ports, file: string): void;
     response?(request: Request): FixtureResponse | undefined;
     document?(cdp: CDPSession): void;
+    confirmation?(result: unknown): void;
     run?: RunProcess;
     wire?(record: Wire): void;
     reply?(record: Wire): ToolReply | undefined;
@@ -313,6 +314,14 @@ function createSupport() {
         };
         hooks.ports?.(ports, paths.database);
         runtime = realRuntime(ports, config);
+        if (hooks.confirmation) {
+          const confirmLogin = runtime.confirmLogin.bind(runtime);
+          runtime.confirmLogin = async (...args) => {
+            const result = await confirmLogin(...args);
+            hooks.confirmation?.(result);
+            return result;
+          };
+        }
         const createHandler = runtime.createHandler.bind(runtime);
         runtime.createHandler = () => {
           const handler = createHandler();

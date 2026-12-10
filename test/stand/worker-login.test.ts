@@ -820,3 +820,121 @@ test('accepts one confirmation only after current manual input', matrix, async (
     });
   });
 });
+
+test('distinguishes confirmation waiting reasons without changing admission', matrix, async (t) => {
+  const formText = 'В окне источника ещё видна форма входа';
+  const manualText = 'Foliome не связал ручной ввод с открытым документом';
+  const cases = [
+    { name: '6.15 active-login', reason: 'active-login', texts: [formText] },
+    { name: '6.15 manual-not-current', reason: 'manual-not-current', texts: [manualText] },
+    {
+      name: '6.15 active-login-and-manual-not-current',
+      reason: 'active-login-and-manual-not-current',
+      texts: [formText, manualText],
+    },
+    {
+      name: '6.16 waiting-navigation',
+      reason: 'waiting-navigation',
+      texts: ['Страница источника ещё загружается'],
+    },
+    {
+      name: '6.16 waiting-login-origin',
+      reason: 'waiting-login-origin',
+      texts: ['Вход открыт на странице авторизации'],
+    },
+  ] as const;
+
+  for (const scenario of cases) {
+    await t.test(scenario.name, timeout, async (t) => {
+      const outcomes: unknown[] = [];
+      await workerStand(
+        t,
+        {
+          confirmation: (result) => outcomes.push(result),
+          response(request) {
+            if (scenario.reason === 'waiting-login-origin') {
+              if (request.url === `${source}/overview`)
+                return { status: 302, location: `${loginOrigin}/login` };
+              if (request.url === `${loginOrigin}/login`) return { status: 200, html: loginForm };
+            }
+            if (request.url === `${source}/next`) {
+              if (scenario.reason === 'waiting-navigation') return { stall: true };
+              if (scenario.reason === 'manual-not-current')
+                return { status: 200, html: '<h1>Overview heading</h1>' };
+            }
+          },
+        },
+        async (fixture) => {
+          await fixture.open();
+          const page = fixture.sourcePage();
+          const client = await fixture.connect();
+          await fixture.input();
+          if (
+            scenario.reason === 'manual-not-current' ||
+            scenario.reason === 'active-login-and-manual-not-current'
+          ) {
+            await Promise.all([
+              page.waitForURL(`${source}/next`),
+              page.getByRole('link', { name: 'Next page' }).click(),
+            ]);
+            if (scenario.reason === 'manual-not-current')
+              assert.equal(await page.locator('form').count(), 0);
+          }
+          if (scenario.reason === 'waiting-navigation') {
+            await page.getByRole('link', { name: 'Next page' }).click({ noWaitAfter: true });
+            await until(
+              () =>
+                fixture.requests.some(({ url, accepted }) => url === `${source}/next` && accepted),
+              'BLOCKED: tracked navigation reached the held request',
+            );
+          }
+          if (scenario.reason === 'waiting-login-origin')
+            assert.equal(page.url(), `${loginOrigin}/login`);
+          if (
+            scenario.reason === 'active-login' ||
+            scenario.reason === 'active-login-and-manual-not-current'
+          )
+            assert.equal(await page.getByLabel('Password', { exact: true }).isVisible(), true);
+
+          refused(await client.call('current_task'), 'session-unavailable');
+          assert.equal(fixture.launches.length, 0);
+          await fixture.confirm();
+          await visiblePending(fixture.ownerPage);
+          refused(await client.call('current_task'), 'session-unavailable');
+          refused(await client.call('snapshot'), 'session-unavailable');
+          assert.equal(fixture.launches.length, 0);
+          assert.equal(savedSnapshots(fixture.paths.database).length, 0);
+          const body = await fixture.ownerPage.locator('body').innerText();
+          noRaw(body);
+          assert.ok(!body.includes(source) && !body.includes(loginOrigin));
+          for (const text of scenario.texts)
+            assert.ok(body.includes(text), `missing safe text: ${text}`);
+          if (
+            scenario.reason === 'waiting-navigation' ||
+            scenario.reason === 'waiting-login-origin'
+          )
+            assert.ok(!body.includes(manualText), 'navigation is not a missing manual action');
+          assert.deepEqual(outcomes, [scenario.reason]);
+        },
+      );
+    });
+  }
+
+  await t.test('6.15 one confirmation after current manual input', timeout, async (t) => {
+    const outcomes: unknown[] = [];
+    await workerStand(t, { confirmation: (result) => outcomes.push(result) }, async (fixture) => {
+      await fixture.open();
+      const client = await fixture.connect();
+      await fixture.finishInput();
+      refused(await client.call('current_task'), 'session-unavailable');
+      assert.equal(fixture.launches.length, 0);
+      assert.deepEqual(outcomes, []);
+      await fixture.confirm();
+      await until(() => fixture.launches.length === 1, 'one worker after one confirmation');
+      assert.deepEqual(outcomes, ['confirmed']);
+      content(await client.call('current_task'), 'first task after confirmation');
+      assert.equal(fixture.launches.length, 1);
+      assert.equal(await fixture.ownerPage.getByRole('button', { name: confirmLabel }).count(), 0);
+    });
+  });
+});
