@@ -128,20 +128,23 @@ async function suite(events) {
   const reasons = new Set();
   const failures = new Set();
   const omitted = [];
+  const terminals = new Map();
   let root;
   for await (const { type, data } of events) {
     if (type === 'test:start' && data.nesting === 0) root = data;
     if (type !== 'test:pass' && type !== 'test:fail') continue;
+    const identity = {
+      file: data.file && relative(process.cwd(), data.file),
+      root: root && data.file === root.file ? root.name : null,
+      name: data.name,
+      nesting: data.nesting,
+    };
+    const key = JSON.stringify([identity.file, identity.root, identity.name, identity.nesting]);
+    terminals.set(key, (terminals.get(key) ?? 0) + 1);
     const kind = omission(data);
     if (kind) {
       counts[kind === 'skip' ? 'skipped' : 'todo']++;
-      omitted.push({
-        kind,
-        file: data.file && relative(process.cwd(), data.file),
-        root: root && data.file === root.file ? root.name : null,
-        name: data.name,
-        nesting: data.nesting,
-      });
+      omitted.push({ kind, ...identity });
     } else if (type === 'test:pass') {
       counts.passed++;
     } else {
@@ -152,7 +155,18 @@ async function suite(events) {
       (result.state === 'FAIL' ? failures : reasons).add(result.reason);
     }
   }
-  return { ...counts, reasons: [...reasons].sort(), failures: [...failures].sort(), omitted };
+  const duplicates = [
+    ...new Set(
+      omitted.map((item) => JSON.stringify([item.file, item.root, item.name, item.nesting])),
+    ),
+  ].filter((key) => terminals.get(key) > 1);
+  return {
+    ...counts,
+    reasons: [...reasons].sort(),
+    failures: [...failures].sort(),
+    omitted,
+    duplicates,
+  };
 }
 
 // Test stdout and test error contents never form part of the report.

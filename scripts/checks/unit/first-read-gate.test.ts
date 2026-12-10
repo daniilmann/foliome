@@ -122,6 +122,14 @@ test('reports all independent rows and blocks a missing required observation', a
   );
   await t.test('required suite omissions need exact independent evidence', suiteContract);
   await t.test(
+    'native preparation applicability requires complete separate observations',
+    applicabilityContract,
+  );
+  await t.test(
+    'suite preserves inapplicable omissions without resolving them',
+    applicabilitySuiteContract,
+  );
+  await t.test(
     'documents metadata grants no official execution and missing source stays blocked',
     async (t) => {
       const tools = join(dir, 'tools');
@@ -451,7 +459,11 @@ async function suiteContract(t: import('node:test').TestContext) {
       env: NodeJS.ProcessEnv,
       signal: AbortSignal,
       evidence?: Map<string, { row: string }>,
-    ): Promise<{ actual?: string; reason?: string; metadata: { resolved: unknown[] } }>;
+    ): Promise<{
+      actual?: string;
+      reason?: string;
+      metadata: { resolved: unknown[]; omitted: unknown[] };
+    }>;
   };
   const omitted = "await t.test('native branch', { skip: true }, () => {});";
   const todo = "await t.test('native branch', { todo: true }, () => {});";
@@ -459,24 +471,32 @@ async function suiteContract(t: import('node:test').TestContext) {
     ['', 'native branch', 'completed', 0],
     [omitted, 'other branch', 'required-test-skipped', 0],
     [omitted, 'native branch', 'completed', 1],
-    [omitted + omitted, 'native branch', 'required-test-skipped', 1],
+    [omitted + omitted, 'native branch', 'required-test-skipped', 0],
+    [
+      "await t.test('native branch', () => {});" + omitted,
+      'native branch',
+      'required-test-skipped',
+      0,
+    ],
     [todo, 'native branch', 'required-test-todo', 0],
-  ] as const) {
-    await fs.writeFile(
-      join(dir, file),
-      `
+  ] as const)
+    await t.test(`${body} / ${key}`, async () => {
+      await fs.writeFile(
+        join(dir, file),
+        `
       const { test } = require('node:test');
       test('root', async (t) => {
         await t.test('independent branch', () => {});
         ${body}
       });
     `,
-    );
-    const exact = new Map([[JSON.stringify([file, 'root', key, 1]), { row: 'native' }]]);
-    const result = await runSuite(dir, 'test:stand', environment(dir), t.signal, exact);
-    assert.equal(result.actual ?? result.reason, expected);
-    assert.equal(result.metadata.resolved.length, resolved);
-  }
+      );
+      const exact = new Map([[JSON.stringify([file, 'root', key, 1]), { row: 'native' }]]);
+      const result = await runSuite(dir, 'test:stand', environment(dir), t.signal, exact);
+      assert.equal(result.actual ?? result.reason, expected);
+      assert.equal(result.metadata.omitted.length, body === omitted + omitted ? 2 : body ? 1 : 0);
+      assert.equal(result.metadata.resolved.length, resolved);
+    });
 
   const commits = { prepare: '1'.repeat(40), target: '2'.repeat(40), baselineApp: '3'.repeat(40) };
   const name = 'stock legacy Code Mode without host';
@@ -485,6 +505,12 @@ async function suiteContract(t: import('node:test').TestContext) {
   const legacyKey = JSON.stringify([legacyFile, root, name, 1]);
   const archiveSha256 = 'a'.repeat(64);
   const archives = {
+    prepare: {
+      observation: {
+        actual: 'artifact-bytes-verified',
+        metadata: { codexArchive: { sha256: 'c'.repeat(64) } },
+      },
+    },
     baselineApp: {
       observation: {
         actual: 'artifact-bytes-verified',
@@ -511,19 +537,496 @@ async function suiteContract(t: import('node:test').TestContext) {
       ],
     },
   };
-  const expected = { verifierSha: commits.prepare, artifactSha: commits.baselineApp };
-  for (const row of [
-    nativePass,
-    { ...nativePass, verifierSha: commits.prepare, artifactSha: commits.target },
-  ])
-    assert.deepEqual(nativeSuiteEvidence('prepare', commits, archives, [row]).get(legacyKey), {
-      ...expected,
-      reason: 'native-test-evidence-missing',
+  const prepareExpected = { verifierSha: commits.prepare, artifactSha: commits.prepare };
+  const preparePass = {
+    ...nativePass,
+    id: 'prepare-worker-legacy',
+    verifierSha: commits.prepare,
+    artifactSha: commits.prepare,
+    observation: {
+      subcases: [
+        { name, state: 'PASS', count: 1, runtime: [{ sha: commits.prepare, binarySha256 }] },
+      ],
+    },
+  };
+  await t.test('prepare exact legacy evidence', () => {
+    assert.deepEqual(
+      nativeSuiteEvidence('prepare', commits, archives, [preparePass]).get(legacyKey),
+      {
+        ...prepareExpected,
+        row: 'prepare-worker-legacy',
+        archiveSha256: 'c'.repeat(64),
+        binarySha256,
+      },
+    );
+  });
+  for (const [label, row] of [
+    ['target row', nativePass],
+    ['foreign verifier', { ...preparePass, verifierSha: commits.target }],
+    ['foreign artifact', { ...preparePass, artifactSha: commits.baselineApp }],
+    ['foreign runtime', { ...preparePass, observation: nativePass.observation }],
+  ] as const)
+    await t.test(label, () => {
+      assert.deepEqual(nativeSuiteEvidence('prepare', commits, archives, [row]).get(legacyKey), {
+        ...prepareExpected,
+        reason: 'native-test-evidence-missing',
+      });
     });
-  assert.deepEqual(
-    nativeSuiteEvidence('prepare', commits, archives, [
-      { ...nativePass, verifierSha: commits.prepare },
-    ]).get(legacyKey),
-    { ...expected, row: '6.4', archiveSha256, binarySha256 },
+  await t.test('unverified prepare archive', () => {
+    const wrongArchive = { ...archives, prepare: { observation: { actual: 'unverified' } } };
+    assert.deepEqual(
+      nativeSuiteEvidence('prepare', commits, wrongArchive, [preparePass]).get(legacyKey),
+      {
+        ...prepareExpected,
+        reason: 'native-test-evidence-missing',
+      },
+    );
+  });
+  await t.test('historical target evidence', () => {
+    assert.deepEqual(
+      nativeSuiteEvidence('target', commits, archives, [nativePass]).get(legacyKey),
+      {
+        verifierSha: commits.target,
+        artifactSha: commits.baselineApp,
+        row: '6.4',
+        archiveSha256,
+        binarySha256,
+      },
+    );
+  });
+}
+
+type Applicability = {
+  reason: string;
+  prepareVerifierSha: string;
+  legacyRow: string;
+  separatelyObservedRow: string;
+  verifierSha: string;
+  artifactSha: string;
+};
+
+function applicabilityFixture() {
+  const cases = require('../first-read-cases.cjs') as string[][];
+  const { expectedEvents } = require('../first-read-expectations.ts') as {
+    expectedEvents(id: string): {
+      subcases: {
+        name: string;
+        events: { kind: string; value?: string; shape?: string; code?: number }[];
+      }[];
+    };
+  };
+  const commits = { prepare: '1'.repeat(40), target: '2'.repeat(40), baselineApp: '3'.repeat(40) };
+  const archives = Object.fromEntries(
+    Object.entries(commits).map(([role, sha], i) => [
+      role,
+      {
+        observation: {
+          actual: 'artifact-bytes-verified',
+          metadata: { codexArchive: { sha256: String(i + 4).repeat(64) } },
+        },
+        sha,
+      },
+    ]),
   );
+  const files = [
+    'test/stand/worker-controlled-read.test.ts',
+    'test/attacks/worker-tool-boundary.test.ts',
+    'test/support/fixture.ts',
+    'scripts/checks/first-read-events.cjs',
+    'scripts/checks/first-read-expectations.ts',
+    'scripts/checks/check-set.cjs',
+  ];
+  const tree = () => ({
+    files: new Map(
+      files.map((file, i) => [file, { mode: '100644', blob: String(i + 1).repeat(40) }]),
+    ),
+  });
+  const trees = { prepare: tree(), target: tree() };
+  const row = (id: string, verifierSha: string, artifactSha: string) => {
+    const [, , file, test] = cases.find(([caseId]) => caseId === id)!;
+    const branch = (
+      name: string,
+      events: ReturnType<typeof expectedEvents>['subcases'][number]['events'],
+    ) => {
+      const runtime = events
+        .filter(({ kind }) => kind === 'runtime')
+        .map(({ shape }) => ({
+          shape,
+          sha: artifactSha,
+          workerSha256: 'a'.repeat(64),
+          binarySha256: 'b'.repeat(64),
+          argvSha256: 'c'.repeat(64),
+          cwdMode: '700',
+          argvCount: shape === 'tools' ? 29 : 27,
+        }));
+      return {
+        name,
+        count: 1,
+        state: 'PASS',
+        reason: 'test-completed',
+        checkpoints: events.filter(({ kind }) => kind === 'checkpoint').map(({ value }) => value),
+        runtime,
+        exits: events
+          .filter(({ kind }) => kind === 'exit')
+          .map(({ shape, code }) => ({ shape, code })),
+        catalogs: events.some(({ kind }) => kind === 'catalog')
+          ? [{ version: '1.2.3', mode: 'tools', useResponsesLite: false, sha256: 'd'.repeat(64) }]
+          : [],
+        outputs: events
+          .filter(({ kind }) => kind === 'output')
+          .map(({ shape }) => ({
+            shape,
+            type: 'function_call_output',
+            count: 3,
+            searchReceipts: 1,
+          })),
+        binaries: {},
+      };
+    };
+    return {
+      id,
+      state: 'PASS',
+      actual: 'test-observed',
+      file,
+      test,
+      verifierSha,
+      artifactSha,
+      observation: {
+        root: branch(test, []),
+        subcases: expectedEvents(id).subcases.map(({ name, events }) => branch(name, events)),
+      },
+    };
+  };
+  const rows = [
+    { ...row('6.4', commits.prepare, commits.prepare), id: 'prepare-worker-legacy' },
+    row('6.3', commits.target, commits.target),
+    row('6.4', commits.target, commits.baselineApp),
+    row('6.7', commits.target, commits.target),
+  ];
+  return { commits, archives, trees, rows, cases, expectedEvents };
+}
+
+async function applicabilityContract(t: import('node:test').TestContext) {
+  const { nativePreparationApplicability } = require('../first-read-gate.cjs') as {
+    nativePreparationApplicability: (
+      commits: object,
+      archives: object,
+      rows: object[],
+      trees: object,
+      pairVerified: boolean,
+    ) => Map<string, Applicability>;
+  };
+  assert.equal(
+    typeof nativePreparationApplicability,
+    'function',
+    'missing nativePreparationApplicability export',
+  );
+  const f = applicabilityFixture();
+  const classify = () =>
+    nativePreparationApplicability(f.commits, f.archives, f.rows, f.trees, true);
+  const expected = new Map<string, Applicability>();
+  for (const id of ['6.3', '6.7']) {
+    const [, , file, root] = f.cases.find(([caseId]) => caseId === id)!;
+    for (const { name } of f
+      .expectedEvents(id)
+      .subcases.filter(({ events }) => events.some(({ kind }) => kind === 'runtime'))) {
+      expected.set(JSON.stringify([file, root, name, 1]), {
+        reason: 'native-test-outside-prepare-scope',
+        prepareVerifierSha: f.commits.prepare,
+        legacyRow: 'prepare-worker-legacy',
+        separatelyObservedRow: id,
+        verifierSha: f.commits.target,
+        artifactSha: f.commits.target,
+      });
+    }
+  }
+  assert.deepEqual(classify(), expected);
+  const ordinary = f
+    .expectedEvents('6.7')
+    .subcases.find(({ events }) => !events.some(({ kind }) => kind === 'runtime'))!;
+  const [, , file, root] = f.cases.find(([id]) => id === '6.7')!;
+  assert.equal(classify().has(JSON.stringify([file, root, ordinary.name, 1])), false);
+
+  const mutations: [string, (fixture: ReturnType<typeof applicabilityFixture>) => void][] = [
+    [
+      'same candidate SHA',
+      (x) => {
+        x.commits.target = x.commits.prepare;
+      },
+    ],
+    [
+      'duplicate legacy row',
+      (x) => {
+        x.rows.push(structuredClone(x.rows[0]));
+      },
+    ],
+    [
+      'legacy wrong artifact',
+      (x) => {
+        x.rows[0].artifactSha = x.commits.target;
+      },
+    ],
+    [
+      'legacy missing checkpoint',
+      (x) => {
+        x.rows[0].observation.subcases[0].checkpoints.pop();
+      },
+    ],
+    [
+      'duplicate separate row',
+      (x) => {
+        x.rows.push(structuredClone(x.rows[1]));
+      },
+    ],
+    [
+      'separate wrong verifier',
+      (x) => {
+        x.rows[1].verifierSha = x.commits.prepare;
+      },
+    ],
+    [
+      'separate wrong artifact',
+      (x) => {
+        x.rows[2].artifactSha = x.commits.target;
+      },
+    ],
+    [
+      'separate missing row',
+      (x) => {
+        x.rows.splice(3, 1);
+      },
+    ],
+    [
+      'separate BLOCKED',
+      (x) => {
+        x.rows[1].state = 'BLOCKED';
+      },
+    ],
+    [
+      'separate wrong file',
+      (x) => {
+        x.rows[1].file = 'test/stand/other.test.ts';
+      },
+    ],
+    [
+      'separate wrong root',
+      (x) => {
+        x.rows[1].test = 'other root';
+      },
+    ],
+    [
+      'separate wrong subcase',
+      (x) => {
+        x.rows[1].observation.subcases[0].name = 'other subcase';
+      },
+    ],
+    [
+      'separate missing event',
+      (x) => {
+        x.rows[1].observation.subcases[0].checkpoints.pop();
+      },
+    ],
+    [
+      'separate duplicate subcase',
+      (x) => {
+        x.rows[1].observation.subcases[0].count = 2;
+      },
+    ],
+    [
+      'runtime wrong SHA',
+      (x) => {
+        x.rows[1].observation.subcases[0].runtime[0].sha = x.commits.prepare;
+      },
+    ],
+    [
+      'runtime missing binary hash',
+      (x) => {
+        x.rows[1].observation.subcases[0].runtime[0].binarySha256 = '';
+      },
+    ],
+    [
+      'wrong runtime exit',
+      (x) => {
+        x.rows[1].observation.subcases[0].exits[0].code = 1;
+      },
+    ],
+    [
+      'archive not verified',
+      (x) => {
+        x.archives.target.observation.actual = 'unverified';
+      },
+    ],
+    [
+      'archive missing hash',
+      (x) => {
+        x.archives.target.observation.metadata.codexArchive.sha256 = '';
+      },
+    ],
+    [
+      'changed test root',
+      (x) => {
+        x.trees.target.files.get('test/stand/worker-controlled-read.test.ts')!.blob = 'f'.repeat(
+          40,
+        );
+      },
+    ],
+    [
+      'changed support file mode',
+      (x) => {
+        x.trees.target.files.get('test/support/fixture.ts')!.mode = '100755';
+      },
+    ],
+    [
+      'missing expectations wrapper',
+      (x) => {
+        x.trees.target.files.delete('scripts/checks/first-read-expectations.ts');
+      },
+    ],
+  ];
+  for (const [label, mutate] of mutations)
+    await t.test(label, () => {
+      const x = applicabilityFixture();
+      mutate(x);
+      assert.equal(
+        nativePreparationApplicability(x.commits, x.archives, x.rows, x.trees, true).size,
+        0,
+      );
+    });
+  assert.equal(
+    nativePreparationApplicability(f.commits, f.archives, f.rows, f.trees, false).size,
+    0,
+  );
+}
+
+async function applicabilitySuiteContract(t: import('node:test').TestContext) {
+  const dir = await fs.realpath(await fs.mkdtemp(join(tmpdir(), 'first-read-applicability-')));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const file = 'test/stand/observation.test.ts';
+  const checkSet = 'scripts/checks/check-set.cjs';
+  for (const directory of ['test/stand', 'scripts/checks'])
+    await fs.mkdir(join(dir, directory), { recursive: true });
+  for (const path of [checkSet, 'package-lock.json'])
+    await fs.copyFile(join(__dirname, '../../..', path), join(dir, path));
+  await fs.writeFile(
+    join(dir, 'package.json'),
+    JSON.stringify({
+      scripts: { 'test:stand': `node --require ./${checkSet} --test --test-concurrency=1 ${file}` },
+    }),
+  );
+  const { runSuite } = require('../first-read-gate.cjs') as {
+    runSuite(
+      cwd: string,
+      script: string,
+      env: NodeJS.ProcessEnv,
+      signal: AbortSignal,
+      evidence?: Map<string, unknown>,
+      applicability?: Map<string, Applicability>,
+    ): Promise<{
+      actual?: string;
+      reason?: string;
+      metadata: { omitted: object[]; resolved: object[]; inapplicable: object[]; passed: number };
+    }>;
+  };
+  const record = {
+    reason: 'native-test-outside-prepare-scope',
+    prepareVerifierSha: '1'.repeat(40),
+    legacyRow: 'prepare-worker-legacy',
+    separatelyObservedRow: '6.3',
+    verifierSha: '2'.repeat(40),
+    artifactSha: '2'.repeat(40),
+  };
+  const key = (f: string, root: string, name: string, nesting: number) =>
+    JSON.stringify([f, root, name, nesting]);
+  for (const [label, body, mapKey, expected, count] of [
+    [
+      'exact skip',
+      "await t.test('native branch', { skip: true }, () => {});",
+      key(file, 'root', 'native branch', 1),
+      'completed',
+      1,
+    ],
+    [
+      'wrong file',
+      "await t.test('native branch', { skip: true }, () => {});",
+      key('test/stand/other.test.ts', 'root', 'native branch', 1),
+      'required-test-skipped',
+      0,
+    ],
+    [
+      'wrong root',
+      "await t.test('native branch', { skip: true }, () => {});",
+      key(file, 'other', 'native branch', 1),
+      'required-test-skipped',
+      0,
+    ],
+    [
+      'wrong name',
+      "await t.test('native branch', { skip: true }, () => {});",
+      key(file, 'root', 'other', 1),
+      'required-test-skipped',
+      0,
+    ],
+    [
+      'wrong nesting',
+      "await t.test('native branch', { skip: true }, () => {});",
+      key(file, 'root', 'native branch', 2),
+      'required-test-skipped',
+      0,
+    ],
+    [
+      'todo',
+      "await t.test('native branch', { todo: true }, () => {});",
+      key(file, 'root', 'native branch', 1),
+      'required-test-todo',
+      0,
+    ],
+    [
+      'duplicate skip',
+      "await t.test('native branch', { skip: true }, () => {}); await t.test('native branch', { skip: true }, () => {});",
+      key(file, 'root', 'native branch', 1),
+      'required-test-skipped',
+      0,
+    ],
+    [
+      'pass and skip',
+      "await t.test('native branch', () => {}); await t.test('native branch', { skip: true }, () => {});",
+      key(file, 'root', 'native branch', 1),
+      'required-test-skipped',
+      0,
+    ],
+    [
+      'another skip',
+      "await t.test('native branch', { skip: true }, () => {}); await t.test('ordinary', { skip: true }, () => {});",
+      key(file, 'root', 'native branch', 1),
+      'required-test-skipped',
+      1,
+    ],
+  ] as const)
+    await t.test(label, async () => {
+      await fs.writeFile(
+        join(dir, file),
+        `const { test } = require('node:test'); test('root', async (t) => { await t.test('ordinary pass', () => {}); ${body} });`,
+      );
+      const result = await runSuite(
+        dir,
+        'test:stand',
+        environment(dir),
+        t.signal,
+        new Map(),
+        new Map([[mapKey, record]]),
+      );
+      assert.equal(
+        result.metadata.omitted.length,
+        label === 'duplicate skip' || label === 'another skip' ? 2 : 1,
+      );
+      assert.equal(result.actual ?? result.reason, expected);
+      assert.equal(result.metadata.inapplicable?.length ?? 0, count);
+      assert.equal(result.metadata.resolved.length, 0);
+      assert.equal(result.metadata.passed, label === 'pass and skip' ? 3 : 2);
+      if (count)
+        assert.deepEqual(result.metadata.inapplicable[0], {
+          ...result.metadata.omitted[0],
+          ...record,
+        });
+    });
 }

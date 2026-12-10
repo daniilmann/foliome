@@ -33,11 +33,26 @@ const {
 }: typeof import('./worker-preparation.ts') = require('./worker-preparation.ts');
 
 type Tree = { tree: string; sha: string };
-type Inputs = { current: Tree; previous: Tree; nodeArchive: string; codexArchive: string };
+type Inputs = {
+  current: Tree;
+  previous: Tree;
+  nodeArchive: string;
+  codexArchive: string;
+  legacySource?: 'current' | 'previous';
+};
 const root = '/Library/Application Support/Foliome';
 const fixtureOwner = '/fixture/owner';
 const fixtureAgent = '/fixture/agent';
 const cleanEnv = { PATH: '/usr/bin:/bin:/usr/sbin:/sbin' };
+
+function validateLegacySource(paths: Inputs) {
+  assert.ok(
+    paths.legacySource === undefined ||
+      paths.legacySource === 'current' ||
+      paths.legacySource === 'previous',
+    'BLOCKED: invalid legacy source',
+  );
+}
 
 function runFile(
   command: string,
@@ -71,6 +86,7 @@ async function fixtures(): Promise<Inputs | undefined> {
     await readFile(config, 'utf8').catch(() => undefined),
     'native fixture file',
   );
+  validateLegacySource(paths);
   assert.ok(
     process.platform === 'darwin' && process.arch === 'arm64',
     'BLOCKED: native macOS ARM64 required',
@@ -641,6 +657,7 @@ function responses(shape: Shape, observed: Wire[], diagnostic?: (message: string
 }
 
 function execute(t: TestContext, paths: Inputs, shape: Shape, socket: string, observed: Wire[]) {
+  validateLegacySource(paths);
   const fixture = responses(shape, observed, (message) => t.diagnostic(message));
   const directory = mkdtemp(join(tmpdir(), 'archive-worker-'));
   const cleanup = new AbortController();
@@ -694,7 +711,7 @@ async function launch(
   const { codex, codexVersion, tree, worker, client } = await plannedWorker(
     dir,
     paths,
-    shape === 'legacy',
+    shape === 'legacy' && paths.legacySource !== 'current',
     signal,
   );
   signal.throwIfAborted();

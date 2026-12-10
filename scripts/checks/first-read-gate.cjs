@@ -139,10 +139,16 @@ function omissionKey({ file, root, name, nesting }) {
 function nativeSuiteEvidence(role, commits, archives, rows) {
   const evidence = new Map();
   for (const [id, kind] of [['5.5', 'candidate'], ...Object.entries(nativeArtifacts)]) {
-    const artifactRole = kind === 'candidate' ? role : kind;
+    const artifactRole =
+      id === '6.4' && role === 'prepare' ? 'prepare' : kind === 'candidate' ? role : kind;
     const artifactSha = commits[artifactRole];
     const verifierSha = commits[role];
-    const rowId = id === '5.5' ? 'publisher-' + role : id;
+    const rowId =
+      id === '5.5'
+        ? 'publisher-' + role
+        : id === '6.4' && role === 'prepare'
+          ? 'prepare-worker-legacy'
+          : id;
     const [, , file, root] = cases.find(([caseId]) => caseId === id);
     const matches = rows.filter(
       (row) =>
@@ -187,7 +193,128 @@ function nativeSuiteEvidence(role, commits, archives, rows) {
   return evidence;
 }
 
-async function runSuite(cwd, script, env, signal, nativeEvidence = new Map()) {
+function nativePreparationApplicability(commits, archives, rows, trees, pairVerified) {
+  const result = new Map();
+  if (
+    pairVerified !== true ||
+    !commits.prepare ||
+    !commits.target ||
+    commits.prepare === commits.target
+  )
+    return result;
+  const roots = ['6.3', '6.4', '6.7'].map((id) => cases.find(([key]) => key === id)[2]);
+  const wrappers = [
+    'scripts/checks/first-read-events.cjs',
+    'scripts/checks/first-read-expectations.ts',
+    'scripts/checks/check-set.cjs',
+  ];
+  const relevant = (path) =>
+    roots.includes(path) ||
+    wrappers.includes(path) ||
+    ['test/support/', 'test/stand/support/', 'test/attacks/support/'].some((prefix) =>
+      path.startsWith(prefix),
+    );
+  const prepareFiles = trees.prepare?.files;
+  const targetFiles = trees.target?.files;
+  if (!(prepareFiles instanceof Map) || !(targetFiles instanceof Map)) return result;
+  const paths = new Set([...prepareFiles.keys(), ...targetFiles.keys()].filter(relevant));
+  if ([...roots, ...wrappers].some((path) => !paths.has(path))) return result;
+  for (const path of paths) {
+    const left = prepareFiles.get(path);
+    const right = targetFiles.get(path);
+    if (
+      !/^[a-f0-9]{40}$/.test(left?.blob ?? '') ||
+      !['100644', '100755'].includes(left?.mode) ||
+      left.blob !== right?.blob ||
+      left.mode !== right.mode
+    )
+      return result;
+  }
+  const hash = (value) => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
+  for (const [rowId, id, verifier, artifact] of [
+    ['prepare-worker-legacy', '6.4', 'prepare', 'prepare'],
+    ['6.3', '6.3', 'target', 'target'],
+    ['6.4', '6.4', 'target', 'baselineApp'],
+    ['6.7', '6.7', 'target', 'target'],
+  ]) {
+    const [, , file, root] = cases.find(([key]) => key === id);
+    const matches = rows.filter((row) => row.id === rowId);
+    const row = matches[0];
+    const archive = archives[artifact]?.observation;
+    if (
+      matches.length !== 1 ||
+      row.state !== 'PASS' ||
+      row.actual !== 'test-observed' ||
+      row.file !== file ||
+      row.test !== root ||
+      !commits[verifier] ||
+      !commits[artifact] ||
+      row.verifierSha !== commits[verifier] ||
+      row.artifactSha !== commits[artifact] ||
+      archive?.actual !== 'artifact-bytes-verified' ||
+      !hash(archive.metadata?.codexArchive?.sha256)
+    )
+      return new Map();
+    const expected = expectedEvents(id);
+    const observation = row.observation;
+    if (
+      !observation?.root ||
+      !Array.isArray(observation.subcases) ||
+      observation.root.name !== root ||
+      observation.subcases.length !== expected.subcases.length
+    )
+      return new Map();
+    const valid = (branch, events) => {
+      if (
+        !branch ||
+        !['checkpoints', 'runtime', 'exits', 'catalogs', 'outputs'].every((key) =>
+          Array.isArray(branch[key]),
+        )
+      )
+        return false;
+      if (
+        branch.reason === 'archived-cli-output-wrapper-mismatch' ||
+        (events.some((event) => event.kind === 'catalog') &&
+          (typeof branch.catalogs[0]?.version !== 'string' || !branch.catalogs[0].version))
+      )
+        return false;
+      const extra = {
+        FOLIOME_GATE_ARTIFACT_SHA: commits[artifact],
+        FOLIOME_GATE_CODEX_VERSION: branch.catalogs[0]?.version,
+      };
+      const checked = observedBranch(branch, events, extra);
+      return (
+        checked.state === 'PASS' &&
+        checked.count === 1 &&
+        (!events.some((event) => event.kind === 'runtime') || hash(branch.runtime[0]?.binarySha256))
+      );
+    };
+    if (!valid(observation.root, expected.root)) return new Map();
+    for (const { name, events } of expected.subcases) {
+      const branches = observation.subcases.filter((branch) => branch.name === name);
+      if (branches.length !== 1 || !valid(branches[0], events)) return new Map();
+      if (['6.3', '6.7'].includes(rowId) && events.some((event) => event.kind === 'runtime'))
+        result.set(omissionKey({ file, root, name, nesting: 1 }), {
+          reason: 'native-test-outside-prepare-scope',
+          prepareVerifierSha: commits.prepare,
+          legacyRow: 'prepare-worker-legacy',
+          separatelyObservedRow: rowId,
+          verifierSha: commits[verifier],
+          artifactSha: commits[artifact],
+        });
+    }
+  }
+  return result;
+}
+
+async function runSuite(
+  cwd,
+  script,
+  env,
+  signal,
+  nativeEvidence = new Map(),
+  applicability = new Map(),
+) {
   const pkg = JSON.parse(await fs.readFile(join(cwd, 'package.json'), 'utf8'));
   const match =
     /^node --require \.\/scripts\/checks\/check-set\.cjs --test --test-concurrency=1 ([a-z/.*-]+\.test\.ts)$/.exec(
@@ -213,16 +340,28 @@ async function runSuite(cwd, script, env, signal, nativeEvidence = new Map()) {
   }
   if (metadata.failed) return { actual: 'test-failed', reason: metadata.failures[0], metadata };
   const resolved = [];
+  const inapplicable = [];
   const remaining = [];
+  const duplicates = new Set(metadata.duplicates);
   for (const omission of metadata.omitted) {
     const key = omissionKey(omission);
+    if (duplicates.has(key)) {
+      remaining.push(omission);
+      continue;
+    }
     const exact = omission.kind === 'skip' && nativeEvidence.get(key);
     if (exact?.row) {
       resolved.push({ ...omission, ...exact });
       nativeEvidence.delete(key);
+      applicability.delete(key);
+    } else if (omission.kind === 'skip' && applicability.has(key)) {
+      inapplicable.push({ ...omission, ...applicability.get(key) });
+      applicability.delete(key);
+      nativeEvidence.delete(key);
     } else remaining.push(exact ? { ...omission, ...exact } : omission);
   }
   metadata.resolved = resolved;
+  metadata.inapplicable = inapplicable;
   if (remaining.length) {
     metadata.unresolved = remaining;
     let reason = 'required-test-skipped';
@@ -803,9 +942,10 @@ async function productionChecks(commits, inputs, directory, official) {
 
   const workerFixture = {};
   const workerFixtureFailures = {};
-  for (const role of ['baselineApp', 'target']) {
+  for (const role of ['baselineApp', 'prepare', 'target']) {
     const paths = archives[role]?.paths;
-    if (!paths || !directories.target || !directories.baselineApp) continue;
+    const current = role === 'prepare' ? 'prepare' : 'target';
+    if (!paths || !directories[current] || !directories.baselineApp) continue;
     try {
       const leases = join(directory, 'worker-groups');
       await fs.mkdir(leases, { mode: 0o700, recursive: true });
@@ -815,8 +955,9 @@ async function productionChecks(commits, inputs, directory, official) {
         FOLIOME_GATE_ARTIFACT_SHA: commits[role],
         FOLIOME_GATE_CODEX_VERSION: packages[role]?.release?.codex.version,
         FOLIOME_WORKER_FIXTURES: await writeFixture(directory, 'worker-' + role + '.json', {
-          current: { tree: directories.target, sha: commits.target },
+          current: { tree: directories[current], sha: commits[current] },
           previous: { tree: directories.baselineApp, sha: commits.baselineApp },
+          ...(role === 'prepare' && { legacySource: 'current' }),
           nodeArchive: paths.nodeArchive,
           codexArchive: paths.codexArchive,
         }),
@@ -908,6 +1049,27 @@ async function productionChecks(commits, inputs, directory, official) {
       if (!dependencies[role]) return blocked('candidate-dependencies-unavailable');
       return testCase(cwd, row, env, signal, extra, timeoutMs, selected);
     };
+    if (id === '6.4')
+      batch.push(
+        check(
+          'prepare-worker-legacy',
+          group,
+          'test-observed',
+          timeoutMs,
+          (signal) => {
+            if (!workerFixture.prepare)
+              return blocked(workerFixtureFailures.prepare ?? 'native-worker-fixture-unavailable');
+            return run('prepare', signal, workerFixture.prepare);
+          },
+          {
+            file,
+            test: name,
+            sha: commits.prepare,
+            verifierSha: commits.prepare,
+            artifactSha: commits.prepare,
+          },
+        ),
+      );
     batch.push(
       check(
         id,
@@ -1004,6 +1166,13 @@ async function productionChecks(commits, inputs, directory, official) {
   const suiteEvidence = Object.fromEntries(
     candidates.map((role) => [role, nativeSuiteEvidence(role, commits, archives, rows)]),
   );
+  const preparationApplicability = nativePreparationApplicability(
+    commits,
+    archives,
+    rows,
+    trees,
+    pairVerified,
+  );
   const suiteRows = await Promise.all(
     groups.map(async (group) => {
       const results = [];
@@ -1018,7 +1187,14 @@ async function productionChecks(commits, inputs, directory, official) {
               timeout,
               (signal) => {
                 if (!dependencies[role]) return blocked('candidate-dependencies-unavailable');
-                return runSuite(directories[role], script, env, signal, suiteEvidence[role]);
+                return runSuite(
+                  directories[role],
+                  script,
+                  env,
+                  signal,
+                  suiteEvidence[role],
+                  role === 'prepare' ? preparationApplicability : new Map(),
+                );
               },
               role,
             ),
@@ -1096,6 +1272,7 @@ module.exports = {
   runSuite,
   observeInstallerSteps,
   nativeSuiteEvidence,
+  nativePreparationApplicability,
 };
 
 if (require.main === module) {
