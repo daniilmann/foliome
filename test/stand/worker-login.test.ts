@@ -1626,7 +1626,7 @@ test(
                   {
                     reason: 'attempt-reset',
                     attempt: candidate.attempt,
-                    decision: 'navigation-replaced',
+                    decision: 'form-cancelled',
                   },
                   { reason: 'contexts-cleared', direct: 'lost', transfer: 'none' },
                   { reason: 'document-commit', direct: 'none', transfer: 'none' },
