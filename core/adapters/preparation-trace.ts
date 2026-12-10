@@ -181,6 +181,263 @@ export type Trace = Readonly<{
   denied?: number;
   delivered?: number;
 }>;
+
+const presence = ['yes', 'no', 'unavailable'] as const;
+const effects = ['none', 'preserved', 'lost', 'stale'] as const;
+const httpClasses = [
+  'http-1xx',
+  'http-2xx',
+  'http-3xx',
+  'http-4xx',
+  'http-5xx',
+  'http-other',
+] as const;
+const waitingFor = [
+  'form-evidence-missing',
+  'target-context-waiting',
+  'exchange-part-missing',
+] as const;
+const confirmationReasons = [
+  'active-login',
+  'manual-not-current',
+  'active-login-and-manual-not-current',
+  'waiting-navigation',
+  'waiting-login-origin',
+  'login-pending',
+  'refused',
+  'internal',
+  ...loginCheck,
+  'unexpected-origin',
+  'structure-limit',
+  'missing-context',
+  'evaluation',
+  'session-closed',
+  'coverage-invalid',
+  'closed-shadow',
+  'snapshot-invalid',
+] as const;
+const refusalReasons = [
+  'form-mismatch',
+  'evidence-consumed',
+  'http-error',
+  'unexpected-origin',
+  'tls-error',
+  'request-failed',
+  'timeout',
+  'exchange-mismatch',
+  'exchange-order',
+  'exchange-ambiguous-post',
+  'exchange-response-failed',
+  'exchange-completion-failed',
+] as const;
+const resetReasons = [
+  'form-cancelled',
+  'form-replaced',
+  'document-replaced',
+  'source-context-replaced',
+  'target-context-replaced',
+  'same-document-during-exchange',
+  'session-closed',
+  'finalized',
+] as const;
+const expiryReasons = ['before-commit', 'after-commit', 'exchange-expired'] as const;
+const results = ['ok', 'pending', 'refused', 'failed'] as const;
+const scopes = ['main', 'child'] as const;
+
+const globalRows = [
+  'begin',
+  'observer-installed',
+  'navigation-listeners-ready',
+  'trace-gap',
+  'trace-overflow',
+] as const;
+const contextRows = [
+  'observer-waiting',
+  'observer-ready',
+  'observer-unavailable',
+  'manual-input',
+  'manual-click',
+  'manual-enter',
+  'manual-accepted',
+  'manual-repeat',
+  'edit-only',
+  'manual-context-lost',
+  'manual-stale-context',
+  'form-stale-context',
+  'form-late-unmatched',
+] as const;
+const lifecycleRows = [
+  'document-commit',
+  'document-opened',
+  'same-document',
+  'context-destroyed',
+  'contexts-cleared',
+  'frame-detached',
+  'observer-resumed',
+  'observer-restored',
+  'transfer-cleared',
+] as const;
+const attemptRows = [
+  'native-get',
+  'native-post',
+  'async-candidate',
+  'form-evidence',
+  'form-evidence-late',
+  'form-evidence-missing',
+  'form-matched',
+  'form-consumed',
+  'target-context-waiting',
+  'transfer-applied',
+  'attempt-refused',
+  'attempt-expired',
+  'attempt-reset',
+  'attempt-open',
+  'exchange-post',
+  'exchange-response',
+  'exchange-finished',
+  'exchange-return',
+  'exchange-matched',
+  'exchange-part-missing',
+] as const;
+const documentRows = [
+  'manual-missing',
+  'manual-after-slice',
+  'binding-context-unavailable',
+  'navigation-requested',
+  'navigation-start',
+  'navigation-without-candidate',
+  'document-request',
+  'document-redirect',
+  'confirmation-slice',
+  'confirmation-inputs',
+  'confirmation-result',
+] as const;
+const decisions = {
+  'document-redirect': httpClasses,
+  'exchange-response': httpClasses,
+  'attempt-open': waitingFor,
+  'exchange-part-missing': ['exchange-part-missing'],
+  'attempt-refused': refusalReasons,
+  'attempt-expired': expiryReasons,
+  'attempt-reset': resetReasons,
+  'confirmation-inputs': confirmationReasons,
+  'confirmation-result': confirmationReasons,
+} as const;
+
+type Member<Values extends readonly unknown[]> = Values[number];
+export type LoginDiagnostic = Readonly<{
+  reason: Member<
+    | typeof globalRows
+    | typeof contextRows
+    | typeof lifecycleRows
+    | typeof attemptRows
+    | typeof documentRows
+  >;
+  document?: number;
+  context?: number;
+  scope?: Member<typeof scopes>;
+  attempt?: number;
+  direct?: Member<typeof effects>;
+  transfer?: Member<typeof effects>;
+  activeLogin?: Member<typeof presence>;
+  directCurrent?: Member<typeof presence>;
+  transferCurrent?: Member<typeof presence>;
+  decision?: Member<(typeof decisions)[keyof typeof decisions]>;
+  result?: Member<typeof results>;
+}>;
+type DiagnosticTrace = LoginDiagnostic &
+  Readonly<{
+    level: 'debug';
+    code: 'preparation-trace';
+    operation: 'login-diagnostic';
+    outcome: 'ok';
+    sequence: number;
+  }>;
+export type PreparationTrace = Trace | DiagnosticTrace;
+
+function includes<const Values extends readonly string[]>(
+  values: Values,
+  value: unknown,
+): value is Member<Values> {
+  return values.some((item) => item === value);
+}
+
+function loginDiagnostic(fields: PropertyDescriptorMap): DiagnosticTrace | undefined {
+  const reason: unknown = fields.reason?.value;
+  const global = includes(globalRows, reason);
+  const contextual = includes(contextRows, reason);
+  const lifecycle = includes(lifecycleRows, reason);
+  const attempt = includes(attemptRows, reason);
+  if (!global && !contextual && !lifecycle && !attempt && !includes(documentRows, reason)) return;
+  if (
+    fields.level?.value !== 'debug' ||
+    fields.code?.value !== 'preparation-trace' ||
+    fields.outcome?.value !== 'ok'
+  )
+    return;
+
+  const required = new Set(['level', 'code', 'operation', 'outcome', 'reason', 'sequence']);
+  const optional = new Set<string>();
+  if (!global) required.add('document');
+  if (
+    contextual ||
+    reason === 'context-destroyed' ||
+    reason === 'observer-resumed' ||
+    reason === 'observer-restored' ||
+    (reason === 'frame-detached' &&
+      (Object.hasOwn(fields, 'context') || Object.hasOwn(fields, 'scope')))
+  ) {
+    required.add('context').add('scope');
+  }
+  if (lifecycle) required.add('direct').add('transfer');
+  if (attempt) required.add('attempt');
+  if (
+    reason === 'document-commit' ||
+    reason === 'navigation-requested' ||
+    reason === 'navigation-start' ||
+    reason === 'document-request' ||
+    reason === 'document-redirect'
+  )
+    optional.add('attempt');
+
+  const inputs = reason === 'confirmation-inputs';
+  const result = reason === 'confirmation-result';
+  if (inputs) required.add('activeLogin').add('directCurrent').add('transferCurrent');
+  if (result) required.add('result');
+  if (Object.hasOwn(decisions, reason)) {
+    const needsDecision = inputs
+      ? ['activeLogin', 'directCurrent', 'transferCurrent'].some(
+          (key) => fields[key]?.value === 'unavailable',
+        )
+      : !result || fields.result?.value !== 'ok';
+    if (needsDecision) required.add('decision');
+  }
+  if ([...required].some((key) => !Object.hasOwn(fields, key))) return;
+  for (const key of Reflect.ownKeys(fields)) {
+    if (
+      typeof key !== 'string' ||
+      (!required.has(key) && !optional.has(key)) ||
+      !Object.hasOwn(fields[key], 'value')
+    )
+      return;
+    const value: unknown = fields[key].value;
+    if (key === 'sequence' || key === 'document' || key === 'context' || key === 'attempt') {
+      if (typeof value !== 'number' || !Number.isSafeInteger(value) || value <= 0) return;
+    } else if (key === 'scope' && !includes(scopes, value)) return;
+    else if ((key === 'direct' || key === 'transfer') && !includes(effects, value)) return;
+    else if (
+      (key === 'activeLogin' || key === 'directCurrent' || key === 'transferCurrent') &&
+      !includes(presence, value)
+    )
+      return;
+    else if (key === 'result' && !includes(results, value)) return;
+    else if (key === 'decision' && !includes(decisions[reason as keyof typeof decisions], value))
+      return;
+  }
+  return Object.freeze(
+    Object.fromEntries(Object.entries(fields).map(([key, descriptor]) => [key, descriptor.value])),
+  ) as DiagnosticTrace;
+}
 const fieldsAllowed = new Set([
   'level',
   'code',
@@ -231,9 +488,10 @@ function coherentCounters(fields: PropertyDescriptorMap, operation: unknown, rea
   return reason === 'exit-before-read' && attempts > denials;
 }
 
-function validate(value: unknown): Trace | undefined {
+function validate(value: unknown): PreparationTrace | undefined {
   if (!value || typeof value !== 'object') return undefined;
   const fields = Object.getOwnPropertyDescriptors(value);
+  if (fields.operation?.value === 'login-diagnostic') return loginDiagnostic(fields);
   if (
     Reflect.ownKeys(fields).some(
       (key) =>

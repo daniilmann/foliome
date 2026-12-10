@@ -1,5 +1,5 @@
 import type { PreparationFailure } from './preparation-failure.ts';
-import type { Trace } from './preparation-trace.ts';
+import type { PreparationTrace } from './preparation-trace.ts';
 import type { Stats } from 'node:fs';
 
 const { constants } = require('node:fs') as typeof import('node:fs');
@@ -16,7 +16,7 @@ const levels = Object.freeze(['error', 'warn', 'info', 'debug'] as const);
 export type TechnicalLogLevel = (typeof levels)[number];
 type BrowserKind = 'main-frame-navigation' | 'non-get-request';
 type Event =
-  | Trace
+  | PreparationTrace
   | Readonly<{
       level: 'error';
       code: 'protocol-unavailable' | 'action-denial-limit' | PreparationFailure;

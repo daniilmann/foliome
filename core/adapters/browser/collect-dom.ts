@@ -1,4 +1,4 @@
-import type { Trace } from '../preparation-trace.ts';
+import type { LoginDiagnostic, Trace } from '../preparation-trace.ts';
 import type { PreparationFailure } from '../preparation-failure.ts';
 import type { ActionFacts } from '../../domain/action-verdict.ts';
 import type { ExpectedDocument } from './login-snapshot.ts';
@@ -61,6 +61,15 @@ type NamedContext = {
   uniqueId?: string;
   mainLoaderId?: string;
   documentRevision: number;
+  diagnostic?: ContextDiagnostic;
+};
+type ContextDiagnostic = Required<Pick<LoginDiagnostic, 'context' | 'document' | 'scope'>> & {
+  seen: Set<LoginDiagnostic['reason']>;
+};
+type FrameChanges = {
+  'Page.frameAttached': { frameId: string };
+  'Page.frameDetached': { frameId: string };
+  'Page.navigatedWithinDocument': { frameId: string };
 };
 type Cdp = {
   send(method: string, params?: Record<string, unknown>): Promise<unknown>;
@@ -82,7 +91,10 @@ type Cdp = {
     event: 'Page.frameNavigated' | 'Page.documentOpened',
     listener: (event: DocumentEvent) => void,
   ): unknown;
-  on(event: FrameChange, listener: () => void): unknown;
+  on<Event extends FrameChange>(
+    event: Event,
+    listener: (event: FrameChanges[Event]) => void,
+  ): unknown;
   off(
     event: 'Runtime.executionContextCreated',
     listener: (event: { context: CdpContext }) => void,
@@ -100,7 +112,10 @@ type Cdp = {
     event: 'Page.frameNavigated' | 'Page.documentOpened',
     listener: (event: DocumentEvent) => void,
   ): unknown;
-  off(event: FrameChange, listener: () => void): unknown;
+  off<Event extends FrameChange>(
+    event: Event,
+    listener: (event: FrameChanges[Event]) => void,
+  ): unknown;
 };
 type FrameTree = {
   frame: { id: string; url: string; loaderId?: string };
@@ -117,7 +132,8 @@ type LoginForm = {
 export type LoginSubmission = LoginForm &
   (
     | { type: 'login-submit'; edited: boolean }
-    | { type: 'login-navigation' | 'login-cancel' | 'login-unconfirmed' }
+    | { type: 'login-navigation' | 'login-unconfirmed' }
+    | { type: 'login-cancel'; cause?: 'form-mismatch' | 'deadline' }
     | {
         type: 'login-async-return';
         destination: string;
@@ -703,7 +719,7 @@ const bindingName = '__foliomeLoginObservation';
 // Match the browser's default navigation budget for navigations without a goto caller.
 const navigationDeadline = 30_000;
 // Only this adapter-owned script can call the binding in the named isolated world.
-function observationScript(origin: string, loginOrigin?: string): string {
+function observationScript(origin: string, loginOrigin?: string, diagnostic = false): string {
   return String.raw`(() => {
     if (location.protocol !== 'https:' || globalThis.__foliomeLogin) return;
     const report = facts => globalThis.${bindingName}(JSON.stringify(facts));
@@ -724,6 +740,7 @@ function observationScript(origin: string, loginOrigin?: string): string {
     }
     let previous = new WeakMap();
     let stopped = false, valid = true, manualSent = false;
+    let repeatSent = false, editSent = false;
     let finishing;
     let root;
     const events = ['beforeinput', 'input', 'change', 'blur', 'paste', 'keydown', 'submit', 'click', 'pointerdown'];
@@ -840,7 +857,8 @@ function observationScript(origin: string, loginOrigin?: string): string {
         event.signal.addEventListener('abort', cancel, { once: true });
         report({ type: 'login-navigation', url: destination.href, method, number });
       } else {
-        cancel();
+        report({ type: 'login-cancel', url, method, number,
+          ...(${diagnostic} && { cause: 'form-mismatch' }) });
       }
     }
     const observe = el => {
@@ -900,15 +918,19 @@ function observationScript(origin: string, loginOrigin?: string): string {
     function handle(event) {
       const type = event.type;
       const target = event.composedPath()[0];
+      let editedControl = false;
+      let inputGesture = false;
       if (!stopped && valid && event.isTrusted &&
           ['beforeinput', 'input', 'change', 'paste'].includes(type) &&
           control(target) && !target.readOnly && !target.matches(':disabled') &&
           visible(target) && frameVisible()) {
+        editedControl = true;
         report({ type: 'edit' });
       }
       if (!stopped && valid && event.isTrusted && frameVisible()) {
         const submitter = type === 'click' ? event.composedPath().find(submitControl) : null;
         const input = type === 'input' && event instanceof InputEvent && editable(target);
+        inputGesture = input;
         const click = submitter?.form && !submitter.matches(':disabled') &&
           visible(submitter) && loginForm(submitter.form);
         const enter = type === 'keydown' && event.key === 'Enter' && editable(target);
@@ -923,7 +945,10 @@ function observationScript(origin: string, loginOrigin?: string): string {
         }
         if ((input || click || enter) && !manualSent) {
           manualSent = true;
-          report({ type: 'manual' });
+          report({ type: 'manual', ...(${diagnostic} && { gesture: input ? 'input' : click ? 'click' : 'enter' }) });
+        } else if (${diagnostic} && (input || click || enter) && !repeatSent) {
+          repeatSent = true;
+          report({ type: 'manual-repeat' });
         }
         if (window === top) {
           const focused = document.activeElement;
@@ -969,7 +994,8 @@ function observationScript(origin: string, loginOrigin?: string): string {
                   setTimeout(() => {
                     if (submission?.number !== facts.number) return;
                     submission = undefined;
-                    if (!stopped && valid) report({ type: 'login-cancel', ...facts });
+                    if (!stopped && valid) report({ type: 'login-cancel', ...facts,
+                      ...(${diagnostic} && { cause: 'deadline' }) });
                   }, ${navigationDeadline});
                 } else {
                   report({ type: 'login-unconfirmed', ...facts });
@@ -978,6 +1004,10 @@ function observationScript(origin: string, loginOrigin?: string): string {
             }
           }
         }
+      }
+      if (${diagnostic} && editedControl && !inputGesture && !editSent) {
+        editSent = true;
+        report({ type: 'edit-only' });
       }
       if (type === 'submit' || type === 'click' || type === 'keydown' && event.key === 'Enter') {
         checkpoint();
@@ -1006,6 +1036,7 @@ function observationScript(origin: string, loginOrigin?: string): string {
       const restored = event?.isTrusted === true && event.persisted === true;
       if (restored) {
         manualSent = false;
+        repeatSent = editSent = false;
         edited = new WeakSet();
         asyncEdited = new WeakSet();
         action = undefined;
@@ -1782,6 +1813,7 @@ async function prepare(
     onLoginDocumentReady?: () => void;
     onLoginContextLost?: (loaderId: string) => void;
     acceptsLateLoginSubmission?: (sourceLoaderId: string) => boolean;
+    onLoginDiagnostic?: (event: LoginDiagnostic) => void;
   },
 ) {
   const descriptorKey = randomBytes(32);
@@ -1807,6 +1839,60 @@ async function prepare(
   const manualDocuments = new Map<number, string | undefined>();
   let handoff: LoginSubmission | undefined;
   let transferredLoaderId: string | undefined;
+  let observedDocument = 0;
+  let contextNumber = 0;
+  let confirmationSliced = false;
+  let lastDestroyed: { id: number; diagnostic: ContextDiagnostic } | undefined;
+  let missingContextReported = false;
+  const diagnostic = (row: LoginDiagnostic) => {
+    if (closed) return;
+    try {
+      config.onLoginDiagnostic?.(Object.freeze(row));
+    } catch {
+      return;
+    }
+  };
+  const contextRow = (
+    location: ContextDiagnostic | undefined,
+    reason: LoginDiagnostic['reason'],
+    once = false,
+  ) => {
+    if (!location || (once && location.seen.has(reason))) return;
+    if (once) location.seen.add(reason);
+    const { document, context, scope } = location;
+    diagnostic({ reason, document, context, scope });
+  };
+  const contextLocation = (frameId: string): ContextDiagnostic | undefined => {
+    if (!config.onLoginDiagnostic || observedDocument === 0) return;
+    return {
+      document: observedDocument,
+      context: ++contextNumber,
+      scope: frameId === mainFrameId ? 'main' : 'child',
+      seen: new Set(),
+    };
+  };
+  const bindings = () => ({
+    direct: [...manualDocuments.values()].some((loaderId) => loaderId === mainLoaderId),
+    transfer: transferredLoaderId !== undefined && transferredLoaderId === mainLoaderId,
+  });
+  const lifecycle = (
+    reason: LoginDiagnostic['reason'],
+    before: ReturnType<typeof bindings>,
+    location?: ContextDiagnostic,
+    stale = false,
+  ) => {
+    if (!config.onLoginDiagnostic || observedDocument === 0) return;
+    const after = bindings();
+    const effect = (key: keyof typeof before) =>
+      before[key] ? (after[key] ? 'preserved' : stale ? 'stale' : 'lost') : 'none';
+    diagnostic({
+      reason,
+      document: location?.document ?? observedDocument,
+      ...(location && { context: location.context, scope: location.scope }),
+      direct: effect('direct'),
+      transfer: effect('transfer'),
+    });
+  };
   let approvedHosts = new Set<string>();
   const remember = (secret: Secret) => {
     if (observationFinished || !secret.value) return;
@@ -1832,13 +1918,17 @@ async function prepare(
     ) {
       frameRevision++;
       if (retiredMainContext?.id === context.id) retiredMainContext = undefined;
+      if (lastDestroyed?.id === context.id) lastDestroyed = undefined;
+      const location = contextLocation(frameId);
       contexts.set(context.id, {
         frameId,
         origin: context.origin,
         uniqueId: context.uniqueId,
         mainLoaderId,
         documentRevision,
+        diagnostic: location,
       });
+      contextRow(location, 'observer-waiting');
     }
   };
   const forgetDocument = (id: number) => {
@@ -1854,21 +1944,33 @@ async function prepare(
       retiredMainContext = { id, context };
     loginDocuments.delete(id);
     manualDocuments.delete(id);
+    return context;
+  };
+  const notifyLost = (context: NamedContext | undefined) => {
     if (context?.frameId === mainFrameId && context.mainLoaderId)
       config.onLoginContextLost?.(context.mainLoaderId);
   };
   const contextDestroyed = ({ executionContextId }: { executionContextId: number }) => {
     const main = contexts.get(executionContextId)?.frameId === mainFrameId;
-    forgetDocument(executionContextId);
+    const before = config.onLoginDiagnostic && bindings();
+    const context = forgetDocument(executionContextId);
+    if (context?.diagnostic) {
+      lastDestroyed = { id: executionContextId, diagnostic: context.diagnostic };
+      if (before) lifecycle('context-destroyed', before, context.diagnostic);
+    }
+    notifyLost(context);
     if (contexts.delete(executionContextId)) {
       frameRevision++;
       if (main) config.onLoginDocumentReady?.();
     }
   };
   const contextsCleared = () => {
+    const before = config.onLoginDiagnostic && bindings();
     if (contexts.size) frameRevision++;
-    for (const id of loginDocuments.keys()) forgetDocument(id);
+    for (const id of loginDocuments.keys()) notifyLost(forgetDocument(id));
     contexts.clear();
+    lastDestroyed = undefined;
+    if (before) lifecycle('contexts-cleared', before);
   };
   const trustedPage = (raw: string): boolean => {
     try {
@@ -1886,6 +1988,25 @@ async function prepare(
   };
   const frameChanged = () => {
     frameRevision++;
+  };
+  const frameDetached = (event: FrameChanges['Page.frameDetached']) => {
+    frameChanged();
+    if (!config.onLoginDiagnostic) return;
+    const location = [...contexts.values()].find(
+      (context) => context.frameId === event?.frameId,
+    )?.diagnostic;
+    if (location || event?.frameId === mainFrameId)
+      lifecycle('frame-detached', bindings(), location);
+  };
+  const withinDocument = (event: FrameChanges['Page.navigatedWithinDocument']) => {
+    frameChanged();
+    if (config.onLoginDiagnostic && event?.frameId === mainFrameId)
+      lifecycle('same-document', bindings());
+  };
+  const frameListeners = {
+    'Page.frameAttached': frameChanged,
+    'Page.frameDetached': frameDetached,
+    'Page.navigatedWithinDocument': withinDocument,
   };
   const loginDocumentReady = (loaderId: string) => {
     if (closed || observationFinished || mainLoaderId !== loaderId) return false;
@@ -1909,13 +2030,20 @@ async function prepare(
     frameChanged();
     rememberOrigin(frame);
     if (frame.id === mainFrameId && frame.loaderId !== mainLoaderId) {
+      const before = config.onLoginDiagnostic && bindings();
       previousMainLoaderId = mainLoaderId;
       mainLoaderId = frame.loaderId;
       if (retiredMainContext?.context.mainLoaderId !== previousMainLoaderId)
         retiredMainContext = undefined;
+      if (before) {
+        observedDocument++;
+        missingContextReported = false;
+        lifecycle('document-commit', before, undefined, true);
+      }
     }
   };
   const documentOpened = ({ frame }: DocumentEvent) => {
+    const before = config.onLoginDiagnostic && bindings();
     frameChanged();
     for (const [id, context] of contexts) {
       if (context.frameId === frame.id) manualDocuments.delete(id);
@@ -1925,6 +2053,11 @@ async function prepare(
       handoff = undefined;
       transferredLoaderId = undefined;
       retiredMainContext = undefined;
+      if (before) {
+        observedDocument++;
+        missingContextReported = false;
+        lifecycle('document-opened', before);
+      }
     }
   };
   const bindingCalled = (event: { name: string; payload: string; executionContextId: number }) => {
@@ -1934,7 +2067,21 @@ async function prepare(
     // A held submission binding can be delivered after its isolated context is destroyed.
     const retired = retiredMainContext?.id === id ? retiredMainContext.context : undefined;
     const context = live ?? retired;
-    if (!context) return;
+    if (!context) {
+      if (lastDestroyed?.id === id) {
+        try {
+          const data: unknown = JSON.parse(event.payload);
+          if (record(data) && data.type === 'manual')
+            contextRow(lastDestroyed.diagnostic, 'manual-context-lost', true);
+        } catch {
+          return;
+        }
+      } else if (!missingContextReported && observedDocument > 0) {
+        missingContextReported = true;
+        diagnostic({ reason: 'binding-context-unavailable', document: observedDocument });
+      }
+      return;
+    }
     const authDocument = loginOrigin !== undefined && context.origin === loginOrigin;
     if (authDocument ? context.frameId !== mainFrameId : context.origin !== sourceOrigin) return;
     try {
@@ -1947,17 +2094,43 @@ async function prepare(
         type === 'login-async-return' ||
         type === 'login-cancel' ||
         type === 'login-unconfirmed';
-      if (!live && !submission) return;
+      if (!live && !submission) {
+        if (type === 'manual') contextRow(context.diagnostic, 'manual-context-lost', true);
+        return;
+      }
+      if (config.onLoginDiagnostic && (type === 'manual-repeat' || type === 'edit-only')) {
+        if (
+          frameOrigins.get(context.frameId) === context.origin &&
+          context.diagnostic?.document === observedDocument
+        )
+          contextRow(context.diagnostic, type, true);
+        return;
+      }
       if (!submission && frameOrigins.get(context.frameId) !== context.origin) throw new Error();
       if (data.type === 'started' || data.type === 'resumed') {
+        const before = config.onLoginDiagnostic && bindings();
         const restored = data.type === 'resumed' && data.restored === true;
         if (data.type === 'started' || restored) manualDocuments.delete(id);
         if (restored && context.frameId === mainFrameId) transferredLoaderId = undefined;
-        contexts.set(id, { ...context, ...(restored && { mainLoaderId, documentRevision }) });
+        const oldLocation = context.diagnostic;
+        const location =
+          (restored || data.type === 'started') && oldLocation?.document !== observedDocument
+            ? contextLocation(context.frameId)
+            : oldLocation;
+        contexts.set(id, {
+          ...context,
+          diagnostic: location,
+          ...(restored && { mainLoaderId, documentRevision }),
+        });
         loginDocuments.set(id, {
           checked: false,
           affected: loginDocuments.get(id)?.affected ?? false,
         });
+        if (location !== oldLocation) contextRow(location, 'observer-waiting');
+        if (data.type === 'resumed' && before && location) {
+          location.seen.delete('observer-ready');
+          lifecycle(restored ? 'observer-restored' : 'observer-resumed', before, location);
+        }
       } else if (data.type === 'checkpoint')
         loginDocuments.set(id, {
           checked: true,
@@ -1966,12 +2139,26 @@ async function prepare(
       else if (data.type === 'initial-checkpoint') {
         const document = loginDocuments.get(id);
         if (document && !document.affected && !overflow) document.checked = true;
+        if (document) contextRow(context.diagnostic, 'observer-ready', true);
         if (context.frameId === mainFrameId && context.origin === sourceOrigin)
           config.onLoginDocumentReady?.();
       } else if (data.type === 'edit' || data.type === 'manual') {
         loginDocuments.set(id, { checked: false, affected: true });
         if (data.type === 'manual' && context.mainLoaderId === mainLoaderId)
           manualDocuments.set(id, context.mainLoaderId);
+        const location = context.diagnostic;
+        if (data.type === 'manual' && location && location.document !== observedDocument) {
+          contextRow(location, 'manual-stale-context', true);
+        } else if (data.type === 'manual' && location) {
+          if (data.gesture === 'input' || data.gesture === 'click' || data.gesture === 'enter')
+            contextRow(location, `manual-${data.gesture}`, true);
+          if (context.mainLoaderId === mainLoaderId) {
+            if (confirmationSliced && !location.seen.has('manual-after-slice')) {
+              location.seen.add('manual-after-slice');
+              diagnostic({ reason: 'manual-after-slice', document: location.document });
+            } else if (!confirmationSliced) contextRow(location, 'manual-accepted', true);
+          }
+        }
       } else if (submission) {
         if (
           context.frameId !== mainFrameId ||
@@ -1981,13 +2168,18 @@ async function prepare(
           typeof data.url !== 'string' ||
           !positiveId(data.number) ||
           (data.method !== 'GET' && data.method !== 'POST')
-        )
+        ) {
+          if (context.documentRevision !== documentRevision)
+            contextRow(context.diagnostic, 'form-stale-context', true);
           return;
+        }
         if (
           (!live || context.mainLoaderId !== mainLoaderId) &&
           !config.acceptsLateLoginSubmission?.(context.mainLoaderId)
-        )
+        ) {
+          contextRow(context.diagnostic, 'form-late-unmatched', true);
           return;
+        }
         const origin = httpsRequestOrigin(data.url);
         if (!origin || (origin !== sourceOrigin && origin !== loginOrigin)) return;
         const form: LoginForm = {
@@ -2026,7 +2218,10 @@ async function prepare(
         const evidence: LoginSubmission =
           type === 'login-submit'
             ? { ...form, type, edited: data.edited === true }
-            : { ...form, type };
+            : type === 'login-cancel' &&
+                (data.cause === 'form-mismatch' || data.cause === 'deadline')
+              ? { ...form, type, cause: data.cause }
+              : { ...form, type };
         if (evidence.type === 'login-navigation') handoff = evidence;
         else if (
           handoff?.sourceLoaderId === evidence.sourceLoaderId &&
@@ -2043,7 +2238,10 @@ async function prepare(
         fieldRevision++;
         loginDocuments.set(id, { checked: false, affected: true });
         remember({ value: data.value, kind: data.kind });
-      } else overflow = true;
+      } else {
+        overflow = true;
+        if (type === 'unknown') contextRow(context.diagnostic, 'observer-unavailable', true);
+      }
     } catch {
       overflow = true;
     }
@@ -2056,7 +2254,7 @@ async function prepare(
     cdp.off('Runtime.bindingCalled', bindingCalled);
     cdp.off('Page.frameNavigated', frameNavigated);
     cdp.off('Page.documentOpened', documentOpened);
-    for (const event of frameChangeEvents) cdp.off(event, frameChanged);
+    for (const event of frameChangeEvents) cdp.off(event, frameListeners[event]);
   };
   try {
     if (!config || !Array.isArray(config.approvedHosts ?? [])) throw new Error();
@@ -2077,13 +2275,17 @@ async function prepare(
     cdp.on('Runtime.bindingCalled', bindingCalled);
     cdp.on('Page.frameNavigated', frameNavigated);
     cdp.on('Page.documentOpened', documentOpened);
-    for (const event of frameChangeEvents) cdp.on(event, frameChanged);
+    for (const event of frameChangeEvents) cdp.on(event, frameListeners[event]);
     await bounded(() => cdp.send('Page.enable'));
     const initial = await bounded(() => cdp.send('Page.getFrameTree'));
     if (!record(initial)) throw new Error();
     const initialTree = tree(initial.frameTree, true);
     mainFrameId = initialTree.frame.id;
     mainLoaderId = initialTree.frame.loaderId;
+    if (config.onLoginDiagnostic) {
+      observedDocument++;
+      lifecycle('document-commit', bindings());
+    }
     const rememberFrames = (frame: FrameTree) => {
       rememberOrigin(frame.frame);
       for (const child of frame.childFrames ?? []) rememberFrames(child);
@@ -2093,7 +2295,7 @@ async function prepare(
     await bounded(() =>
       cdp.send('Runtime.addBinding', { name: bindingName, executionContextName: worldName }),
     );
-    const script = observationScript(sourceOrigin, loginOrigin);
+    const script = observationScript(sourceOrigin, loginOrigin, !!config.onLoginDiagnostic);
     const registered = await bounded(() =>
       cdp.send('Page.addScriptToEvaluateOnNewDocument', {
         source: script,
@@ -2103,6 +2305,7 @@ async function prepare(
     );
     if (!record(registered) || typeof registered.identifier !== 'string') throw new Error();
     scriptId = registered.identifier;
+    diagnostic({ reason: 'observer-installed' });
     async function collect(snapshot: number) {
       if (closed || !Number.isSafeInteger(snapshot) || snapshot < 1) throw new Error('internal');
       try {
@@ -2371,6 +2574,11 @@ async function prepare(
       expectedLoader?: string,
       pendingReason?: (reason: LoginPendingReason) => void,
     ): Promise<'finished' | 'login-pending' | undefined> {
+      const sliceDocument = observedDocument;
+      if (finish && sliceDocument > 0) {
+        confirmationSliced = true;
+        diagnostic({ reason: 'confirmation-slice', document: sliceDocument });
+      }
       if (loginOrigin && frameOrigins.get(mainFrameId) === loginOrigin) {
         if (finish) pendingReason?.('waiting-login-origin');
         return finish ? 'login-pending' : undefined;
@@ -2594,14 +2802,24 @@ async function prepare(
           await checkShadows();
           await checkDocuments();
           if (!finish) return;
-          const manualHere =
-            [...visited.keys()].some(
-              (id) =>
-                manualAtConfirmation.has(id) &&
-                manualAtConfirmation.get(id) === loaderAtConfirmation,
-            ) ||
-            (transferredAtConfirmation !== undefined &&
-              initial.frame.loaderId === transferredAtConfirmation);
+          const directCurrent = [...visited.keys()].some(
+            (id) =>
+              manualAtConfirmation.has(id) && manualAtConfirmation.get(id) === loaderAtConfirmation,
+          );
+          const transferCurrent =
+            transferredAtConfirmation !== undefined &&
+            initial.frame.loaderId === transferredAtConfirmation;
+          const manualHere = directCurrent || transferCurrent;
+          if (sliceDocument > 0) {
+            if (!manualHere) diagnostic({ reason: 'manual-missing', document: sliceDocument });
+            diagnostic({
+              reason: 'confirmation-inputs',
+              document: sliceDocument,
+              activeLogin: activeLogin ? 'yes' : 'no',
+              directCurrent: directCurrent ? 'yes' : 'no',
+              transferCurrent: transferCurrent ? 'yes' : 'no',
+            });
+          }
           if (activeLogin || !manualHere) {
             emit('ok');
             pendingReason?.(
@@ -2746,7 +2964,9 @@ async function prepare(
         return true;
       },
       finishLoginNavigation(loaderId: string | undefined) {
+        const before = !loaderId && config.onLoginDiagnostic && bindings();
         transferredLoaderId = loaderId;
+        if (before && before.transfer) lifecycle('transfer-cleared', before);
       },
       loginDocumentReady,
       async checkpointLogin() {
@@ -2790,7 +3010,9 @@ async function prepare(
           trace,
           expectedLoader,
           pendingReason,
-        );
+        ).finally(() => {
+          confirmationSliced = false;
+        });
         const checkedAt = performance.now();
         if (closed || overflow) refuse(checkedAt);
         if (observed === undefined) throw new Error('internal');
