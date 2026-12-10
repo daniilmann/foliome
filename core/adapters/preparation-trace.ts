@@ -75,7 +75,18 @@ const compatibility = {
     closed: ['session-closed'],
   },
   'source-session': { closed: ['session-closed'] },
-  'login-confirmation': { ...stage, pending: noReason, refused: noReason },
+  'login-confirmation': {
+    ...stage,
+    pending: [
+      undefined,
+      'active-login',
+      'manual-not-current',
+      'active-login-and-manual-not-current',
+      'waiting-navigation',
+      'waiting-login-origin',
+    ],
+    refused: noReason,
+  },
   'login-document': {
     start: noReason,
     ok: noReason,

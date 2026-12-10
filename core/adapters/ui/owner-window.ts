@@ -12,7 +12,16 @@ const { technicalLogLevels } =
 
 type Row = Parameters<typeof renderProtocol>[0][number];
 type Pending = Readonly<{ sessionId: string; nonce: string }>;
-type LoginResult = boolean | 'login-pending';
+type LoginResult =
+  boolean | 'login-pending' | import('../browser/collect-dom.ts').LoginPendingReason;
+const pendingText: Record<import('../browser/collect-dom.ts').LoginPendingReason, string> = {
+  'active-login': 'В окне источника ещё видна форма входа.',
+  'manual-not-current': 'Foliome не связал ручной ввод с открытым документом.',
+  'active-login-and-manual-not-current':
+    'В окне источника ещё видна форма входа. Foliome не связал ручной ввод с открытым документом.',
+  'waiting-navigation': 'Страница источника ещё загружается.',
+  'waiting-login-origin': 'Вход открыт на странице авторизации.',
+};
 type Request = {
   url(): string;
   method(): string;
@@ -137,7 +146,7 @@ async function attach({
   });
   const usedNonces = new Set<string>();
   let pending: Pending | null = null;
-  let loginPending = false;
+  let loginPending: Exclude<LoginResult, boolean> | false = false;
   let preparation = 0;
   let closed = false;
   let updating = false;
@@ -231,7 +240,7 @@ async function attach({
         ? onOpen && !engaged && !opening && !applying
           ? `<form method="post" action="${openEndpoint}"><button type="submit">Открыть подготовку</button></form>`
           : ''
-        : `${loginPending ? '<p>Завершите вход в окне источника и продолжите.</p>' : ''}<form method="post" action="${endpoint}"><input type="hidden" name="sessionId" value="${escapeAttribute(pending.sessionId)}"><input type="hidden" name="nonce" value="${escapeAttribute(pending.nonce)}"><button type="submit">Вход завершён, продолжить</button></form>`;
+        : `${loginPending ? `<p>Завершите вход в окне источника и продолжите.</p>${loginPending === 'login-pending' ? '' : `<p>${pendingText[loginPending]}</p>`}` : ''}<form method="post" action="${endpoint}"><input type="hidden" name="sessionId" value="${escapeAttribute(pending.sessionId)}"><input type="hidden" name="nonce" value="${escapeAttribute(pending.nonce)}"><button type="submit">Вход завершён, продолжить</button></form>`;
     const explanation = Object.hasOwn(failureText, status)
       ? failureText[status as keyof typeof failureText]
       : '';
@@ -460,9 +469,12 @@ async function attach({
         if (result === null || closed) throw new Error('refused');
         const outcome = await onLoginComplete(result.sessionId);
         if (closed || attempt !== preparation) throw new Error('refused');
-        if (outcome === 'login-pending') {
+        if (
+          outcome === 'login-pending' ||
+          (typeof outcome === 'string' && Object.hasOwn(pendingText, outcome))
+        ) {
           begin({ sessionId: result.sessionId, nonce: randomUUID() });
-          loginPending = true;
+          loginPending = outcome;
         } else if (outcome !== true) throw new Error('refused');
         dirty = false;
         await route.fulfill({ status: 200, headers, body: render() });

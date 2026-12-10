@@ -177,6 +177,18 @@ module.exports = [
     'rejects closed source effects despite an allowed read session',
   ],
   [
+    '6.15',
+    'browser-policy',
+    'test/stand/worker-login.test.ts',
+    'distinguishes confirmation waiting reasons without changing admission',
+  ],
+  [
+    '6.16',
+    'browser-policy',
+    'test/stand/worker-login.test.ts',
+    'distinguishes confirmation waiting reasons without changing admission',
+  ],
+  [
     '7.2',
     'read-revocation',
     'test/stand/worker-controlled-read.test.ts',

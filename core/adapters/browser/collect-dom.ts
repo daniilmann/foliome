@@ -11,6 +11,33 @@ const { httpsRequestOrigin, parseLoginOrigin } =
   require('./source-origin.ts') as typeof import('./source-origin.ts');
 const { createHmac, randomBytes } = require('node:crypto') as typeof import('node:crypto');
 
+export type LoginPendingReason =
+  | 'active-login'
+  | 'manual-not-current'
+  | 'active-login-and-manual-not-current'
+  | 'waiting-navigation'
+  | 'waiting-login-origin';
+
+type CommittedTransition = {
+  transferred: boolean;
+  deadline?: number;
+  settle?: (matched: boolean) => void;
+};
+
+async function committedTransitionReady(
+  attempt: CommittedTransition,
+  isCurrent: () => boolean,
+): Promise<boolean> {
+  if (!attempt.transferred) {
+    if (attempt.deadline === undefined || performance.now() >= attempt.deadline) return false;
+    const matched = await new Promise<boolean>((resolve) => {
+      attempt.settle = resolve;
+    });
+    if (!matched) return false;
+  }
+  return isCurrent();
+}
+
 const readLimit = 32 * 1024;
 const readTruncation = ' «обрезано»';
 
@@ -2342,9 +2369,12 @@ async function prepare(
       report?: (code: PreparationFailure) => void,
       trace?: (event: Trace) => void,
       expectedLoader?: string,
+      pendingReason?: (reason: LoginPendingReason) => void,
     ): Promise<'finished' | 'login-pending' | undefined> {
-      if (loginOrigin && frameOrigins.get(mainFrameId) === loginOrigin)
+      if (loginOrigin && frameOrigins.get(mainFrameId) === loginOrigin) {
+        if (finish) pendingReason?.('waiting-login-origin');
         return finish ? 'login-pending' : undefined;
+      }
       let phase: PreparationFailure = 'login-document-check';
       let reason: Trace['reason'] = 'transport';
       let operation: Trace['operation'] = 'login-document';
@@ -2410,6 +2440,7 @@ async function prepare(
             httpsRequestOrigin(initial.frame.url) === loginOrigin
           ) {
             emit('ok');
+            if (finish) pendingReason?.('waiting-login-origin');
             return finish ? 'login-pending' : undefined;
           }
           if (!finish && initial.frame.url === 'about:blank' && !loginDocuments.size) return;
@@ -2573,6 +2604,13 @@ async function prepare(
               initial.frame.loaderId === transferredAtConfirmation);
           if (activeLogin || !manualHere) {
             emit('ok');
+            pendingReason?.(
+              activeLogin
+                ? manualHere
+                  ? 'active-login'
+                  : 'active-login-and-manual-not-current'
+                : 'manual-not-current',
+            );
             return 'login-pending';
           }
           const identifier = scriptId;
@@ -2720,6 +2758,7 @@ async function prepare(
         report?: (code: PreparationFailure) => void,
         trace?: (event: Trace) => void,
         expectedLoader?: string,
+        pendingReason?: (reason: LoginPendingReason) => void,
       ): Promise<'finished' | 'login-pending'> {
         const refuse = (startedAt: number) => {
           const elapsedMs = Math.floor(performance.now() - startedAt);
@@ -2744,7 +2783,14 @@ async function prepare(
         };
         const startedAt = performance.now();
         if (closed || overflow || observationFinished) refuse(startedAt);
-        const observed = await verifyLogin(true, finalize, report, trace, expectedLoader);
+        const observed = await verifyLogin(
+          true,
+          finalize,
+          report,
+          trace,
+          expectedLoader,
+          pendingReason,
+        );
         const checkedAt = performance.now();
         if (closed || overflow) refuse(checkedAt);
         if (observed === undefined) throw new Error('internal');
@@ -3132,10 +3178,13 @@ async function prepare(
 }
 
 export declare const prepareDomCollector: typeof prepare;
+export declare const waitForCommittedLoginTransition: typeof committedTransitionReady;
 export declare const navigationDeadlineMs: typeof navigationDeadline;
 declare const exports: {
   prepareDomCollector: typeof prepare;
   navigationDeadlineMs: typeof navigationDeadline;
+  waitForCommittedLoginTransition: typeof committedTransitionReady;
 };
 exports.prepareDomCollector = prepare;
 exports.navigationDeadlineMs = navigationDeadline;
+exports.waitForCommittedLoginTransition = committedTransitionReady;

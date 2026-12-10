@@ -187,15 +187,27 @@ function create(ports: Ports, scope: Scope) {
       throw error;
     }
   }
-  async function confirmLogin(id: string): Promise<'confirmed' | 'login-pending' | 'refused'> {
+  type PendingReason = import('./adapters/browser/collect-dom.ts').LoginPendingReason;
+  async function confirmLogin(
+    id: string,
+  ): Promise<'confirmed' | 'login-pending' | 'refused' | PendingReason> {
     const session = current;
     if (!session?.ready || session.confirmed || session.busy || id !== session.sessionId)
       return 'refused';
     session.busy = true;
     try {
-      const observed = await ports.browser.finishLoginObservation();
+      let reason: PendingReason | undefined;
+      const observed = await ports.browser.finishLoginObservation(
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        (value) => {
+          reason = value;
+        },
+      );
       if (current !== session) return 'refused';
-      if (observed === 'login-pending') return observed;
+      if (observed === 'login-pending') return reason ?? observed;
       if (observed !== 'finished') throw new Error('internal');
       session.confirmed = true;
       return 'confirmed';

@@ -224,6 +224,23 @@ const subcases: Record<string, Subcase[]> = {
     ),
     ...branch(['one trusted confirmation of current manual input']),
   ],
+  '6.15': [
+    ...branch(
+      ['6.15 active-login', '6.15 manual-not-current', '6.15 active-login-and-manual-not-current'],
+      [checkpoint('confirmation-waiting-reason-logged')],
+    ),
+    ...branch(['6.15 one confirmation after current manual input']),
+  ],
+  '6.16': [
+    ...branch(
+      ['6.16 waiting-navigation', '6.16 waiting-login-origin'],
+      [checkpoint('confirmation-waiting-reason-logged')],
+    ),
+    ...branch(
+      ['6.16 committed transition remains pending without current evidence'],
+      [checkpoint('committed-navigation-remains-waiting')],
+    ),
+  ],
   '7.3': [
     ['snapshot construction', 'snapshot-build'],
     ['snapshot storage', 'snapshot-store'],

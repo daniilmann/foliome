@@ -26,8 +26,11 @@ const { createTextSnapshotStore } =
 const { createAdmittedChannel } =
   require('./channel/admission.ts') as typeof import('./channel/admission.ts');
 const { startExecutor } = require('./executor/start.ts') as typeof import('./executor/start.ts');
-const { prepareDomCollector: prepare, navigationDeadlineMs } =
-  require('./browser/collect-dom.ts') as typeof import('./browser/collect-dom.ts');
+const {
+  prepareDomCollector: prepare,
+  navigationDeadlineMs,
+  waitForCommittedLoginTransition,
+} = require('./browser/collect-dom.ts') as typeof import('./browser/collect-dom.ts');
 const { loginExchangeStatus } =
   require('./browser/login-exchange.ts') as typeof import('./browser/login-exchange.ts');
 const { protectSourceNetwork } =
@@ -1309,8 +1312,12 @@ async function createInstalled(options: Options) {
           });
           await navigationCdp.send('Network.enable');
           check();
-          finishLogin = async () => {
-            if (sourceNavigationPending()) return 'login-pending';
+          finishLogin = async (_finalize, _report, _trace, _loader, pendingReason) => {
+            const waiting = () => {
+              pendingReason?.('waiting-navigation');
+              return 'login-pending' as const;
+            };
+            if (sourceNavigationPending()) return waiting();
             const attempt = navigation;
             const startedAt = performance.now();
             let expectedLoader: string | undefined;
@@ -1321,16 +1328,12 @@ async function createInstalled(options: Options) {
               (attempt.transferred || mayTransfer(attempt))
             ) {
               // Only this already committed form can benefit from delayed CDP delivery.
-              if (!attempt.transferred) {
-                if (attempt.deadline === undefined || performance.now() >= attempt.deadline)
-                  return 'login-pending';
-                const matched = await new Promise<boolean>((resolve) => {
-                  attempt.settle = resolve;
-                });
-                if (!matched) return 'login-pending';
-              }
-              if (!sourceCurrent() || navigation !== attempt || !attempt.matching)
-                return 'login-pending';
+              const currentTransfer = () =>
+                sourceCurrent() && navigation === attempt && attempt.matching;
+              const ready = attempt.transferred
+                ? currentTransfer()
+                : await waitForCommittedLoginTransition(attempt, currentTransfer);
+              if (!ready) return waiting();
               expectedLoader = attempt.loaderId;
             }
             const checkLoginDocument = () => {
@@ -1388,6 +1391,7 @@ async function createInstalled(options: Options) {
                     });
                 },
                 expectedLoader,
+                pendingReason,
               )
               .then((result) => {
                 if (result === 'finished' && attempt?.asyncReturn && navigation === attempt)
@@ -1540,7 +1544,7 @@ async function createInstalled(options: Options) {
       readObservedTarget: (...args) => collector!.readObservedTarget(...args),
       loginObservations: () => collector!.loginObservations(),
       checkpointLogin: () => collector!.checkpointLogin(),
-      finishLoginObservation: () => finishLogin!(),
+      finishLoginObservation: (...args) => finishLogin!(...args),
       capturePng: (viewport) => captureViewportPng(cdp!, viewport),
     };
     const { createPreparationRuntime: createRuntime } =
@@ -1619,7 +1623,11 @@ async function createInstalled(options: Options) {
         if (closed) return false;
         trace({ operation: 'login-confirmation', outcome: 'start' });
         const startedAt = performance.now();
-        let result: 'confirmed' | 'login-pending' | 'refused';
+        let result:
+          | 'confirmed'
+          | 'login-pending'
+          | 'refused'
+          | import('./browser/collect-dom.ts').LoginPendingReason;
         try {
           result = await runtime!.confirmLogin(sessionId);
         } catch (error) {
@@ -1638,12 +1646,14 @@ async function createInstalled(options: Options) {
         if (!closed && token === generation)
           trace({
             operation: 'login-confirmation',
-            outcome:
-              result === 'confirmed' ? 'ok' : result === 'login-pending' ? 'pending' : 'refused',
+            outcome: result === 'confirmed' ? 'ok' : result === 'refused' ? 'refused' : 'pending',
+            ...(result !== 'confirmed' && result !== 'refused' && result !== 'login-pending'
+              ? { reason: result }
+              : {}),
             ...elapsed(startedAt),
           });
         if (closed || token !== generation || result === 'refused') return false;
-        if (result === 'login-pending') return result;
+        if (result !== 'confirmed') return result;
         workers++;
         void (async () => {
           let observation: Observation | undefined;

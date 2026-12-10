@@ -1,6 +1,9 @@
 import type { CDPSession } from 'playwright-core';
 
 const assert: typeof import('node:assert/strict') = require('node:assert/strict');
+const { waitForCommittedLoginTransition } =
+  require('../../core/adapters/browser/collect-dom.ts') as typeof import('../../core/adapters/browser/collect-dom.ts');
+
 const { test }: typeof import('node:test') = require('node:test');
 const { createServer }: typeof import('node:net') = require('node:net');
 const { once }: typeof import('node:events') = require('node:events');
@@ -18,6 +21,7 @@ const {
   savedSnapshot,
   savedSnapshots,
   signal,
+  traces,
   source,
   until,
   workerStand,
@@ -865,6 +869,7 @@ test('distinguishes confirmation waiting reasons without changing admission', ma
           },
         },
         async (fixture) => {
+          await fixture.debug();
           await fixture.open();
           const page = fixture.sourcePage();
           const client = await fixture.connect();
@@ -915,10 +920,48 @@ test('distinguishes confirmation waiting reasons without changing admission', ma
           )
             assert.ok(!body.includes(manualText), 'navigation is not a missing manual action');
           assert.deepEqual(outcomes, [scenario.reason]);
+          await until(
+            async () =>
+              (await traces(fixture.paths.data)).some(
+                (event) =>
+                  event.operation === 'login-confirmation' &&
+                  event.outcome === 'pending' &&
+                  event.reason === scenario.reason,
+              ),
+            'safe waiting reason is persisted in the technical journal',
+          );
+          t.diagnostic('checkpoint=confirmation-waiting-reason-logged');
         },
       );
     });
   }
+
+  await t.test('6.16 committed transition remains pending without current evidence', async (t) => {
+    const current = () => true;
+    assert.equal(await waitForCommittedLoginTransition({ transferred: false }, current), false);
+    assert.equal(
+      await waitForCommittedLoginTransition({ transferred: false, deadline: 0 }, current),
+      false,
+    );
+    for (const [matched, currentAfterWait, expected] of [
+      [false, true, false],
+      [true, false, false],
+      [true, true, true],
+    ] as const) {
+      const attempt: Parameters<typeof waitForCommittedLoginTransition>[0] = {
+        transferred: false,
+        deadline: performance.now() + 10_000,
+      };
+      let ownsTransition = true;
+      const settled = waitForCommittedLoginTransition(attempt, () => ownsTransition);
+      assert.ok(attempt.settle);
+      ownsTransition = currentAfterWait;
+      attempt.settle(matched);
+      assert.equal(await settled, expected);
+    }
+    assert.equal(await waitForCommittedLoginTransition({ transferred: true }, current), true);
+    t.diagnostic('checkpoint=committed-navigation-remains-waiting');
+  });
 
   await t.test('6.15 one confirmation after current manual input', timeout, async (t) => {
     const outcomes: unknown[] = [];
