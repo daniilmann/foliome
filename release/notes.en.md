@@ -1,5 +1,5 @@
-# Foliome 1.0.28
+# Foliome 1.0.29
 
-This diagnostic update distinguishes pending sign-in states in the owner window and technical log. It identifies an active sign-in form, missing evidence of manual input for the current document, navigation in progress, and a page that remains at the authorization origin. The existing access rules and confirmation flow still apply.
+The Debug log records the path from sign-in observation to the confirmation result. Entries use fixed categories and session-local counters for document changes, manual sign-in evidence, and navigation decisions. Enable Debug before opening preparation.
 
-Install from v1.0.27 through the normal application update. Use one owner-confirmed sign-in to observe the reason if preparation remains pending. The underlying sign-in issue is still under investigation.
+Update from v1.0.28 through the existing application update. The sign-in flow still uses one confirmation after you complete sign-in. This release adds evidence for investigating the pending sign-in issue.

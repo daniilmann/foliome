@@ -14,7 +14,7 @@ Version 1.0.26 adds a read-only way to look up the outcome of an installation or
 
 Version 1.0.27 switches the installed worker to direct Foliome tools for controlled reading. It follows v1.0.26 and uses its verified installed base.
 
-Version 1.0.28 shows distinct pending sign-in reasons in the owner window and technical log. It supports the existing v1.0.27 trusted base and keeps the owner confirmation and access rules.
+Version 1.0.29 records an ordered sign-in diagnostic trace at Debug level. It records when the observer is ready, how manual sign-in evidence follows document changes, and what the app observes at confirmation. It supports the existing v1.0.27 trusted base.
 
 ## First install on macOS
 
