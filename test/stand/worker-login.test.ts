@@ -27,6 +27,13 @@ const {
   workerStand,
 }: typeof import('./support/worker-preparation.ts') = require('./support/worker-preparation.ts');
 
+const {
+  findInOrder,
+  loginDiagnostics,
+  verifySavedLoginTrace,
+  watchLoginDelivery,
+}: typeof import('./support/login-diagnostics.ts') = require('./support/login-diagnostics.ts');
+
 const timeout = { timeout: 35_000 };
 const matrix = { timeout: 250_000 };
 const pendingLabel = 'Завершите вход в окне источника и продолжите.';
@@ -981,3 +988,834 @@ test('distinguishes confirmation waiting reasons without changing admission', ma
     });
   });
 });
+
+test(
+  'reconstructs one complete login diagnostic chain from the actual Chrome run',
+  matrix,
+  async (t) => {
+    async function run(debug: boolean) {
+      const browser = watchLoginDelivery();
+      const outcomes: unknown[] = [];
+      const overview = `${source}/overview`;
+      const review = `${source}/review`;
+      const finish = `${source}/finish`;
+      const account = `${source}/account`;
+      const details = `${account}#details`;
+      const next = `${source}/next`;
+      let saved: Awaited<ReturnType<typeof loginDiagnostics>> = [];
+      let legacy: Awaited<ReturnType<typeof traces>> = [];
+      let confirmationView = '';
+      let commitsBeforeManual = 0;
+      await workerStand(
+        t,
+        {
+          document: browser.document,
+          confirmation: (result) => outcomes.push(result),
+          response({ url, method }) {
+            if (url === overview)
+              return { status: 200, html: `${loginForm}<a href="/review">Review sign-in</a>` };
+            if (url === review) return { status: 200, html: '<h1>Sign-in information</h1>' };
+            if (url === finish && method === 'POST') return { status: 303, location: account };
+            if (url === account)
+              return {
+                status: 200,
+                html: '<h1>Account dashboard</h1><a href="#details">Details</a><section id="details"></section><a href="/next">Continue to summary</a>',
+              };
+            if (url === next) return { status: 200, html: '<h1>Account summary</h1>' };
+          },
+        },
+        async (fixture) => {
+          if (debug) await fixture.debug();
+          await fixture.open();
+          const page = fixture.sourcePage();
+          const client = await fixture.connect();
+          const beforeReview = await browser.currentFrame();
+          await page.getByRole('link', { name: 'Review sign-in' }).click();
+          await page.getByRole('heading', { name: 'Sign-in information' }).waitFor();
+          await page.goBack({ waitUntil: 'load' });
+          await page.getByRole('button', { name: 'Continue', exact: true }).waitFor();
+          const initial = await browser.currentFrame();
+          const historyCommit = browser.commits.find(
+            ({ loader, url }) => url === overview && loader === initial.loaderId,
+          );
+          assert.ok(
+            historyCommit &&
+              initial.loaderId !== beforeReview.loaderId &&
+              browser.commits.some((row) => row.url === review && row.order < historyCommit.order),
+            'BLOCKED: browser history returns through a new document commit',
+          );
+          await until(
+            () =>
+              browser.bindings.some(
+                ({ type, delivery }) =>
+                  type === 'initial-checkpoint' && (delivery ?? 0) > historyCommit.order,
+              ),
+            'initial observer checkpoint on the form document',
+          );
+          commitsBeforeManual = browser.commits.filter(({ url }) => url.startsWith(source)).length;
+          await fixture.input();
+          await until(
+            () =>
+              browser.bindings.some(
+                ({ type, delivery }) => type === 'manual' && (delivery ?? 0) > historyCommit.order,
+              ),
+            'trusted manual binding delivered on the form document',
+          );
+          const [manual] = browser.bindings.filter(({ type }) => type === 'manual');
+          assert.ok(
+            manual.delivery &&
+              browser.bindings.some(
+                ({ type, context, delivery }) =>
+                  type === 'initial-checkpoint' &&
+                  context === manual.context &&
+                  (delivery ?? 0) > historyCommit.order &&
+                  (delivery ?? Infinity) < manual.delivery!,
+              ),
+            'BLOCKED: manual evidence comes from the ready form context',
+          );
+          t.diagnostic('checkpoint=history-reload-and-ready-manual-origin');
+
+          const held = browser.hold({
+            binding: (type) => type === 'login-submit' || type === 'login-navigation',
+          });
+          try {
+            await page.getByRole('button', { name: 'Continue', exact: true }).click();
+            await page.getByRole('heading', { name: 'Account dashboard' }).waitFor();
+            await bounded(held, 'stationary form evidence was queued from Chrome');
+            const commit = browser.commits.find(({ url }) => url === account);
+            const documents = browser.requests.filter(
+              ({ type, url }) => type === 'Document' && (url === finish || url === account),
+            );
+            assert.deepEqual(
+              documents.map(({ method, redirect }) => ({ method, redirect })),
+              [
+                { method: 'POST', redirect: undefined },
+                { method: 'GET', redirect: 303 },
+              ],
+              'BLOCKED: Chrome reached the native POST and HTTP 303 GET',
+            );
+            const [post, redirect] = documents;
+            assert.ok(
+              commit &&
+                post.id === redirect.id &&
+                post.loader === redirect.loader &&
+                commit.loader === post.loader &&
+                commit.loader !== initial.loaderId &&
+                post.order < redirect.order &&
+                redirect.order < commit.order,
+              'BLOCKED: the POST, redirect and commit are one browser chain',
+            );
+            const submit = browser.bindings.find(
+              ({ type, context }) => type === 'login-submit' && context === manual.context,
+            );
+            assert.ok(
+              submit && submit.delivery === undefined,
+              'BLOCKED: the form evidence is still held at commit',
+            );
+            await until(
+              () =>
+                browser.bindings.some(
+                  ({ type, delivery }) =>
+                    type === 'initial-checkpoint' && (delivery ?? 0) > commit.order,
+                ),
+              'destination observer checkpoint',
+            );
+            browser.release();
+            assert.ok(
+              (submit.delivery ?? 0) > commit.order,
+              'BLOCKED: real form evidence reached the collector after the commit',
+            );
+
+            t.diagnostic('checkpoint=native-303-main-commit-before-form-evidence');
+
+            await page.getByRole('link', { name: 'Details', exact: true }).click();
+            await bounded(page.waitForURL(details), 'Chrome follows the same-document link');
+            const fragment = browser.within.find(({ url }) => url === details);
+            assert.ok(
+              fragment &&
+                fragment.type === 'fragment' &&
+                fragment.order > (submit.delivery ?? Infinity) &&
+                (await browser.currentFrame()).loaderId === commit.loader,
+              'BLOCKED: the fragment does not change the document loader',
+            );
+            await page.getByRole('link', { name: 'Continue to summary', exact: true }).click();
+            await page.getByRole('heading', { name: 'Account summary' }).waitFor();
+            const replacement = browser.commits.find(({ url }) => url === next);
+            assert.ok(
+              replacement &&
+                replacement.order > fragment.order &&
+                replacement.loader !== commit.loader &&
+                replacement.loader !== initial.loaderId,
+              'BLOCKED: a different document replaces the transfer target',
+            );
+            assert.equal(browser.bindings.filter(({ type }) => type === 'manual').length, 1);
+            assert.equal(await page.locator('form').count(), 0);
+            t.diagnostic('checkpoint=fragment-on-same-loader-then-new-document');
+          } finally {
+            browser.release();
+          }
+
+          refused(await client.call('snapshot'), 'session-unavailable');
+          assert.equal(fixture.launches.length, 0);
+          await fixture.confirm();
+          await visiblePending(fixture.ownerPage);
+          confirmationView = await fixture.ownerPage.locator('body').innerText();
+          assert.ok(
+            confirmationView.includes('Foliome не связал ручной ввод с открытым документом'),
+          );
+          assert.deepEqual(outcomes, ['manual-not-current']);
+          refused(await client.call('current_task'), 'session-unavailable');
+          refused(await client.call('snapshot'), 'session-unavailable');
+          assert.equal(fixture.launches.length, 0);
+          assert.deepEqual(savedSnapshots(fixture.paths.database), []);
+          t.diagnostic('checkpoint=one-manual-not-current-confirmation-and-closed-gate');
+          await fixture.close();
+          legacy = await traces(fixture.paths.data);
+          saved = await loginDiagnostics(fixture.paths.data);
+        },
+      );
+      return { saved, legacy, confirmationView, commitsBeforeManual };
+    }
+
+    const full = await run(true);
+    const debugOff = await run(false);
+    assert.equal(debugOff.confirmationView, full.confirmationView);
+    function verifyPreTag(observed: Awaited<ReturnType<typeof run>>) {
+      const results = observed.saved.filter(({ reason }) => reason === 'confirmation-result');
+      assert.ok(results.length <= 1, 'one saved confirmation decision');
+      const saved = results.length ? observed.saved.slice(0, results[0].sequence) : observed.saved;
+      const chain = verifySavedLoginTrace(saved, observed.legacy);
+      const [
+        installed,
+        listeners,
+        accepted,
+        candidate,
+        first,
+        redirect,
+        commit,
+        targetReady,
+        evidence,
+        matched,
+        applied,
+        fragment,
+        replacement,
+        slice,
+        inputs,
+        decision,
+      ] = findInOrder(chain, [
+        { reason: 'observer-installed' },
+        { reason: 'navigation-listeners-ready' },
+        { reason: 'manual-accepted', scope: 'main' },
+        { reason: 'native-post' },
+        { reason: 'document-request' },
+        { reason: 'document-redirect', decision: 'http-3xx' },
+        { reason: 'document-commit' },
+        { reason: 'observer-ready', scope: 'main' },
+        { reason: 'form-evidence-late' },
+        { reason: 'form-matched' },
+        { reason: 'transfer-applied' },
+        { reason: 'same-document', direct: 'none', transfer: 'preserved' },
+        { reason: 'document-commit', direct: 'none', transfer: 'stale' },
+        { reason: 'confirmation-slice' },
+        {
+          reason: 'confirmation-inputs',
+          activeLogin: 'no',
+          directCurrent: 'no',
+          transferCurrent: 'no',
+        },
+        { reason: 'confirmation-result', result: 'pending', decision: 'manual-not-current' },
+      ]);
+      const commits = chain.filter(
+        ({ reason, sequence }) =>
+          reason === 'document-commit' &&
+          sequence > listeners.sequence &&
+          sequence < accepted.sequence,
+      );
+      assert.equal(commits.length, observed.commitsBeforeManual);
+      const [review, origin] = commits.slice(-2);
+      assert.ok(review && origin && installed.sequence < listeners.sequence);
+      assert.equal(review.document! + 1, origin.document);
+      for (const row of [review, origin]) {
+        assert.equal(row.direct, 'none');
+        assert.equal(row.transfer, 'none');
+      }
+      const [ready] = findInOrder(chain.slice(origin.sequence, accepted.sequence - 1), [
+        {
+          reason: 'observer-ready',
+          document: origin.document,
+          context: accepted.context,
+          scope: 'main',
+        },
+      ]);
+      assert.equal(accepted.document, ready.document);
+      assert.equal(chain.filter(({ reason }) => reason === 'manual-accepted').length, 1);
+      assert.equal(chain.filter(({ reason }) => reason === 'native-post').length, 1);
+      assert.equal(candidate.document, origin.document);
+      for (const row of [first, redirect, commit, evidence, matched, applied])
+        assert.equal(row.attempt, candidate.attempt, row.reason);
+      assert.equal(evidence.document, origin.document);
+      for (const row of [targetReady, applied, fragment])
+        assert.equal(row.document, commit.document, row.reason);
+      assert.equal(commit.document, origin.document! + 1);
+      assert.equal(replacement.document, commit.document! + 1);
+      for (const row of [slice, inputs, decision])
+        assert.equal(row.document, replacement.document, row.reason);
+      assert.deepEqual(
+        observed.legacy
+          .filter(
+            ({ operation, outcome }) =>
+              outcome === 'ok' &&
+              (operation === 'login-document' || operation === 'login-structure'),
+          )
+          .map(({ operation }) => operation),
+        ['login-document', 'login-structure'],
+      );
+      assert.equal(
+        observed.legacy.filter(
+          ({ operation, outcome, reason }) =>
+            operation === 'login-confirmation' &&
+            outcome === 'pending' &&
+            reason === 'manual-not-current',
+        ).length,
+        1,
+      );
+      for (const record of saved)
+        assert.ok(
+          !JSON.stringify(record).includes(source),
+          'saved diagnostics exclude source addresses',
+        );
+      return chain;
+    }
+
+    assert.throws(() => verifyPreTag(debugOff), {
+      message: 'incomplete saved Debug login trace: begin',
+    });
+    const chain = verifyPreTag(full);
+    const missingFragment = full.saved
+      .filter(({ reason, transfer }) => reason !== 'same-document' || transfer !== 'preserved')
+      .map((row, index) => ({ ...row, sequence: index + 1 }));
+    assert.equal(missingFragment.length, full.saved.length - 1);
+    assert.throws(() => verifyPreTag({ ...full, saved: missingFragment }), {
+      message: 'login diagnostics: missing ordered same-document',
+    });
+    assert.equal(chain.at(-1)?.decision, 'manual-not-current');
+    t.diagnostic('checkpoint=complete-saved-debug-chain-and-debug-off-rejected');
+  },
+);
+
+test(
+  'traces asynchronous form exchange and return decisions in browser event order',
+  { timeout: 360_000 },
+  async (t) => {
+    const login = `${loginOrigin}/login`;
+    const postUrl = `${loginOrigin}/finish`;
+    const account = `${source}/account`;
+    const next = `${source}/next`;
+    let sawMatchedExchange = false;
+    let sawReverseDelivery = false;
+    const returned =
+      'fetch(form.action, post).then(async response => { await response.text(); go(); })';
+    const cases = [
+      { name: 'fetch', script: returned, posts: 1, match: true },
+      {
+        name: 'xhr',
+        script:
+          'const xhr = new XMLHttpRequest(); xhr.open("POST", form.action); xhr.addEventListener("load", go); xhr.send();',
+        posts: 1,
+        match: true,
+      },
+      {
+        name: 'missing POST',
+        script: 'setTimeout(go, 0)',
+        posts: 0,
+        code: 'exchange-part-missing',
+      },
+      {
+        name: 'two POSTs',
+        script:
+          'Promise.all([fetch(form.action, post), fetch(form.action, post)].map(async request => (await request).text())).then(go)',
+        posts: 2,
+        code: 'exchange-ambiguous-post',
+      },
+      {
+        name: 'different POST action',
+        script:
+          'fetch("/background", post).then(async response => { await response.text(); go(); })',
+        posts: 1,
+        code: 'exchange-mismatch',
+      },
+      {
+        name: 'return before response',
+        script: 'void fetch(form.action, post).catch(() => {}); setTimeout(go, 0)',
+        posts: 1,
+        code: 'exchange-order',
+      },
+      {
+        name: 'HTTP response failed',
+        script: returned,
+        posts: 1,
+        code: 'exchange-response-failed',
+      },
+      {
+        name: 'completion failed',
+        script: 'fetch(form.action, post).catch(go)',
+        posts: 1,
+        code: 'exchange-completion-failed',
+      },
+      {
+        name: 'candidate expired',
+        script:
+          'fetch(form.action, post).then(async response => { await response.text(); status.textContent = "Exchange complete"; })',
+        posts: 1,
+        code: 'exchange-expired',
+      },
+      {
+        name: 'context replaced',
+        script:
+          'void fetch(form.action, post).catch(() => {}); status.textContent = "Review available";',
+        posts: 1,
+        code: 'source-context-replaced',
+      },
+      {
+        name: 'same document during exchange',
+        script:
+          'void fetch(form.action, post).catch(() => {}); status.textContent = "Review available";',
+        posts: 1,
+        code: 'same-document-during-exchange',
+      },
+    ] as const;
+    for (const scenario of cases)
+      await t.test(scenario.name, { timeout: 55_000 }, async (t) => {
+        const browser = watchLoginDelivery();
+        const outcomes: unknown[] = [];
+        await workerStand(
+          t,
+          {
+            document: browser.document,
+            confirmation: (result) => outcomes.push(result),
+            response({ url, method }) {
+              if (url === `${source}/overview`) return { status: 302, location: login };
+              if (url === login)
+                return {
+                  status: 200,
+                  html: `${loginForm}
+          <a href="#review">Review in place</a><a href="${next}">Open another document</a>
+          <p id="status"></p><script>
+          const form = document.querySelector('form');
+          const status = document.querySelector('#status');
+          const post = { method: 'POST' };
+          const go = () => location.assign(${JSON.stringify(account)});
+          form.addEventListener('submit', event => { event.preventDefault(); ${scenario.script}; });
+        </script>`,
+                };
+              if (method === 'POST' && (url === postUrl || url === `${loginOrigin}/background`)) {
+                if (scenario.name === 'HTTP response failed') return { status: 503 };
+                if (scenario.name === 'completion failed') return { abort: true };
+                if (
+                  [
+                    'return before response',
+                    'context replaced',
+                    'same document during exchange',
+                  ].includes(scenario.name)
+                )
+                  return { stall: true };
+                return { status: 200, html: 'accepted' };
+              }
+              if (url === account || url === next)
+                return { status: 200, html: '<h1>Account dashboard</h1>' };
+            },
+          },
+          async (fixture) => {
+            await fixture.debug();
+            await fixture.open();
+            const page = fixture.sourcePage();
+            const client = await fixture.connect();
+            await fixture.input();
+            await page
+              .getByRole('button', { name: 'Continue', exact: true })
+              .click({ noWaitAfter: true });
+            await until(
+              () =>
+                browser.requests.filter(
+                  ({ type, method }) => (type === 'Fetch' || type === 'XHR') && method === 'POST',
+                ).length === scenario.posts,
+              'Chrome observed the expected POST count',
+            );
+            const posts = browser.requests.filter(
+              ({ type, method }) => (type === 'Fetch' || type === 'XHR') && method === 'POST',
+            );
+            const [post] = posts;
+            if (scenario.name === 'candidate expired') {
+              await page.getByText('Exchange complete', { exact: true }).waitFor();
+              // Observe the actual candidate budget without changing the product clock.
+              const {
+                navigationDeadlineMs,
+              }: typeof import('../../core/adapters/browser/collect-dom.ts') = require('../../core/adapters/browser/collect-dom.ts');
+              await delay(navigationDeadlineMs);
+              assert.equal(
+                browser.commits.some(({ url }) => url === account),
+                false,
+              );
+              await page
+                .getByRole('link', { name: 'Open another document' })
+                .click({ noWaitAfter: true });
+            }
+            if (scenario.name === 'same document during exchange') {
+              await page.getByRole('link', { name: 'Review in place' }).click();
+              await until(
+                () => browser.within.some(({ url }) => url === `${login}#review`),
+                'Chrome observed same-document navigation during the open exchange',
+              );
+            }
+            if (
+              scenario.name === 'context replaced' ||
+              scenario.name === 'same document during exchange'
+            )
+              await page.getByRole('link', { name: 'Open another document' }).click();
+            await page.getByRole('heading', { name: 'Account dashboard' }).waitFor();
+            const commit = browser.commits.find(({ url }) => url === account || url === next);
+            assert.ok(commit, 'BLOCKED: destination document committed');
+            const get = browser.requests.find(
+              ({ method, loader, type }) =>
+                method === 'GET' && type === 'Document' && loader === commit.loader,
+            );
+            assert.ok(get && get.order < commit.order, 'BLOCKED: return GET precedes its commit');
+            const response = browser.responses.find(({ id }) => id === post?.id);
+            const finish = browser.finishes.find(({ id }) => id === post?.id);
+            if ('match' in scenario) {
+              assert.equal(post?.type, scenario.name === 'fetch' ? 'Fetch' : 'XHR');
+              assert.ok(
+                response?.status === 200 &&
+                  finish?.time !== undefined &&
+                  post.time <= response.time &&
+                  post.time <= finish.time &&
+                  response.time < get.time &&
+                  finish.time <= get.time,
+                'BLOCKED: actual POST, response and finish precede the return by browser time',
+              );
+            }
+            if (scenario.name === 'HTTP response failed') assert.equal(response?.status, 503);
+            if (scenario.name === 'completion failed')
+              assert.ok(
+                finish && finish.time === undefined,
+                'BLOCKED: Chrome reports a failed completion',
+              );
+            if (scenario.name === 'return before response')
+              assert.ok(
+                !response || response.time >= get.time,
+                'BLOCKED: return without a preceding successful response',
+              );
+            if (scenario.name === 'two POSTs') assert.ok(posts[0].id !== posts[1].id);
+            if (scenario.name === 'return before response')
+              await fixture.releaseStalledNavigation();
+            refused(await client.call('current_task'), 'session-unavailable');
+            assert.equal(fixture.launches.length, 0);
+            await fixture.confirm();
+            if ('match' in scenario) {
+              assert.deepEqual(outcomes, ['confirmed']);
+              await until(
+                () => fixture.launches.length === 1,
+                'one worker after the verified return',
+              );
+              content(await client.call('current_task'), 'admitted task');
+            } else {
+              assert.deepEqual(outcomes, ['manual-not-current']);
+              await visiblePending(fixture.ownerPage);
+              refused(await client.call('snapshot'), 'session-unavailable');
+              assert.equal(fixture.launches.length, 0);
+              assert.deepEqual(savedSnapshots(fixture.paths.database), []);
+            }
+            t.diagnostic('checkpoint=ordinary-async-product-outcome');
+            await fixture.close();
+            const saved = await loginDiagnostics(fixture.paths.data);
+            const [candidate] = findInOrder(saved, [{ reason: 'async-candidate' }]);
+            assert.ok(candidate.attempt && candidate.document);
+            if ('match' in scenario) {
+              assert.ok(response && finish);
+              const [request] = findInOrder(saved, [
+                { reason: 'exchange-post', attempt: candidate.attempt },
+              ]);
+              const delivery =
+                response.order < finish.order
+                  ? ['exchange-response', 'exchange-finished']
+                  : ['exchange-finished', 'exchange-response'];
+              const exchange = findInOrder(
+                saved,
+                delivery.map((reason) => ({ reason, attempt: candidate.attempt })),
+              );
+              assert.ok(request.sequence < exchange[0].sequence);
+              const [back, moved] = findInOrder(saved, [
+                { reason: 'exchange-return', attempt: candidate.attempt },
+                { reason: 'transfer-applied', attempt: candidate.attempt },
+              ]);
+              findInOrder(saved, [{ reason: 'exchange-matched', attempt: candidate.attempt }]);
+              assert.ok(exchange[1].sequence < moved.sequence && back.sequence < moved.sequence);
+              assert.notEqual(moved.document, candidate.document);
+              sawMatchedExchange = true;
+              sawReverseDelivery ||= finish.order < response.order;
+            } else {
+              const reason =
+                scenario.name === 'candidate expired'
+                  ? 'attempt-expired'
+                  : ['context replaced', 'same document during exchange'].includes(scenario.name)
+                    ? 'attempt-reset'
+                    : scenario.name === 'missing POST'
+                      ? 'exchange-part-missing'
+                      : 'attempt-refused';
+              findInOrder(saved, [
+                { reason: candidate.reason, attempt: candidate.attempt },
+                { reason, attempt: candidate.attempt, decision: scenario.code },
+              ]);
+              assert.ok(
+                saved.every(
+                  ({ reason, attempt }) =>
+                    reason !== 'transfer-applied' || attempt !== candidate.attempt,
+                ),
+              );
+            }
+          },
+        );
+      });
+    if (sawMatchedExchange)
+      assert.ok(
+        sawReverseDelivery,
+        'BLOCKED: Chrome did not deliver a successful exchange completion before its response notification',
+      );
+  },
+);
+
+test(
+  'traces the frozen confirmation inputs and preserves every ordinary login outcome',
+  matrix,
+  async (t) => {
+    const account = `${source}/account`;
+    const cases = [
+      {
+        name: 'active login',
+        reason: 'active-login',
+        flags: ['yes', 'yes', 'no'],
+        text: 'В окне источника ещё видна форма входа',
+      },
+      {
+        name: 'no current manual mark',
+        reason: 'manual-not-current',
+        flags: ['no', 'no', 'no'],
+        text: 'Foliome не связал ручной ввод с открытым документом',
+      },
+      {
+        name: 'active login and no mark',
+        reason: 'active-login-and-manual-not-current',
+        flags: ['yes', 'no', 'no'],
+        text: 'В окне источника ещё видна форма входа',
+      },
+      {
+        name: 'navigation pending',
+        reason: 'waiting-navigation',
+        flags: ['unavailable', 'unavailable', 'unavailable'],
+        text: 'Страница источника ещё загружается',
+      },
+      {
+        name: 'agreed login page',
+        reason: 'waiting-login-origin',
+        flags: ['unavailable', 'unavailable', 'unavailable'],
+        text: 'Вход открыт на странице авторизации',
+      },
+      { name: 'current direct mark', reason: 'confirmed', flags: ['no', 'yes', 'no'] },
+      { name: 'current transferred mark', reason: 'confirmed', flags: ['no', 'no', 'yes'] },
+      {
+        name: 'manual delivery after cut',
+        reason: 'manual-not-current',
+        flags: ['no', 'no', 'no'],
+        text: 'Foliome не связал ручной ввод с открытым документом',
+      },
+    ] as const;
+    for (const scenario of cases)
+      await t.test(scenario.name, timeout, async (t) => {
+        async function run(debug: boolean) {
+          const browser = watchLoginDelivery();
+          const outcomes: unknown[] = [];
+          let saved: Awaited<ReturnType<typeof loginDiagnostics>> = [];
+          let previous: Awaited<ReturnType<typeof traces>> = [];
+          let visible = '';
+          let afterCut = false;
+          await workerStand(
+            t,
+            {
+              confirmation: (result) => outcomes.push(result),
+              document(cdp) {
+                browser.document(cdp);
+                if (scenario.name !== 'manual delivery after cut') return;
+                const send = cdp.send.bind(cdp);
+                cdp.send = ((method: string, params?: { expression?: string }) => {
+                  if (
+                    method === 'Runtime.evaluate' &&
+                    params?.expression?.includes('.loginActive(')
+                  ) {
+                    const manual = browser.bindings.find(({ type }) => type === 'manual');
+                    assert.ok(
+                      manual && manual.delivery === undefined,
+                      'BLOCKED: first trusted manual notification is still held at the frozen check',
+                    );
+                    browser.release();
+                    assert.ok(
+                      manual.delivery !== undefined,
+                      'BLOCKED: late manual notification reached the collector during verification',
+                    );
+                    afterCut = true;
+                  }
+                  return Reflect.apply(send, cdp, [method, params]);
+                }) as CDPSession['send'];
+              },
+              response({ url, method }) {
+                if (scenario.name === 'navigation pending' && url === `${source}/next`)
+                  return { stall: true };
+                if (scenario.name === 'no current manual mark' && url === `${source}/next`)
+                  return { status: 200, html: '<h1>Account dashboard</h1>' };
+                if (scenario.name === 'agreed login page') {
+                  if (url === `${source}/overview`)
+                    return { status: 302, location: `${loginOrigin}/login` };
+                  if (url === `${loginOrigin}/login`) return { status: 200, html: loginForm };
+                }
+                if (scenario.name === 'current transferred mark') {
+                  if (url === `${source}/overview`) return { status: 200, html: loginForm };
+                  if (url === `${source}/finish` && method === 'POST')
+                    return { status: 303, location: account };
+                  if (url === account) return { status: 200, html: '<h1>Account dashboard</h1>' };
+                }
+              },
+            },
+            async (fixture) => {
+              if (debug) await fixture.debug();
+              await fixture.open();
+              const page = fixture.sourcePage();
+              const client = await fixture.connect();
+              try {
+                if (
+                  scenario.name === 'current direct mark' ||
+                  scenario.name === 'manual delivery after cut'
+                ) {
+                  const held =
+                    scenario.name === 'manual delivery after cut'
+                      ? browser.hold({ binding: (type) => type === 'manual' })
+                      : undefined;
+                  await fixture.finishInput();
+                  if (held) await bounded(held, 'genuine first manual notification is held');
+                } else if (scenario.name !== 'active login and no mark') await fixture.input();
+                if (
+                  scenario.name === 'no current manual mark' ||
+                  scenario.name === 'navigation pending'
+                ) {
+                  await page.getByRole('link', { name: 'Next page' }).click({ noWaitAfter: true });
+                  await until(
+                    () =>
+                      fixture.requests.some(
+                        ({ url, accepted }) => url === `${source}/next` && accepted,
+                      ),
+                    'next navigation reached Chrome',
+                  );
+                  if (scenario.name === 'no current manual mark')
+                    await page.getByRole('heading', { name: 'Account dashboard' }).waitFor();
+                }
+                if (scenario.name === 'agreed login page')
+                  assert.ok(page.url() === `${loginOrigin}/login`);
+                if (scenario.name === 'current transferred mark') {
+                  await page.getByRole('button', { name: 'Continue', exact: true }).click();
+                  await page.getByRole('heading', { name: 'Account dashboard' }).waitFor();
+                  assert.ok(
+                    browser.requests.some(
+                      ({ url, redirect }) => url === account && redirect === 303,
+                    ),
+                    'BLOCKED: trusted form return occurred',
+                  );
+                }
+                refused(await client.call('snapshot'), 'session-unavailable');
+                assert.equal(fixture.launches.length, 0);
+                await fixture.confirm();
+                assert.deepEqual(outcomes, [scenario.reason]);
+                if (scenario.reason === 'confirmed') {
+                  await until(
+                    () => fixture.launches.length === 1,
+                    'exactly one worker runs after the ordinary confirmation',
+                  );
+                  content(await client.call('current_task'), 'current task after confirmation');
+                  assert.equal(
+                    await fixture.ownerPage.getByRole('button', { name: confirmLabel }).count(),
+                    0,
+                  );
+                } else {
+                  await visiblePending(fixture.ownerPage);
+                  refused(await client.call('current_task'), 'session-unavailable');
+                  refused(await client.call('snapshot'), 'session-unavailable');
+                  assert.equal(fixture.launches.length, 0);
+                  assert.deepEqual(savedSnapshots(fixture.paths.database), []);
+                }
+                visible = await fixture.ownerPage.locator('body').innerText();
+                if ('text' in scenario) assert.ok(visible.includes(scenario.text));
+                if (scenario.name === 'manual delivery after cut')
+                  assert.equal(afterCut, true, 'BLOCKED: late manual was delivered after the cut');
+                t.diagnostic('checkpoint=ordinary-confirmation-window-and-admission');
+                await fixture.close();
+                saved = await loginDiagnostics(fixture.paths.data);
+                previous = await traces(fixture.paths.data);
+              } finally {
+                browser.release();
+              }
+            },
+          );
+          return { saved, previous, visible };
+        }
+
+        const full = await run(true);
+        const off = await run(false);
+        assert.equal(full.visible, off.visible, 'Debug preserves the owner window');
+        assert.deepEqual(off.saved, []);
+        const result = scenario.reason === 'confirmed' ? 'ok' : 'pending';
+        assert.equal(
+          full.previous.filter(
+            ({ operation, outcome, reason }) =>
+              operation === 'login-confirmation' &&
+              outcome === result &&
+              reason === (result === 'ok' ? undefined : scenario.reason),
+          ).length,
+          1,
+        );
+        const [activeLogin, directCurrent, transferCurrent] = scenario.flags;
+        const [slice, flags, decision] = findInOrder(full.saved, [
+          { reason: 'confirmation-slice' },
+          {
+            reason: 'confirmation-inputs',
+            activeLogin,
+            directCurrent,
+            transferCurrent,
+            ...(activeLogin === 'unavailable' && { decision: scenario.reason }),
+          },
+          {
+            reason: 'confirmation-result',
+            result,
+            ...(result === 'pending' && { decision: scenario.reason }),
+          },
+        ]);
+        assert.ok(slice.document);
+        assert.equal(flags.document, slice.document);
+        assert.equal(decision.document, slice.document);
+        if (activeLogin !== 'unavailable') {
+          assert.deepEqual(
+            full.previous
+              .filter(
+                ({ operation, outcome }) =>
+                  outcome === 'ok' &&
+                  (operation === 'login-document' || operation === 'login-structure'),
+              )
+              .map(({ operation }) => operation),
+            ['login-document', 'login-structure'],
+          );
+        }
+        if (scenario.name === 'manual delivery after cut') {
+          const [late] = findInOrder(full.saved, [
+            { reason: 'manual-after-slice', document: slice.document },
+          ]);
+          assert.ok(slice.sequence < late.sequence && late.sequence < flags.sequence);
+        }
+      });
+  },
+);

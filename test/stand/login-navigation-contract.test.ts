@@ -1,12 +1,31 @@
-import type { CDPSession } from 'playwright-core';
+import type { TestContext } from 'node:test';
 
 const assert: typeof import('node:assert/strict') = require('node:assert/strict');
 const { test }: typeof import('node:test') = require('node:test');
 const {
   setTimeout: sleep,
 }: typeof import('node:timers/promises') = require('node:timers/promises');
-const { content, loginOrigin, noRaw, refused, signal, source, until, workerStand } =
-  require('./support/worker-preparation.ts') as typeof import('./support/worker-preparation.ts');
+const {
+  bounded,
+  content,
+  loginOrigin,
+  noRaw,
+  refused,
+  signal,
+  source,
+  traces: readTraces,
+  until,
+  workerStand,
+} = require('./support/worker-preparation.ts') as typeof import('./support/worker-preparation.ts');
+
+const {
+  findInOrder,
+  loginDiagnostics,
+  watchLoginDelivery,
+}: typeof import('./support/login-diagnostics.ts') = require('./support/login-diagnostics.ts');
+const {
+  navigationDeadlineMs,
+}: typeof import('../../core/adapters/browser/collect-dom.ts') = require('../../core/adapters/browser/collect-dom.ts');
 
 for (const action of [
   'click',
@@ -30,53 +49,12 @@ for (const action of [
       const delayContext = action === 'late context' || action === 'replaced context';
       const delayEvidence = action === 'late evidence';
       const firstPost = signal<void>();
-      const deliveryHeld = signal<void>();
-      const queued: (() => void)[] = [];
-      let held = false;
+      const browser = watchLoginDelivery();
       let posts = 0;
-      const release = () => {
-        held = false;
-        for (const deliver of queued.splice(0)) deliver();
-      };
       await workerStand(
         t,
         {
-          document(cdp) {
-            if (!delayContext && !delayEvidence) return;
-            const on = cdp.on.bind(cdp);
-            let heldContext: number | undefined;
-            cdp.on = ((event: string, listener: (value: never) => void) => {
-              if (event === 'Runtime.executionContextCreated')
-                return on(event, (value) => {
-                  const { context } = value;
-                  if (
-                    held &&
-                    delayContext &&
-                    heldContext === undefined &&
-                    context.origin === source &&
-                    context.name === 'foliome-dom-collector'
-                  ) {
-                    heldContext = context.id;
-                    queued.push(() => listener(value as never));
-                    deliveryHeld.resolve();
-                  } else listener(value as never);
-                });
-              if (event === 'Runtime.bindingCalled')
-                return on(event, (value) => {
-                  const facts: { type?: string } = JSON.parse(value.payload);
-                  if (
-                    held &&
-                    (value.executionContextId === heldContext ||
-                      (delayEvidence &&
-                        ['login-submit', 'login-navigation'].includes(facts.type ?? '')))
-                  ) {
-                    queued.push(() => listener(value as never));
-                    deliveryHeld.resolve();
-                  } else listener(value as never);
-                });
-              return Reflect.apply(on, cdp, [event, listener]);
-            }) as CDPSession['on'];
-          },
+          document: browser.document,
           response(request) {
             if (request.url === `${source}/overview`)
               return { status: 302, location: `${loginOrigin}/login` };
@@ -132,7 +110,15 @@ for (const action of [
           await fixture.open();
           const page = fixture.sourcePage();
           const button = page.getByRole('button', { name: 'Continue', exact: true });
-          held = delayContext || delayEvidence;
+          const deliveryHeld =
+            delayContext || delayEvidence
+              ? browser.hold({
+                  ...(delayContext && { contextOrigin: source }),
+                  ...(delayEvidence && {
+                    binding: (type: string) => ['login-submit', 'login-navigation'].includes(type),
+                  }),
+                })
+              : undefined;
           try {
             const returned = repeats ? undefined : page.waitForURL(`${source}/account`);
             void returned?.catch(() => {});
@@ -179,8 +165,8 @@ for (const action of [
             t.diagnostic('checkpoint=main-form-post-and-approved-return');
             const client = await fixture.connect();
             refused(await client.call('snapshot'), 'session-unavailable');
-            if (held) {
-              await deliveryHeld.promise;
+            if (deliveryHeld) {
+              await bounded(deliveryHeld, 'collector notification queued');
               const request = fixture.ownerPage.waitForRequest(
                 (pending) =>
                   pending.method() === 'POST' &&
@@ -196,7 +182,7 @@ for (const action of [
               assert.equal(answered, false, 'the owner POST waits for the captured loader');
               if (action === 'replaced context')
                 await page.goto(`${source}/next`, { waitUntil: 'commit' });
-              else release();
+              else browser.release();
               await confirm;
             } else await fixture.confirm();
             if (refusedAction || action === 'replaced context') {
@@ -218,7 +204,7 @@ for (const action of [
               noRaw(reply);
             }
           } finally {
-            release();
+            browser.release();
           }
         },
       );
@@ -255,5 +241,488 @@ test(
         assert.equal(fixture.launches.length, 0);
       },
     );
+  },
+);
+
+type NativeCase =
+  | 'GET'
+  | 'POST'
+  | 'link'
+  | 'mismatch'
+  | 'cancel'
+  | 'HTTP 503'
+  | 'before commit deadline'
+  | 'after commit deadline'
+  | 'after request'
+  | 'after commit'
+  | 'late target'
+  | 'replaced target'
+  | 'next form';
+
+async function nativeDiagnostics(t: TestContext, mode: NativeCase) {
+  const browser = watchLoginDelivery();
+  const start = `${loginOrigin}/login`;
+  const finish = `${loginOrigin}/finish`;
+  const account = `${source}/account`;
+  const isAccount = (url: string) => url.split('?')[0] === account;
+  const heldMode = ['after request', 'after commit', 'after commit deadline'].includes(mode);
+  const targetMode = mode === 'late target' || mode === 'replaced target';
+  const outcomes: unknown[] = [];
+  let posts = 0;
+  let saved: Awaited<ReturnType<typeof loginDiagnostics>> = [];
+  await workerStand(
+    t,
+    {
+      document(cdp) {
+        browser.document(cdp);
+        if (mode === 'after request')
+          cdp.on('Network.requestWillBeSent', (event) => {
+            if (event.type === 'Document' && event.request.url === finish)
+              queueMicrotask(() => browser.release());
+          });
+      },
+      confirmation: (result) => outcomes.push(result),
+      response({ url, method }) {
+        if (url === `${source}/overview`) return { status: 302, location: start };
+        if (url === start) {
+          const action = mode === 'GET' ? account : finish;
+          const script =
+            mode === 'cancel'
+              ? 'event.preventDefault()'
+              : mode === 'mismatch'
+                ? `event.currentTarget.action = ${JSON.stringify(`${loginOrigin}/different`)}`
+                : '';
+          return {
+            status: 200,
+            html: `<form method="${mode === 'GET' ? 'GET' : 'POST'}" action="${action}">
+            <label>Password <input type="password" required></label><button>Continue</button>
+          </form><a href="${account}">Open account information</a>${script ? `<script>document.querySelector('form').addEventListener('submit', event => { ${script} });</script>` : ''}`,
+          };
+        }
+        if (url === finish && method === 'POST') {
+          posts++;
+          if (mode === 'HTTP 503') return { status: 503 };
+          if (mode === 'before commit deadline' || (mode === 'next form' && posts === 1))
+            return { stall: true };
+          return { status: 303, location: account };
+        }
+        if (url === `${loginOrigin}/different`) return { status: 303, location: account };
+        if (isAccount(url))
+          return {
+            status: 200,
+            html: '<h1>Account information</h1><a href="/next">Next document</a>',
+          };
+        if (url === `${source}/next`) return { status: 200, html: '<h1>Account summary</h1>' };
+      },
+    },
+    async (fixture) => {
+      await fixture.debug();
+      await fixture.open();
+      const page = fixture.sourcePage();
+      const client = await fixture.connect();
+      assert.ok(page.url() === start, 'BLOCKED: agreed login page reached');
+      const submit = page.getByRole('button', { name: 'Continue', exact: true });
+      const area = await submit.boundingBox();
+      assert.ok(area, 'BLOCKED: native form submit button is visible');
+      const click = () => page.mouse.click(area.x + area.width / 2, area.y + area.height / 2);
+      await fixture.input();
+      let hold: Promise<void> | undefined;
+      if (heldMode)
+        hold = browser.hold({
+          binding: (type) => type === 'login-submit' || type === 'login-navigation',
+        });
+      if (targetMode) hold = browser.hold({ contextOrigin: source });
+      try {
+        if (mode === 'link')
+          await page.getByRole('link', { name: 'Open account information' }).click();
+        else await click();
+        if (mode === 'cancel') {
+          await until(
+            () =>
+              browser.bindings.some(
+                ({ type, delivery }) => type === 'login-submit' && delivery !== undefined,
+              ),
+            'observer received the cancelled form event',
+          );
+          assert.equal(browser.requests.filter(({ url }) => url === finish).length, 0);
+          await page.getByRole('link', { name: 'Open account information' }).click();
+        }
+        if (mode === 'next form' || mode === 'before commit deadline') {
+          await until(
+            () => browser.requests.some(({ url }) => url === finish),
+            'the first form request reached Chrome',
+          );
+          assert.equal(
+            browser.commits.some(({ url }) => url === account),
+            false,
+          );
+          if (mode === 'next form') await click();
+        }
+        if (mode === 'before commit deadline') {
+          await fixture.confirm();
+          assert.deepEqual(outcomes, ['waiting-navigation']);
+          await fixture.ownerPage
+            .getByText('Страница источника не загрузилась в срок.')
+            .waitFor({ timeout: navigationDeadlineMs + 6_000 });
+          await fixture.releaseStalledNavigation();
+          assert.equal(
+            browser.commits.some(({ url }) => url === account),
+            false,
+          );
+        } else if (mode === 'HTTP 503') {
+          await fixture.ownerPage.getByText('source-http-error', { exact: true }).waitFor();
+          assert.ok(
+            browser.responses.some(({ status }) => status === 503),
+            'BLOCKED: Chrome received the 503',
+          );
+        } else {
+          await page.getByRole('heading', { name: 'Account information' }).waitFor();
+          const commit = browser.commits.find(({ url }) => isAccount(url));
+          assert.ok(commit, 'BLOCKED: returned document committed');
+          const formRequests = browser.requests.filter(({ url }) => url === finish);
+          if (mode === 'GET')
+            assert.ok(
+              browser.requests.some(
+                ({ url, method, loader }) =>
+                  isAccount(url) && method === 'GET' && loader === commit.loader,
+              ),
+            );
+          if (mode === 'POST') {
+            const first = formRequests[0];
+            const redirect = browser.requests.find(
+              ({ redirect, id, url }) => redirect === 303 && id === first?.id && url === account,
+            );
+            assert.ok(
+              first?.method === 'POST' &&
+                redirect?.method === 'GET' &&
+                redirect.loader === commit.loader &&
+                first.order < redirect.order &&
+                redirect.order < commit.order,
+              'BLOCKED: native POST, redirect and commit are distinct events on one loader',
+            );
+          }
+          if (mode === 'next form')
+            assert.ok(
+              formRequests.length === 2 &&
+                formRequests[0].id !== formRequests[1].id &&
+                formRequests[1].loader === commit.loader,
+              'BLOCKED: second form owns the commit',
+            );
+          if (hold)
+            await bounded(
+              hold,
+              'collector received a notification eligible for fixture delivery hold',
+            );
+          if (heldMode) {
+            const submit = browser.bindings.find(({ type }) => type === 'login-submit');
+            assert.ok(
+              submit && formRequests[0],
+              'BLOCKED: form evidence and its request were observed',
+            );
+            if (mode === 'after request')
+              assert.ok(
+                (submit.delivery ?? 0) > formRequests[0].order &&
+                  (submit.delivery ?? Infinity) < commit.order,
+                'BLOCKED: form evidence delivered between request and commit',
+              );
+            else
+              assert.equal(
+                submit.delivery,
+                undefined,
+                'BLOCKED: form evidence remains held at commit',
+              );
+            if (mode === 'after commit') {
+              browser.release();
+              assert.ok(
+                (submit.delivery ?? 0) > commit.order,
+                'BLOCKED: form evidence delivered after commit',
+              );
+            }
+          }
+          if (mode !== 'after commit deadline')
+            refused(await client.call('snapshot'), 'session-unavailable');
+          assert.equal(fixture.launches.length, 0);
+          if (targetMode || mode === 'after commit deadline') {
+            const confirm = fixture.confirm(
+              mode === 'after commit deadline' ? navigationDeadlineMs + 6_000 : undefined,
+            );
+            void confirm.catch(() => {});
+            if (mode !== 'after commit deadline') {
+              await until(
+                async () =>
+                  (await readTraces(fixture.paths.data)).some(
+                    ({ operation, outcome }) =>
+                      operation === 'login-confirmation' && outcome === 'start',
+                  ),
+                'owner confirmation reached the waiting collector',
+              );
+              assert.deepEqual(outcomes, []);
+              if (mode === 'replaced target') {
+                await page.getByRole('link', { name: 'Next document' }).click();
+                await page.getByRole('heading', { name: 'Account summary' }).waitFor();
+              } else browser.release();
+            }
+            await confirm;
+          } else {
+            if (mode === 'POST') {
+              await page.getByRole('link', { name: 'Next document' }).click();
+              await page.getByRole('heading', { name: 'Account summary' }).waitFor();
+              const replacement = browser.commits.find(({ url }) => url === `${source}/next`);
+              assert.ok(
+                replacement && replacement.loader !== commit.loader,
+                'BLOCKED: a new loader replaces the returned document',
+              );
+            }
+            await fixture.confirm();
+          }
+          if (['GET', 'after request', 'after commit', 'late target', 'next form'].includes(mode)) {
+            assert.deepEqual(outcomes, ['confirmed']);
+            await until(
+              () => fixture.launches.length === 1,
+              'one worker after the ordinary confirmation',
+            );
+            content(await client.call('current_task'), 'current task after confirmation');
+          } else {
+            assert.deepEqual(outcomes, [
+              targetMode || mode === 'after commit deadline'
+                ? 'waiting-navigation'
+                : 'manual-not-current',
+            ]);
+            await fixture.ownerPage
+              .getByText('Завершите вход в окне источника и продолжите.')
+              .waitFor();
+            assert.equal(fixture.launches.length, 0);
+          }
+        }
+        if (outcomes[0] !== 'confirmed') {
+          refused(await client.call('snapshot'), 'session-unavailable');
+          assert.equal(fixture.launches.length, 0);
+        }
+        t.diagnostic('checkpoint=ordinary-native-product-outcome');
+        await fixture.close();
+        saved = await loginDiagnostics(fixture.paths.data);
+      } finally {
+        browser.release();
+      }
+    },
+  );
+  return { saved, browser };
+}
+
+test(
+  'traces native form matching across a document redirect and its terminal outcomes',
+  { timeout: 240_000 },
+  async (t) => {
+    for (const [mode, expected] of [
+      [
+        'GET',
+        [
+          { reason: 'native-get' },
+          { reason: 'document-request' },
+          { reason: 'form-matched' },
+          { reason: 'document-commit' },
+          { reason: 'transfer-applied' },
+        ],
+      ],
+      [
+        'POST',
+        [
+          { reason: 'native-post' },
+          { reason: 'document-request' },
+          { reason: 'document-redirect', decision: 'http-3xx' },
+          { reason: 'document-commit' },
+          { reason: 'transfer-applied' },
+          { reason: 'document-commit', transfer: 'stale' },
+        ],
+      ],
+      ['link', [{ reason: 'navigation-without-candidate' }, { reason: 'document-commit' }]],
+      [
+        'mismatch',
+        [{ reason: 'native-post' }, { reason: 'attempt-refused', decision: 'form-mismatch' }],
+      ],
+      [
+        'cancel',
+        [
+          { reason: 'native-post' },
+          { reason: 'attempt-reset', decision: 'form-cancelled' },
+          { reason: 'navigation-without-candidate' },
+        ],
+      ],
+      [
+        'HTTP 503',
+        [{ reason: 'native-post' }, { reason: 'attempt-refused', decision: 'http-error' }],
+      ],
+      [
+        'before commit deadline',
+        [
+          { reason: 'native-post' },
+          { reason: 'document-request' },
+          { reason: 'confirmation-result', decision: 'waiting-navigation' },
+          { reason: 'attempt-expired', decision: 'before-commit' },
+        ],
+      ],
+      [
+        'after commit deadline',
+        [
+          { reason: 'native-post' },
+          { reason: 'document-commit' },
+          { reason: 'form-evidence-missing' },
+          { reason: 'attempt-expired', decision: 'after-commit' },
+          { reason: 'confirmation-result', decision: 'waiting-navigation' },
+        ],
+      ],
+    ] as const)
+      await t.test(mode, { timeout: 55_000 }, async (t) => {
+        const { saved, browser } = await nativeDiagnostics(t, mode);
+        const rows = findInOrder(saved, expected);
+        const attempt = rows[0].attempt;
+        if (mode !== 'link') assert.ok(attempt);
+        for (const row of rows.filter(({ reason }) =>
+          [
+            'document-request',
+            'document-redirect',
+            'form-matched',
+            'transfer-applied',
+            'attempt-refused',
+            'attempt-expired',
+          ].includes(reason),
+        ))
+          assert.equal(row.attempt, attempt);
+        if (mode === 'POST') {
+          const [first] = browser.requests.filter(
+            ({ method, url }) => method === 'POST' && url === `${loginOrigin}/finish`,
+          );
+          const starts = browser.starts.filter(({ loader }) => loader === first?.loader);
+          assert.ok(starts.length > 0, 'BLOCKED: Chrome reported the native navigation start');
+          assert.equal(
+            saved.filter(
+              ({ reason, attempt: id }) => reason === 'navigation-start' && id === attempt,
+            ).length,
+            starts.length,
+          );
+          assert.equal(
+            saved.filter(
+              ({ reason, attempt: id }) => reason === 'document-commit' && id === attempt,
+            ).length,
+            1,
+          );
+          assert.ok(
+            starts.length > 1,
+            'BLOCKED: repeated browser start notification was not observed on this redirect',
+          );
+        }
+        if (mode === 'link')
+          assert.ok(
+            saved.every(({ reason }) => reason !== 'native-post' && reason !== 'native-get'),
+          );
+      });
+  },
+);
+
+test(
+  'traces delayed evidence and context readiness without joining different attempts',
+  { timeout: 240_000 },
+  async (t) => {
+    for (const [mode, expected] of [
+      [
+        'after request',
+        [
+          'native-post',
+          'document-request',
+          'form-evidence-late',
+          'form-matched',
+          'document-commit',
+          'transfer-applied',
+        ],
+      ],
+      [
+        'after commit',
+        [
+          'native-post',
+          'document-request',
+          'document-commit',
+          'form-evidence-late',
+          'form-matched',
+          'transfer-applied',
+        ],
+      ],
+      [
+        'late target',
+        [
+          'native-post',
+          'document-commit',
+          'target-context-waiting',
+          'confirmation-slice',
+          'observer-ready',
+          'transfer-applied',
+        ],
+      ],
+      [
+        'replaced target',
+        [
+          'native-post',
+          'document-commit',
+          'target-context-waiting',
+          'confirmation-slice',
+          'attempt-reset',
+          'confirmation-result',
+        ],
+      ],
+      [
+        'next form',
+        [
+          'native-post',
+          'document-request',
+          'attempt-reset',
+          'native-post',
+          'document-request',
+          'document-commit',
+          'transfer-applied',
+        ],
+      ],
+      [
+        'after commit deadline',
+        [
+          'native-post',
+          'document-commit',
+          'form-evidence-missing',
+          'confirmation-slice',
+          'attempt-expired',
+          'confirmation-result',
+        ],
+      ],
+    ] as const)
+      await t.test(mode, { timeout: 55_000 }, async (t) => {
+        const { saved } = await nativeDiagnostics(t, mode);
+        const rows = findInOrder(
+          saved,
+          expected.map((reason) => ({ reason })),
+        );
+        const first = rows[0];
+        assert.ok(first.attempt && first.document);
+        const attempts = rows.filter(({ reason }) => reason === 'native-post');
+        if (mode === 'next form') {
+          const [, second] = attempts;
+          assert.equal(first.document, second.document);
+          assert.equal(second.attempt, first.attempt + 1);
+          assert.equal(
+            rows.find(({ reason }) => reason === 'attempt-reset')?.attempt,
+            first.attempt,
+          );
+          assert.equal(rows.at(-1)?.attempt, second.attempt);
+        } else {
+          assert.ok(
+            rows.every(({ attempt }) => attempt === undefined || attempt === first.attempt),
+          );
+          if (mode === 'replaced target') {
+            assert.equal(rows.at(-1)?.decision, 'waiting-navigation');
+            assert.equal(
+              rows.find(({ reason }) => reason === 'attempt-reset')?.decision,
+              'target-context-replaced',
+            );
+            assert.ok(saved.every(({ reason }) => reason !== 'transfer-applied'));
+          }
+        }
+      });
   },
 );

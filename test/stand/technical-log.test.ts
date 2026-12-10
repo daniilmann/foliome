@@ -14,6 +14,11 @@ const { tmpdir } = require('node:os');
 const { join } = require('node:path');
 const { createTechnicalLog } = require('../../core/adapters/technical-log.ts');
 
+const {
+  savedDiagnostics,
+  verifySavedLoginTrace,
+}: typeof import('./support/login-diagnostics.ts') = require('./support/login-diagnostics.ts');
+
 // Proposed public contract: fixed records, one session at a time, and an awaitable drain.
 // setLevel is called by the trusted owner adapter; the logger accepts only fixed levels.
 async function withLog(run: (fixture: any) => Promise<void>) {
@@ -374,3 +379,162 @@ for (const [operation, outcome, reason] of [
     });
   });
 }
+
+test('verifies saved login trace continuity and rejects incomplete or mixed records', async () => {
+  const {
+    rawMarker,
+  }: typeof import('./support/worker-preparation.ts') = require('./support/worker-preparation.ts');
+  const diagnostic = (row: object, index: number) => ({
+    level: 'debug',
+    code: 'preparation-trace',
+    operation: 'login-diagnostic',
+    outcome: 'ok',
+    sequence: index + 1,
+    ...row,
+  });
+  const pending = {
+    level: 'debug',
+    code: 'preparation-trace',
+    operation: 'login-confirmation',
+    outcome: 'pending',
+    reason: 'manual-not-current',
+  };
+  const sourceDocument = { document: 1 };
+  const context = { ...sourceDocument, context: 1, scope: 'main' };
+  const form = { ...sourceDocument, attempt: 1 };
+  const target = { document: 2 };
+  const chain = [
+    { reason: 'begin' },
+    { reason: 'observer-installed' },
+    { reason: 'document-commit', ...sourceDocument, direct: 'none', transfer: 'none' },
+    { reason: 'observer-waiting', ...context },
+    { reason: 'observer-ready', ...context },
+    { reason: 'manual-accepted', ...context },
+    { reason: 'native-post', ...form },
+    { reason: 'document-commit', ...target, direct: 'stale', transfer: 'none' },
+    { reason: 'attempt-refused', ...target, attempt: 1, decision: 'form-mismatch' },
+    { reason: 'confirmation-slice', ...target },
+    {
+      reason: 'confirmation-inputs',
+      ...target,
+      activeLogin: 'no',
+      directCurrent: 'no',
+      transferCurrent: 'no',
+    },
+    { reason: 'confirmation-result', ...target, result: 'pending', decision: pending.reason },
+  ].map(diagnostic);
+  await withLog(async ({ log, directory }) => {
+    log.beginSession('synthetic-record-envelope');
+    log.setLevel('debug');
+    log.write(pending);
+    await log.drain();
+    assert.deepEqual(
+      (await records(directory)).rows.map(({ reason }: { reason: string }) => reason),
+      [pending.reason],
+    );
+    assert.doesNotThrow(
+      () => log.write(chain[0]),
+      'technical journal accepts the beginning of a Debug login trace',
+    );
+    for (const row of chain.slice(1)) log.write(row);
+    for (const field of [
+      'url',
+      'urlHash',
+      'dom',
+      'fieldName',
+      'value',
+      'payload',
+      'loaderId',
+      'frameId',
+      'requestId',
+      'executionContextId',
+      'timestamp',
+    ])
+      assert.throws(() => log.write({ ...chain[4], [field]: rawMarker }), {
+        message: 'invalid technical log record',
+      });
+    for (const sequence of [0, -1, 0.5, Number.MAX_SAFE_INTEGER + 1])
+      assert.throws(() => log.write({ ...chain[0], sequence }), {
+        message: 'invalid technical log record',
+      });
+    await log.drain();
+    const { rows, bytes } = await records(directory);
+    const saved = savedDiagnostics(rows);
+    const projected = verifySavedLoginTrace(saved, rows);
+    assert.deepEqual(projected, chain);
+    assert.ok(!bytes.includes(rawMarker));
+    assert.ok(!JSON.stringify(projected).includes('synthetic-record-envelope'));
+    assert.ok(!JSON.stringify(projected).includes('2026-01-02T03:04:05.000Z'));
+
+    const missingAttemptOutcome = saved.filter(({ reason }) => reason !== 'attempt-refused');
+    for (const [broken, detail] of [
+      [saved.slice(1), 'begin'],
+      [saved.slice(0, -1), 'confirmation result'],
+      [saved.toSpliced(4, 1), 'sequence'],
+      [saved.toSpliced(4, 0, saved[4]), 'sequence'],
+      [
+        saved.toSpliced(4, 1, { ...saved[4], sessionId: 'other-synthetic-envelope' }),
+        'mixed preparations',
+      ],
+      [saved.toSpliced(4, 1, { ...saved[4], context: 91 }), 'context reference'],
+      [saved.toSpliced(8, 1, { ...saved[8], attempt: 91 }), 'attempt reference'],
+      [saved.toSpliced(9, 1, { ...saved[9], document: 91 }), 'document reference'],
+      [
+        missingAttemptOutcome.map((row, index) => ({ ...row, sequence: index + 1 })),
+        'attempt outcome',
+      ],
+      [saved.toSpliced(8, 1, { ...saved[8], reason: 'trace-overflow' }), 'recording gap'],
+    ] as const)
+      assert.throws(() => verifySavedLoginTrace(broken), {
+        message: `incomplete saved Debug login trace: ${detail}`,
+      });
+    assert.equal(
+      rows.filter(({ operation }: { operation: string }) => operation === pending.operation).length,
+      1,
+    );
+  });
+
+  await withLog(async ({ log, directory }) => {
+    log.beginSession('synthetic-overflow');
+    log.setLevel('debug');
+    for (const row of chain) log.write(row);
+    // Fill the existing writer queue with ordinary debug events after the complete chain.
+    for (let count = 0; count <= 10_000; count++)
+      log.write({ level: 'debug', code: 'browser-event' });
+    await log.drain();
+    const { rows } = await records(directory);
+    const saved = savedDiagnostics(rows);
+    assert.equal(saved.length, chain.length);
+    assert.equal(rows.filter(({ code }: { code: string }) => code === 'queue-overflow').length, 1);
+    assert.throws(() => verifySavedLoginTrace(saved, rows), {
+      message: 'incomplete saved Debug login trace: journal queue overflow',
+    });
+  });
+
+  await withLog(async ({ log, directory, unavailable }) => {
+    log.beginSession('synthetic-debug-off');
+    for (const row of chain) log.write(row);
+    await log.drain();
+    const disabled = savedDiagnostics((await records(directory)).rows);
+    assert.throws(() => verifySavedLoginTrace(disabled), {
+      message: 'incomplete saved Debug login trace: begin',
+    });
+    assert.deepEqual(await readdir(directory), []);
+    log.endSession();
+
+    log.beginSession('synthetic-disk-loss');
+    log.setLevel('debug');
+    await rm(directory, { recursive: true });
+    await writeFile(directory, '');
+    for (const row of chain) log.write(row);
+    await log.drain();
+    assert.deepEqual(unavailable, ['log-unavailable']);
+    assert.equal(await readFile(directory, 'utf8'), '');
+    await rm(directory);
+    await mkdir(directory, { mode: 0o700 });
+    const unavailableTrace = savedDiagnostics((await records(directory)).rows);
+    assert.throws(() => verifySavedLoginTrace(unavailableTrace), {
+      message: 'incomplete saved Debug login trace: begin',
+    });
+  });
+});

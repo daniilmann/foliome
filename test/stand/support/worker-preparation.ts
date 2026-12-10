@@ -480,14 +480,14 @@ function createSupport() {
       clients.add(client);
       return client;
     }
-    async function ownerAction(label: string, endpoint: string) {
+    async function ownerAction(label: string, endpoint: string, responseTimeout = deadlineMs) {
       const [reply] = await Promise.all([
         ownerPage.waitForResponse(
           (response) =>
             response.url() === owner + endpoint &&
             response.request().method() === 'POST' &&
             response.request().frame() === ownerPage.mainFrame(),
-          { timeout: deadlineMs },
+          { timeout: responseTimeout },
         ),
         ownerPage.getByRole('button', { name: label, exact: true }).click(),
       ]);
@@ -516,7 +516,8 @@ function createSupport() {
         'fixture input must reach the current document',
       );
     }
-    const confirm = () => ownerAction('Вход завершён, продолжить', '/preparation/login-complete');
+    const confirm = (responseTimeout = deadlineMs) =>
+      ownerAction('Вход завершён, продолжить', '/preparation/login-complete', responseTimeout);
     async function refusedConfirmation() {
       const [request] = await Promise.all([
         ownerPage.waitForEvent('requestfailed', {
@@ -565,6 +566,7 @@ function createSupport() {
       requests,
       navigationFailures,
       navigationStatuses,
+      releaseStalledNavigation: () => releaseStalledNavigation(),
       wire,
       events,
       scope,
