@@ -1,4 +1,4 @@
-# Foliome 1.0.30
+# Foliome 1.0.31
 
 The Debug log records the path from sign-in observation to the confirmation result. Entries use fixed categories and session-local counters for document changes, manual sign-in evidence, and navigation decisions. Enable Debug before opening preparation.
 

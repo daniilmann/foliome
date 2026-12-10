@@ -7,6 +7,9 @@ const {
   privateMarker,
   waitUntil,
 } = require('./support/executor-start.ts');
+const {
+  hasClosedSavedLoginDiagnosticFields,
+}: typeof import('./support/login-diagnostics.ts') = require('./support/login-diagnostics.ts');
 
 function unavailable(response: any) {
   assert.equal(response.result?.isError, true);
@@ -563,22 +566,24 @@ async function traceRows(data: string) {
       row.outcome === 'failed' &&
       row.exitCode === 0 &&
       ['exit-before-call', 'exit-only-denied', 'exit-before-read'].includes(row.reason);
-    assert.ok(
-      Object.keys(row).every((key) =>
-        [
-          'at',
-          'sessionId',
-          'level',
-          'code',
-          'operation',
-          'outcome',
-          'reason',
-          'elapsedMs',
-          'exitCode',
-          ...(incomplete ? ['attempted', 'denied', 'delivered'] : []),
-        ].includes(key),
-      ),
-    );
+    const closed =
+      row.operation === 'login-diagnostic'
+        ? hasClosedSavedLoginDiagnosticFields(row)
+        : Object.keys(row).every((key) =>
+            [
+              'at',
+              'sessionId',
+              'level',
+              'code',
+              'operation',
+              'outcome',
+              'reason',
+              'elapsedMs',
+              'exitCode',
+              ...(incomplete ? ['attempted', 'denied', 'delivered'] : []),
+            ].includes(key),
+          );
+    assert.ok(closed, 'closed preparation trace fields');
     if (incomplete) {
       assert.ok(Number.isSafeInteger(row.attempted) && row.attempted >= 0);
       assert.ok(Number.isSafeInteger(row.denied) && row.denied >= 0 && row.denied <= row.attempted);
@@ -673,6 +678,7 @@ test(
       assert.ok(read.result.content.some((part: any) => part.text === 'Synthetic visible text'));
       await kernel.close();
       const rows = await traceRows(paths.data);
+      traceContains(rows, 'login-diagnostic', 'ok');
       const chrome = traceContains(rows, 'source-chrome', 'ok');
       const confirmation = traceContains(rows, 'login-confirmation', 'ok', chrome);
       for (const operation of ['source-network', 'source-collector', 'source-navigation']) {
@@ -818,6 +824,7 @@ test(
       assert.equal(calls.length, 0);
       await kernel.close();
       const rows = await traceRows(paths.data);
+      traceContains(rows, 'login-diagnostic', 'ok');
       const pending = traceContains(rows, 'login-confirmation', 'pending');
       traceContains(rows, 'login-confirmation', 'failed', pending);
     });
