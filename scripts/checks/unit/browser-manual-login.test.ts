@@ -114,7 +114,9 @@ class Button {
 
 class EditEvent {}
 
-function sourceBrowser() {
+function sourceBrowser(
+  options: { holdInitialCheckpoint?: boolean; failInitialScan?: boolean } = {},
+) {
   const timeOrigin = 1_800_000_000_000;
   let time = 0;
   const cdp = new EventEmitter();
@@ -129,6 +131,7 @@ function sourceBrowser() {
   let source: ReturnType<typeof installWorld>;
   let beforeLoginActive: (() => Promise<void>) | undefined;
   let heldSubmission: Array<() => void> | undefined;
+  let initialCheckpoint: (() => void) | undefined;
 
   function installWorld({ source, worldName }: Record<string, unknown>, fields: Input[]) {
     const id = ++contextId;
@@ -142,6 +145,7 @@ function sourceBrowser() {
     const document = Object.assign(new FixtureNode(), {
       documentElement: {},
       createTreeWalker() {
+        if (options.failInitialScan) throw new Error('synthetic scan failure');
         const controls = [...fields];
         return { nextNode: () => controls.shift() };
       },
@@ -194,7 +198,9 @@ function sourceBrowser() {
             executionContextId: id,
             payload,
           });
-        if (heldSubmission && JSON.parse(payload).type.startsWith('login-')) {
+        if (options.holdInitialCheckpoint && JSON.parse(payload).type === 'initial-checkpoint') {
+          initialCheckpoint = deliver;
+        } else if (heldSubmission && JSON.parse(payload).type.startsWith('login-')) {
           heldSubmission.push(deliver);
         } else deliver();
       },
@@ -480,6 +486,11 @@ function sourceBrowser() {
         for (const deliver of bindings) deliver();
       };
     },
+    releaseInitialCheckpoint() {
+      assert.ok(initialCheckpoint, 'the observer sent its initial checkpoint');
+      initialCheckpoint();
+      initialCheckpoint = undefined;
+    },
     pauseLoginRead(pause: () => Promise<void>) {
       beforeLoginActive = pause;
     },
@@ -569,6 +580,112 @@ test('косвенные признаки и неподходящие элеме
     dispatch('click', new Button(new Form([new Input('text')])));
     assert.equal(manual(), false);
   });
+});
+
+test('traces observer readiness and one manual evidence outcome per context and generation', async () => {
+  const { prepareDomCollector } = await import('../../../core/adapters/browser/collect-dom.ts');
+  const main = { document: 1, context: 1, scope: 'main' };
+  const stages = [
+    'observer-waiting',
+    'observer-ready',
+    'observer-unavailable',
+    'manual-missing',
+    'edit-only',
+    'manual-input',
+    'manual-click',
+    'manual-enter',
+    'manual-accepted',
+    'manual-repeat',
+  ];
+  const checks: (() => void)[] = [];
+
+  for (const kind of ['input', 'click', 'enter', 'unavailable'] as const) {
+    const diagnostics: { reason: string }[] = [];
+    // The collector port reports semantic rows. The installed application adds the sequence.
+    const config = {
+      sourceHost: new URL(sourceUrl).hostname,
+      onLoginDiagnostic: (event: { reason: string }) => diagnostics.push(event),
+    };
+    const browser = sourceBrowser({
+      holdInitialCheckpoint: kind === 'input',
+      failInitialScan: kind === 'unavailable',
+    });
+    browser.commit(sourceUrl, 'original');
+    const collector = await prepareDomCollector(browser.port, config);
+    const manual = () => collector.loginObservations().manualInputSeen;
+    const row = (reason: string) => ({ reason, ...main });
+    let from = 0;
+    const check = (phase: string, rows: object[]) => {
+      const observed = diagnostics.slice(from).filter(({ reason }) => stages.includes(reason));
+      checks.push(() =>
+        assert.deepEqual(observed, rows, `${kind}/${phase}: collector diagnostics`),
+      );
+      from = diagnostics.length;
+    };
+    try {
+      assert.equal(manual(), false);
+      const installed = diagnostics.filter(({ reason }) => reason === 'observer-installed');
+      checks.push(() =>
+        assert.deepEqual(
+          installed,
+          [{ reason: 'observer-installed' }],
+          `${kind}: observer installed`,
+        ),
+      );
+      if (kind === 'unavailable') {
+        await assert.rejects(collector.checkpointLogin(), { message: 'internal' });
+        check('scan failed', [row('observer-waiting'), row('observer-unavailable')]);
+        continue;
+      }
+      if (kind === 'input') {
+        check('initial checkpoint held', [row('observer-waiting')]);
+        browser.releaseInitialCheckpoint();
+        check('initial checkpoint delivered', [row('observer-ready')]);
+      } else {
+        check('initial checkpoint delivered', [row('observer-waiting'), row('observer-ready')]);
+      }
+
+      const { dispatch, form } = browser.source;
+      dispatch('input', browser.password, { isTrusted: false });
+      dispatch('click', new Button(form, 'button'));
+      assert.equal(manual(), false);
+      check('no eligible report from observer', []);
+      const pending: string[] = [];
+      assert.equal(
+        await collector.finishLoginObservation(
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          (reason) => pending.push(reason),
+        ),
+        'login-pending',
+      );
+      assert.deepEqual(pending, ['active-login-and-manual-not-current']);
+      check('ready without manual evidence', [{ reason: 'manual-missing', document: 1 }]);
+
+      dispatch('change', browser.password);
+      assert.equal(manual(), false);
+      check('edit without manual evidence', [row('edit-only')]);
+
+      const gesture = () => {
+        if (kind === 'click') dispatch('click', new Button(form));
+        else if (kind === 'enter') dispatch('keydown', browser.password, { key: 'Enter' });
+        else dispatch('input', browser.password);
+      };
+      gesture();
+      assert.equal(manual(), true);
+      check('first eligible gesture', [row(`manual-${kind}`), row('manual-accepted')]);
+      gesture();
+      gesture();
+      assert.equal(manual(), true);
+      check('repeated gesture', [row('manual-repeat')]);
+    } finally {
+      await collector.close();
+    }
+  }
+
+  for (const check of checks) check();
 });
 
 test('свидетельство текущей отправки связано с запросом и расходуется один раз', async () => {

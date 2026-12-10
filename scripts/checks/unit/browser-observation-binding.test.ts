@@ -666,6 +666,203 @@ for (const transition of ['started', 'resumed', 'field', 'unknown', 'manual'] as
   });
 }
 
+test('traces document generations and the exact causes of lost login evidence', async () => {
+  const { prepareDomCollector } = await import('../../../core/adapters/browser/collect-dom.ts');
+  const childFrame = { id: 'synthetic-child', url: new URL('/child', url).href };
+  const initialFrame = { id: 'root', url, loaderId: 'synthetic-initial-loader' };
+  const nextFrame = { ...initialFrame, loaderId: 'synthetic-next-loader' };
+  const main = { document: 1, context: 1, scope: 'main' };
+  const child = { document: 1, context: 2, scope: 'child' };
+  const [mainId, childId] = samples.map(({ context }) => context);
+  const nextId = 303;
+  const cases = [
+    { reason: 'same-document', direct: 'preserved', transfer: 'preserved' },
+    { reason: 'document-commit', direct: 'stale', transfer: 'stale' },
+    { reason: 'document-opened', direct: 'lost', transfer: 'lost' },
+    { reason: 'context-destroyed', direct: 'lost', transfer: 'preserved' },
+    { reason: 'contexts-cleared', direct: 'lost', transfer: 'preserved' },
+    { reason: 'frame-detached', direct: 'preserved', transfer: 'preserved' },
+    { reason: 'observer-resumed', direct: 'preserved', transfer: 'preserved' },
+    { reason: 'observer-restored', direct: 'lost', transfer: 'lost' },
+  ] as const;
+  const checks: (() => void)[] = [];
+
+  for (const { reason, direct, transfer } of cases) {
+    for (const evidence of ['direct', 'transfer'] as const) {
+      const cdp = port();
+      let frame = initialFrame;
+      const diagnostics: { reason: string }[] = [];
+      const config = {
+        sourceHost: 'source.example',
+        acceptsLateLoginSubmission: (loader: string) => loader === initialFrame.loaderId,
+        onLoginDiagnostic: (event: { reason: string }) => diagnostics.push(event),
+      };
+      const collector = await prepareDomCollector(
+        {
+          ...cdp,
+          async send(method, params) {
+            if (method === 'Page.getFrameTree')
+              return { frameTree: { frame, childFrames: [{ frame: childFrame }] } };
+            return cdp.send(method, params);
+          },
+        },
+        config,
+      );
+      const marked = () => collector.loginObservations().manualInputSeen;
+      const report = (executionContextId: number, type: string, extra: object = {}) =>
+        cdp.events.emit('Runtime.bindingCalled', {
+          name: '__foliomeLoginObservation',
+          executionContextId,
+          payload: JSON.stringify({ type, ...extra }),
+        });
+      const ready = (id: number, frameId: string) => {
+        cdp.events.emit('Runtime.executionContextCreated', {
+          context: {
+            id,
+            name: 'foliome-dom-collector',
+            origin: new URL(url).origin,
+            auxData: { frameId },
+          },
+        });
+        report(id, 'started');
+        report(id, 'initial-checkpoint');
+      };
+      const destroy = (executionContextId: number) =>
+        cdp.events.emit('Runtime.executionContextDestroyed', { executionContextId });
+      const check = (
+        phase: string,
+        rows: ({ reason: string } & Record<string, unknown>)[],
+        ...unexpected: string[]
+      ) => {
+        const reasons = [...rows.map((row) => row.reason), ...unexpected];
+        const observed = diagnostics.filter((event) => reasons.includes(event.reason));
+        checks.push(() =>
+          assert.deepEqual(observed, rows, `${reason}/${evidence}/${phase}: collector diagnostics`),
+        );
+        diagnostics.length = 0;
+      };
+      const effects = {
+        direct: evidence === 'direct' ? direct : 'none',
+        transfer: evidence === 'transfer' ? transfer : 'none',
+      };
+
+      try {
+        ready(mainId, frame.id);
+        ready(childId, childFrame.id);
+        assert.equal(collector.loginDocumentReady(frame.loaderId), true);
+        assert.equal(marked(), false);
+        check('ready contexts', [
+          { reason: 'observer-ready', ...main },
+          { reason: 'observer-ready', ...child },
+        ]);
+
+        if (evidence === 'direct') {
+          const inChild = reason === 'frame-detached';
+          report(inChild ? childId : mainId, 'manual');
+          check('accepted manual evidence', [
+            { reason: 'manual-accepted', ...(inChild ? child : main) },
+          ]);
+        } else {
+          // This is the existing collector port used once navigation has matched.
+          collector.finishLoginNavigation(frame.loaderId);
+        }
+        assert.equal(marked(), true, `${reason}/${evidence} must start with current evidence`);
+
+        let location: object = { document: 1 };
+        switch (reason) {
+          case 'same-document':
+            frame = { ...frame, url: new URL('#same-document', url).href };
+            cdp.events.emit('Page.navigatedWithinDocument', { frameId: frame.id, url: frame.url });
+            break;
+          case 'document-commit':
+            frame = nextFrame;
+            cdp.events.emit('Page.frameNavigated', { frame });
+            location = { document: 2 };
+            break;
+          case 'document-opened':
+            cdp.events.emit('Page.documentOpened', { frame });
+            location = { document: 2 };
+            break;
+          case 'context-destroyed':
+            destroy(mainId);
+            location = main;
+            break;
+          case 'contexts-cleared':
+            cdp.events.emit('Runtime.executionContextsCleared');
+            break;
+          case 'frame-detached':
+            cdp.events.emit('Page.frameDetached', { frameId: childFrame.id, reason: 'remove' });
+            location = child;
+            break;
+          case 'observer-resumed':
+          case 'observer-restored':
+            report(mainId, 'resumed', { restored: reason === 'observer-restored' });
+            location = main;
+            break;
+        }
+        assert.equal(marked(), effects[evidence] === 'preserved', `${reason}/${evidence}`);
+        check('lifecycle and effect', [{ reason, ...location, ...effects }]);
+
+        if (reason === 'frame-detached') {
+          destroy(childId);
+          assert.equal(marked(), evidence === 'transfer');
+          check('detached context destroyed', [
+            {
+              reason: 'context-destroyed',
+              ...child,
+              direct: evidence === 'direct' ? 'lost' : 'none',
+              transfer: effects.transfer,
+            },
+          ]);
+        }
+        if (
+          reason === 'document-commit' ||
+          reason === 'context-destroyed' ||
+          reason === 'contexts-cleared'
+        ) {
+          const known = reason === 'context-destroyed';
+          report(known ? mainId : childId, 'manual');
+          assert.equal(marked(), reason !== 'document-commit' && evidence === 'transfer');
+          const ignored = known
+            ? { reason: 'manual-context-lost', ...main }
+            : reason === 'document-commit'
+              ? { reason: 'manual-stale-context', ...child }
+              : { reason: 'binding-context-unavailable', document: 1 };
+          check('late binding ignored', [ignored], 'manual-accepted', 'manual-repeat');
+        }
+        if (
+          reason === 'document-commit' ||
+          reason === 'document-opened' ||
+          reason === 'context-destroyed'
+        ) {
+          if (reason !== 'context-destroyed') destroy(mainId);
+          assert.equal(collector.loginDocumentReady(frame.loaderId), false);
+          diagnostics.length = 0;
+          ready(nextId, frame.id);
+          assert.equal(collector.loginDocumentReady(frame.loaderId), true);
+          const replacement = {
+            ...main,
+            document: reason === 'context-destroyed' ? 1 : 2,
+            context: 3,
+          };
+          check('replacement ready', [{ reason: 'observer-ready', ...replacement }]);
+          report(nextId, 'manual');
+          assert.equal(marked(), true);
+          check('manual evidence in replacement', [{ reason: 'manual-accepted', ...replacement }]);
+        }
+        if (reason === 'observer-resumed' || reason === 'observer-restored') {
+          report(mainId, 'initial-checkpoint');
+          check('resumed context ready', [{ reason: 'observer-ready', ...main }]);
+        }
+      } finally {
+        await collector.close();
+      }
+    }
+  }
+
+  for (const check of checks) check();
+});
+
 for (const state of [
   'clear',
   'no-action',

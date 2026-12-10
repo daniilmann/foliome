@@ -129,3 +129,95 @@ test('reports only fixed stages codes and counters for unfinished reads', async 
     }
   });
 });
+
+test('rejects nonlocal identifiers and sensitive fields in login diagnostics', async (t) => {
+  const log = await fixture(t);
+  const legacy = stage('login-confirmation', 'pending', 'manual-not-current');
+  const persisted = (rows: object[]) =>
+    rows.map((row) => ({ at: time.toISOString(), sessionId, ...row }));
+  log.write(legacy);
+  assert.deepEqual(await log.read(), persisted([legacy]));
+
+  // The installed application supplies these local numbers before calling the existing writer.
+  const diagnostic = (reason: string, sequence: number) => ({
+    ...stage('login-diagnostic', 'ok', reason),
+    sequence,
+  });
+  const document = { document: 1 };
+  const ready = {
+    ...diagnostic('observer-ready', 2),
+    ...document,
+    context: 1,
+    scope: 'main',
+  };
+  const accepted = {
+    ...diagnostic('manual-accepted', 3),
+    ...document,
+    context: 2,
+    scope: 'child',
+  };
+  const transferred = { ...diagnostic('transfer-applied', 4), document: 2, attempt: 1 };
+  const preserved = {
+    ...diagnostic('same-document', 5),
+    document: 2,
+    direct: 'none',
+    transfer: 'preserved',
+  };
+  const invalidRecord = { message: 'invalid technical log record' };
+
+  for (const [field, row] of [
+    ['sequence', ready],
+    ['document', ready],
+    ['context', ready],
+    ['attempt', transferred],
+  ] as const) {
+    for (const value of [undefined, null, 0, -1, 1.5, Infinity, Number.MAX_SAFE_INTEGER + 1, '1']) {
+      assert.throws(() => log.write({ ...row, [field]: value }), invalidRecord, field);
+    }
+  }
+
+  for (const invalid of [
+    stage('login-diagnostic', 'ok', 'observer-installed'),
+    { ...diagnostic('observer-ready', 2), ...document },
+    { ...ready, reason: marker },
+    { ...ready, reason: 'stale-document' },
+    { ...ready, outcome: 'failed' },
+    { ...ready, level: 'error' },
+    { ...ready, scope: marker },
+    { ...ready, attempt: 1 },
+    { ...transferred, context: 1 },
+    { ...preserved, direct: marker },
+    { ...preserved, transfer: true },
+    { ...legacy, sequence: 1 },
+  ]) {
+    assert.throws(() => log.write(invalid), invalidRecord);
+  }
+
+  for (const field of [
+    'url',
+    'urlHash',
+    'dom',
+    'fieldName',
+    'value',
+    'key',
+    'payload',
+    'timestamp',
+    'at',
+    'sessionId',
+    'frameId',
+    'loaderId',
+    'executionContextId',
+    'requestId',
+  ]) {
+    assert.throws(() => log.write({ ...ready, [field]: marker }), invalidRecord, field);
+  }
+
+  const rows = [diagnostic('observer-installed', 1), ready, accepted, transferred, preserved];
+  for (const row of rows) {
+    assert.doesNotThrow(
+      () => log.write(row),
+      `writer must accept bounded login diagnostic: ${row.reason}`,
+    );
+  }
+  assert.deepEqual(await log.read(), persisted([legacy, ...rows]));
+});
