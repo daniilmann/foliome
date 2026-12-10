@@ -25,6 +25,9 @@ const {
   workerStand,
 }: typeof import('../stand/support/worker-preparation.ts') = require('../stand/support/worker-preparation.ts');
 const {
+  hasClosedSavedLoginDiagnosticFields,
+}: typeof import('../stand/support/login-diagnostics.ts') = require('../stand/support/login-diagnostics.ts');
+const {
   createOwnerLoginConfirmation,
 }: typeof import('../../core/adapters/ui/owner-login-confirmation.ts') = require('../../core/adapters/ui/owner-login-confirmation.ts');
 const {
@@ -617,11 +620,17 @@ test('keeps process output and synthetic source markers out of diagnostics', tim
         'elapsedMs',
         'exitCode',
       ]);
-      for (const record of records.filter((row) => row.code === 'preparation-trace')) {
-        assert.ok(
-          Object.keys(record).every((key) => fields.has(key)),
-          'closed diagnostic fields',
-        );
+      const preparation = records.filter((row) => row.code === 'preparation-trace');
+      assert.ok(
+        preparation.some((row) => row.operation === 'login-diagnostic' && row.reason === 'begin'),
+        'login diagnostics are included in the privacy check',
+      );
+      for (const record of preparation) {
+        const closed =
+          record.operation === 'login-diagnostic'
+            ? hasClosedSavedLoginDiagnosticFields(record)
+            : Object.keys(record).every((key) => fields.has(key));
+        assert.ok(closed, 'closed diagnostic fields');
       }
     },
   );

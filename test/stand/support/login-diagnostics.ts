@@ -51,6 +51,12 @@ const fields = [
   'result',
 ];
 
+function hasClosedSavedLoginDiagnosticFieldsImpl(record: object) {
+  return Object.keys(record).every(
+    (field) => field === 'at' || field === 'sessionId' || fields.includes(field),
+  );
+}
+
 function findInOrderImpl(diagnostics: readonly LoginDiagnostic[], expected: readonly Expected[]) {
   let previous = -1;
   return expected.map((checkpoint) => {
@@ -114,10 +120,7 @@ function verifySavedLoginTraceImpl(
     incomplete(preparation === sessionId, 'mixed preparations');
     incomplete(typeof at === 'string', 'record time envelope');
     incomplete(row.sequence === index + 1, 'sequence');
-    incomplete(
-      Object.keys(row).every((key) => fields.includes(key)),
-      'closed projection',
-    );
+    incomplete(hasClosedSavedLoginDiagnosticFieldsImpl(row), 'closed projection');
     incomplete(
       row.level === 'debug' && row.code === 'preparation-trace' && row.outcome === 'ok',
       'record envelope',
@@ -366,6 +369,7 @@ module.exports = {
   findInOrder: findInOrderImpl,
   loginDiagnostics: loginDiagnosticsImpl,
   savedDiagnostics: savedDiagnosticsImpl,
+  hasClosedSavedLoginDiagnosticFields: hasClosedSavedLoginDiagnosticFieldsImpl,
   verifySavedLoginTrace: verifySavedLoginTraceImpl,
   watchLoginDelivery: watchLoginDeliveryImpl,
 };
@@ -373,5 +377,6 @@ module.exports = {
 export declare const findInOrder: typeof findInOrderImpl;
 export declare const loginDiagnostics: typeof loginDiagnosticsImpl;
 export declare const savedDiagnostics: typeof savedDiagnosticsImpl;
+export declare const hasClosedSavedLoginDiagnosticFields: typeof hasClosedSavedLoginDiagnosticFieldsImpl;
 export declare const verifySavedLoginTrace: typeof verifySavedLoginTraceImpl;
 export declare const watchLoginDelivery: typeof watchLoginDeliveryImpl;
