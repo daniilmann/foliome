@@ -282,6 +282,7 @@ async function nativeDiagnostics(t: TestContext, mode: NativeCase) {
           });
       },
       confirmation: (result) => outcomes.push(result),
+      controlNavigationDeadline: mode.endsWith(' deadline'),
       response({ url, method }) {
         if (url === `${source}/overview`) return { status: 302, location: start };
         if (url === start) {
@@ -361,14 +362,14 @@ async function nativeDiagnostics(t: TestContext, mode: NativeCase) {
         if (mode === 'before commit deadline') {
           await fixture.confirm();
           assert.deepEqual(outcomes, ['waiting-navigation']);
-          await fixture.ownerPage
-            .getByText('Страница источника не загрузилась в срок.')
-            .waitFor({ timeout: navigationDeadlineMs + 6_000 });
-          await fixture.releaseStalledNavigation();
+          assert.ok(fixture.expireNavigation);
+          await fixture.expireNavigation();
+          await fixture.ownerPage.getByText('Страница источника не загрузилась в срок.').waitFor();
           assert.equal(
             browser.commits.some(({ url }) => url === account),
             false,
           );
+          t.diagnostic('checkpoint=before-commit-timeout-without-commit');
         } else if (mode === 'HTTP 503') {
           await fixture.ownerPage.getByText('source-http-error', { exact: true }).waitFor();
           assert.ok(
@@ -462,6 +463,24 @@ async function nativeDiagnostics(t: TestContext, mode: NativeCase) {
                 await page.getByRole('heading', { name: 'Account summary' }).waitFor();
               } else browser.release();
             }
+            if (mode === 'after commit deadline') {
+              await until(
+                async () =>
+                  (await loginDiagnostics(fixture.paths.data)).some(
+                    ({ reason }) => reason === 'form-evidence-missing',
+                  ),
+                'committed navigation awaits form evidence',
+              );
+              await until(
+                async () =>
+                  (await loginDiagnostics(fixture.paths.data)).some(
+                    ({ reason }) => reason === 'confirmation-slice',
+                  ),
+                'owner confirmation reached the waiting collector',
+              );
+              assert.ok(fixture.expireNavigation);
+              await fixture.expireNavigation();
+            }
             await confirm;
           } else {
             if (mode === 'POST') {
@@ -532,7 +551,9 @@ test(
           { reason: 'document-redirect', decision: 'http-3xx' },
           { reason: 'document-commit' },
           { reason: 'transfer-applied' },
-          { reason: 'document-commit', transfer: 'stale' },
+          { reason: 'navigation-requested' },
+          { reason: 'transfer-cleared', direct: 'none', transfer: 'lost' },
+          { reason: 'document-commit', direct: 'none', transfer: 'none' },
         ],
       ],
       ['link', [{ reason: 'navigation-without-candidate' }, { reason: 'document-commit' }]],
@@ -589,6 +610,11 @@ test(
         ))
           assert.equal(row.attempt, attempt);
         if (mode === 'POST') {
+          const applied = rows.find(({ reason }) => reason === 'transfer-applied')!;
+          const cleared = rows.find(({ reason }) => reason === 'transfer-cleared')!;
+          const replacement = rows.at(-1)!;
+          assert.equal(cleared.document, applied.document);
+          assert.equal(replacement.document, applied.document! + 1);
           const [first] = browser.requests.filter(
             ({ method, url }) => method === 'POST' && url === `${loginOrigin}/finish`,
           );
@@ -605,10 +631,6 @@ test(
               ({ reason, attempt: id }) => reason === 'document-commit' && id === attempt,
             ).length,
             1,
-          );
-          assert.ok(
-            starts.length > 1,
-            'BLOCKED: repeated browser start notification was not observed on this redirect',
           );
         }
         if (mode === 'link')

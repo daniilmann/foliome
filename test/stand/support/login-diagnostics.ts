@@ -61,10 +61,23 @@ function findInOrderImpl(diagnostics: readonly LoginDiagnostic[], expected: read
           ([key, value]) => Object.hasOwn(row, key) && row[key as keyof LoginDiagnostic] === value,
         ),
     );
-    assert.ok(
-      index > previous,
-      `login diagnostics: missing ordered ${checkpoint.reason}${checkpoint.decision ? `/${checkpoint.decision}` : ''}`,
-    );
+    if (index <= previous) {
+      const actual = diagnostics
+        .filter(({ reason }, index) => reason === checkpoint.reason || index > previous)
+        .slice(0, 18)
+        .map(({ reason, sequence, document, attempt, direct, transfer, decision }) => ({
+          reason,
+          sequence,
+          document,
+          attempt,
+          direct,
+          transfer,
+          decision,
+        }));
+      assert.fail(
+        `login diagnostics: missing ordered ${JSON.stringify(checkpoint)} after ${previous + 1}; candidates ${JSON.stringify(actual)}`,
+      );
+    }
     previous = index;
     return diagnostics[index];
   });
@@ -215,6 +228,7 @@ function watchLoginDeliveryImpl() {
   let root: string | undefined;
   let holdBinding: (type: string) => boolean = () => false;
   let holdContext: string | undefined;
+  let holdResponse: ((id: string) => boolean) | undefined;
   let heldContext: number | undefined;
   let held = signal<void>();
   const queued: (() => void)[] = [];
@@ -226,16 +240,22 @@ function watchLoginDeliveryImpl() {
     requests,
     responses,
     finishes,
-    hold(options: { binding?: (type: string) => boolean; contextOrigin?: string }) {
+    hold(options: {
+      binding?: (type: string) => boolean;
+      contextOrigin?: string;
+      response?: (id: string) => boolean;
+    }) {
       assert.equal(queued.length, 0);
       held = signal();
       holdBinding = options.binding ?? (() => false);
       holdContext = options.contextOrigin;
+      holdResponse = options.response;
       return held.promise;
     },
     release() {
       holdBinding = () => false;
       holdContext = undefined;
+      holdResponse = undefined;
       heldContext = undefined;
       for (const deliver of queued.splice(0)) deliver();
     },
@@ -290,6 +310,13 @@ function watchLoginDeliveryImpl() {
       );
       // The existing fixture queues genuine collector notifications and replays them unchanged.
       session.on = ((event: string, listener: (value: never) => void) => {
+        if (event === 'Network.responseReceived')
+          return on(event, (value) => {
+            if (holdResponse?.(value.requestId)) {
+              queued.push(() => listener(value as never));
+              held.resolve();
+            } else listener(value as never);
+          });
         if (event === 'Runtime.executionContextCreated')
           return on(event, (value) => {
             const { context } = value;

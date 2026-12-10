@@ -1198,6 +1198,8 @@ test(
         matched,
         applied,
         fragment,
+        requested,
+        cleared,
         replacement,
         slice,
         inputs,
@@ -1215,7 +1217,9 @@ test(
         { reason: 'form-matched' },
         { reason: 'transfer-applied' },
         { reason: 'same-document', direct: 'none', transfer: 'preserved' },
-        { reason: 'document-commit', direct: 'none', transfer: 'stale' },
+        { reason: 'navigation-requested' },
+        { reason: 'transfer-cleared', direct: 'none', transfer: 'lost' },
+        { reason: 'document-commit', direct: 'none', transfer: 'none' },
         { reason: 'confirmation-slice' },
         {
           reason: 'confirmation-inputs',
@@ -1257,6 +1261,8 @@ test(
       for (const row of [targetReady, applied, fragment])
         assert.equal(row.document, commit.document, row.reason);
       assert.equal(commit.document, origin.document! + 1);
+      assert.equal(requested.document, commit.document);
+      assert.equal(cleared.document, commit.document);
       assert.equal(replacement.document, commit.document! + 1);
       for (const row of [slice, inputs, decision])
         assert.equal(row.document, replacement.document, row.reason);
@@ -1296,7 +1302,7 @@ test(
       .map((row, index) => ({ ...row, sequence: index + 1 }));
     assert.equal(missingFragment.length, full.saved.length - 1);
     assert.throws(() => verifyPreTag({ ...full, saved: missingFragment }), {
-      message: 'login diagnostics: missing ordered same-document',
+      message: /login diagnostics: missing ordered .*"reason":"same-document"/,
     });
     assert.equal(chain.at(-1)?.decision, 'manual-not-current');
     t.diagnostic('checkpoint=complete-saved-debug-chain-and-debug-off-rejected');
@@ -1305,7 +1311,7 @@ test(
 
 test(
   'traces asynchronous form exchange and return decisions in browser event order',
-  { timeout: 360_000 },
+  { timeout: 420_000 },
   async (t) => {
     const login = `${loginOrigin}/login`;
     const postUrl = `${loginOrigin}/finish`;
@@ -1317,6 +1323,13 @@ test(
       'fetch(form.action, post).then(async response => { await response.text(); go(); })';
     const cases = [
       { name: 'fetch', script: returned, posts: 1, match: true },
+      {
+        name: 'fetch reordered',
+        script:
+          'fetch(form.action, post).then(async response => { await response.text(); status.textContent = "Exchange complete"; })',
+        posts: 1,
+        match: true,
+      },
       {
         name: 'xhr',
         script:
@@ -1348,7 +1361,7 @@ test(
         name: 'return before response',
         script: 'void fetch(form.action, post).catch(() => {}); setTimeout(go, 0)',
         posts: 1,
-        code: 'exchange-order',
+        code: 'exchange-expired',
       },
       {
         name: 'HTTP response failed',
@@ -1374,7 +1387,7 @@ test(
         script:
           'void fetch(form.action, post).catch(() => {}); status.textContent = "Review available";',
         posts: 1,
-        code: 'source-context-replaced',
+        code: 'form-cancelled',
       },
       {
         name: 'same document during exchange',
@@ -1385,7 +1398,7 @@ test(
       },
     ] as const;
     for (const scenario of cases)
-      await t.test(scenario.name, { timeout: 55_000 }, async (t) => {
+      await t.test(scenario.name, { timeout: 75_000 }, async (t) => {
         const browser = watchLoginDelivery();
         const outcomes: unknown[] = [];
         await workerStand(
@@ -1393,6 +1406,9 @@ test(
           {
             document: browser.document,
             confirmation: (result) => outcomes.push(result),
+            controlNavigationDeadline: ['candidate expired', 'return before response'].includes(
+              scenario.name,
+            ),
             response({ url, method }) {
               if (url === `${source}/overview`) return { status: 302, location: login };
               if (url === login)
@@ -1400,7 +1416,7 @@ test(
                   status: 200,
                   html: `${loginForm}
           <a href="#review">Review in place</a><a href="${next}">Open another document</a>
-          <p id="status"></p><script>
+          <p id="status"></p><button type="button" onclick="go()">Return after exchange</button><script>
           const form = document.querySelector('form');
           const status = document.querySelector('#status');
           const post = { method: 'POST' };
@@ -1431,6 +1447,16 @@ test(
             const page = fixture.sourcePage();
             const client = await fixture.connect();
             await fixture.input();
+            const reverse =
+              scenario.name === 'fetch reordered'
+                ? browser.hold({
+                    response: (id) =>
+                      browser.requests.some(
+                        (request) =>
+                          request.id === id && request.url === postUrl && request.method === 'POST',
+                      ),
+                  })
+                : undefined;
             await page
               .getByRole('button', { name: 'Continue', exact: true })
               .click({ noWaitAfter: true });
@@ -1445,20 +1471,27 @@ test(
               ({ type, method }) => (type === 'Fetch' || type === 'XHR') && method === 'POST',
             );
             const [post] = posts;
+            if (reverse) {
+              try {
+                await bounded(reverse, 'real POST response notification held');
+                await until(
+                  () =>
+                    browser.finishes.some(({ id, time }) => id === post?.id && time !== undefined),
+                  'real POST completion observed while response delivery is held',
+                );
+                t.diagnostic('checkpoint=post-finished-before-response-delivery');
+              } finally {
+                browser.release();
+              }
+              await page.getByText('Exchange complete', { exact: true }).waitFor();
+              await page.getByRole('button', { name: 'Return after exchange' }).click();
+              sawReverseDelivery = true;
+            }
             if (scenario.name === 'candidate expired') {
               await page.getByText('Exchange complete', { exact: true }).waitFor();
-              // Observe the actual candidate budget without changing the product clock.
-              const {
-                navigationDeadlineMs,
-              }: typeof import('../../core/adapters/browser/collect-dom.ts') = require('../../core/adapters/browser/collect-dom.ts');
-              await delay(navigationDeadlineMs);
-              assert.equal(
-                browser.commits.some(({ url }) => url === account),
-                false,
-              );
-              await page
-                .getByRole('link', { name: 'Open another document' })
-                .click({ noWaitAfter: true });
+              assert.ok(fixture.expireNavigation);
+              await fixture.expireNavigation();
+              await page.getByRole('link', { name: 'Open another document' }).click();
             }
             if (scenario.name === 'same document during exchange') {
               await page.getByRole('link', { name: 'Review in place' }).click();
@@ -1483,7 +1516,7 @@ test(
             const response = browser.responses.find(({ id }) => id === post?.id);
             const finish = browser.finishes.find(({ id }) => id === post?.id);
             if ('match' in scenario) {
-              assert.equal(post?.type, scenario.name === 'fetch' ? 'Fetch' : 'XHR');
+              assert.equal(post?.type, scenario.name === 'xhr' ? 'XHR' : 'Fetch');
               assert.ok(
                 response?.status === 200 &&
                   finish?.time !== undefined &&
@@ -1507,7 +1540,11 @@ test(
               );
             if (scenario.name === 'two POSTs') assert.ok(posts[0].id !== posts[1].id);
             if (scenario.name === 'return before response')
-              await fixture.releaseStalledNavigation();
+              t.diagnostic('checkpoint=return-before-post-response');
+            if (scenario.name === 'return before response') {
+              assert.ok(fixture.expireNavigation);
+              await fixture.expireNavigation();
+            }
             refused(await client.call('current_task'), 'session-unavailable');
             assert.equal(fixture.launches.length, 0);
             await fixture.confirm();
@@ -1536,9 +1573,11 @@ test(
                 { reason: 'exchange-post', attempt: candidate.attempt },
               ]);
               const delivery =
-                response.order < finish.order
-                  ? ['exchange-response', 'exchange-finished']
-                  : ['exchange-finished', 'exchange-response'];
+                scenario.name === 'fetch reordered'
+                  ? ['exchange-finished', 'exchange-response']
+                  : response.order < finish.order
+                    ? ['exchange-response', 'exchange-finished']
+                    : ['exchange-finished', 'exchange-response'];
               const exchange = findInOrder(
                 saved,
                 delivery.map((reason) => ({ reason, attempt: candidate.attempt })),
@@ -1552,20 +1591,36 @@ test(
               assert.ok(exchange[1].sequence < moved.sequence && back.sequence < moved.sequence);
               assert.notEqual(moved.document, candidate.document);
               sawMatchedExchange = true;
-              sawReverseDelivery ||= finish.order < response.order;
             } else {
-              const reason =
-                scenario.name === 'candidate expired'
-                  ? 'attempt-expired'
-                  : ['context replaced', 'same document during exchange'].includes(scenario.name)
-                    ? 'attempt-reset'
-                    : scenario.name === 'missing POST'
-                      ? 'exchange-part-missing'
-                      : 'attempt-refused';
+              const reason = ['context replaced', 'same document during exchange'].includes(
+                scenario.name,
+              )
+                ? 'attempt-reset'
+                : scenario.name === 'missing POST'
+                  ? 'exchange-part-missing'
+                  : scenario.code === 'exchange-expired'
+                    ? 'attempt-expired'
+                    : 'attempt-refused';
               findInOrder(saved, [
                 { reason: candidate.reason, attempt: candidate.attempt },
                 { reason, attempt: candidate.attempt, decision: scenario.code },
               ]);
+              if (scenario.name === 'context replaced') {
+                const [postRow, cancelled, cleared, committed] = findInOrder(saved, [
+                  { reason: 'exchange-post', attempt: candidate.attempt },
+                  {
+                    reason: 'attempt-reset',
+                    attempt: candidate.attempt,
+                    decision: 'form-cancelled',
+                  },
+                  { reason: 'contexts-cleared', direct: 'lost', transfer: 'none' },
+                  { reason: 'document-commit', direct: 'none', transfer: 'none' },
+                ]);
+                assert.equal(postRow.document, candidate.document);
+                assert.equal(cancelled.document, candidate.document);
+                assert.equal(cleared.document, candidate.document);
+                assert.equal(committed.document, candidate.document! + 1);
+              }
               assert.ok(
                 saved.every(
                   ({ reason, attempt }) =>

@@ -76,13 +76,54 @@ function createSupport() {
     }
   }
 
-  async function until(check: () => boolean | Promise<boolean>, stage: string) {
-    const end = performance.now() + deadlineMs;
+  async function until(check: () => boolean | Promise<boolean>, stage: string, ms = deadlineMs) {
+    const end = performance.now() + ms;
     do {
       if (await check()) return;
       await delay(25);
     } while (performance.now() < end);
     assert.fail('BLOCKED: ' + stage);
+  }
+
+  function captureNavigationDeadlines(t: TestContext) {
+    const schedule = globalThis.setTimeout;
+    const cancel = globalThis.clearTimeout;
+    const deadlines = new Map<ReturnType<typeof schedule>, () => void>();
+    t.mock.method(
+      globalThis,
+      'setTimeout',
+      (callback: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) => {
+        if (
+          ms === undefined ||
+          ms < 29_000 ||
+          // Node truncates the fractional remainder returned by performance.now().
+          Math.trunc(ms) > 30_000 ||
+          !(new Error().stack?.includes('/core/adapters/installed-kernel.ts:') ?? false)
+        )
+          return schedule(callback, ms, ...args);
+
+        const timer = schedule(() => {
+          deadlines.delete(timer);
+          callback(...args);
+        }, ms);
+        deadlines.set(timer, () => {
+          deadlines.delete(timer);
+          cancel(timer);
+          callback(...args);
+        });
+        return timer;
+      },
+    );
+    t.mock.method(globalThis, 'clearTimeout', (timer: ReturnType<typeof schedule> | undefined) => {
+      if (timer !== undefined) deadlines.delete(timer);
+      cancel(timer);
+    });
+    return async () => {
+      await until(() => deadlines.size === 1, 'one live installed navigation deadline');
+      const [expire] = deadlines.values();
+      assert.ok(expire, 'the current product deadline has its scheduled callback');
+      expire();
+    };
   }
 
   function noRaw(value: unknown) {
@@ -252,6 +293,7 @@ function createSupport() {
     loopbackPort?: number;
     markReadTarget?: boolean;
     transport?: 'playwright';
+    controlNavigationDeadline?: boolean;
   };
 
   async function workerStand(
@@ -265,6 +307,11 @@ function createSupport() {
     try {
       await run(fixture);
     } catch (error) {
+      const trace = (await traces(fixture.paths.data).catch(() => []))
+        .slice(-35)
+        .map(({ operation, reason, outcome, code }) => ({ operation, reason, outcome, code }));
+      if (trace.some(({ operation }) => operation === 'login-diagnostic'))
+        t.diagnostic(JSON.stringify(trace));
       if (error instanceof Error && `${error.message}\n${error.stack}`.includes(rawMarker)) {
         assert.fail('protected fixture input reached a diagnostic');
       }
@@ -300,6 +347,9 @@ function createSupport() {
     let releaseStalledNavigation = async () => {};
     let runtime!: ReturnType<typeof main.createPreparationRuntime>;
     let tick = Date.now();
+    const expireNavigation = hooks.controlNavigationDeadline
+      ? captureNavigationDeadlines(t)
+      : undefined;
     const realRuntime = main.createPreparationRuntime;
     t.mock.method(
       main,
@@ -489,7 +539,7 @@ function createSupport() {
             response.request().frame() === ownerPage.mainFrame(),
           { timeout: responseTimeout },
         ),
-        ownerPage.getByRole('button', { name: label, exact: true }).click(),
+        ownerPage.getByRole('button', { name: label, exact: true }).click({ noWaitAfter: true }),
       ]);
       assert.equal(reply.status(), 200, 'trusted owner action must reach its endpoint');
       const headers = await reply.request().allHeaders();
@@ -567,6 +617,7 @@ function createSupport() {
       navigationFailures,
       navigationStatuses,
       releaseStalledNavigation: () => releaseStalledNavigation(),
+      expireNavigation,
       wire,
       events,
       scope,
