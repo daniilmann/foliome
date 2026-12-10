@@ -1,5 +1,5 @@
-# Foliome 1.0.27
+# Foliome 1.0.28
 
-The installed worker uses direct Foliome tools for controlled reading after the owner confirms the source session. The installer reads back the new worker command and verifies it before confirming the transition.
+This diagnostic update distinguishes pending sign-in states in the owner window and technical log. It identifies an active sign-in form, missing evidence of manual input for the current document, and navigation or authorization still in progress. The existing access rules and confirmation flow still apply.
 
-Install this release from the verified v1.0.26 base and app. The update and recovery checks still apply. The read-only status lookup can show a saved result of an earlier attempt.
+Install from v1.0.27 through the normal application update. Use one owner-confirmed sign-in to observe the reason if preparation remains pending. The underlying sign-in issue is still under investigation.

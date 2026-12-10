@@ -14,6 +14,8 @@ Version 1.0.26 adds a read-only way to look up the outcome of an installation or
 
 Version 1.0.27 switches the installed worker to direct Foliome tools for controlled reading. It follows v1.0.26 and uses its verified installed base.
 
+Version 1.0.28 shows distinct pending sign-in reasons in the owner window and technical log. It supports the existing v1.0.27 trusted base and keeps the owner confirmation and access rules.
+
 ## First install on macOS
 
 Run this from the owner's administrator account in the Mac's local Terminal on Apple silicon. Use the reviewed command and the full 40-character Git commit SHA independently supplied by the release operator for the approved first release. Use that exact SHA on every retry. The release must have its version tag on that SHA and a successful release workflow for the tag. Stock Git must be available, Google Chrome must be installed, and the ChatGPT account or workspace must allow [Codex device-code sign-in](https://learn.chatgpt.com/docs/auth?surface=cli#login-on-headless-devices).
