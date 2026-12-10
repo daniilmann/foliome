@@ -12,6 +12,8 @@ Version 1.0.24 adds two verified Cloudflare IPv4 ranges for Codex. An installati
 
 Version 1.0.26 adds a read-only way to look up the outcome of an installation or recovery attempt. It uses the existing worker command and preserves the mixed v1.0.24 and v1.0.25 installation as its supported predecessor.
 
+Version 1.0.27 switches the installed worker to direct Foliome tools for controlled reading. It follows v1.0.26 and uses its verified installed base.
+
 ## First install on macOS
 
 Run this from the owner's administrator account in the Mac's local Terminal on Apple silicon. Use the reviewed command and the full 40-character Git commit SHA independently supplied by the release operator for the approved first release. Use that exact SHA on every retry. The release must have its version tag on that SHA and a successful release workflow for the tag. Stock Git must be available, Google Chrome must be installed, and the ChatGPT account or workspace must allow [Codex device-code sign-in](https://learn.chatgpt.com/docs/auth?surface=cli#login-on-headless-devices).
