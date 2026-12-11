@@ -1,3 +1,7 @@
+import type {
+  LoginDiagnostic as WrittenDiagnostic,
+  LoginDiagnosticDetails,
+} from '../../../core/adapters/preparation-trace.ts';
 import type { CDPSession } from 'playwright-core';
 
 const assert: typeof import('node:assert/strict') = require('node:assert/strict');
@@ -6,6 +10,9 @@ const {
   traces,
 }: typeof import('./worker-preparation.ts') = require('./worker-preparation.ts');
 
+type SavedDetails = {
+  -readonly [Key in keyof LoginDiagnosticDetails]?: WrittenDiagnostic[Key];
+};
 export type LoginDiagnostic = {
   level: 'debug';
   code: 'preparation-trace';
@@ -24,13 +31,66 @@ export type LoginDiagnostic = {
   transferCurrent?: 'yes' | 'no' | 'unavailable';
   decision?: string;
   result?: 'ok' | 'pending' | 'refused' | 'failed';
-};
+} & SavedDetails;
 export type SavedDiagnostic = LoginDiagnostic & { at: string; sessionId: string };
 
 type Expected = Partial<LoginDiagnostic> & { reason: string };
 const candidates = ['native-get', 'native-post', 'async-candidate'];
 const terminals = ['transfer-applied', 'attempt-refused', 'attempt-expired', 'attempt-reset'];
 const waiting = ['form-evidence-missing', 'target-context-waiting', 'exchange-part-missing'];
+// The pinned check set keeps the writer schema private at runtime.
+const diagnosticDetails = {
+  manualSource: {
+    rows: ['manual-accepted', 'manual-missing'],
+    values: ['input', 'click', 'enter', 'unknown'],
+  },
+  expirySource: { rows: ['attempt-expired'], values: ['observer', 'kernel', 'unknown'] },
+  cancelCause: {
+    rows: ['attempt-reset'],
+    values: ['submit-prevented', 'form-replaced', 'document-or-context-reset', 'unknown'],
+  },
+  nativeGetRegistration: {
+    rows: [
+      'native-get',
+      'navigation-requested',
+      'navigation-start',
+      'document-request',
+      'document-redirect',
+      'document-commit',
+      'transfer-applied',
+      'attempt-refused',
+      'attempt-expired',
+      'attempt-reset',
+    ],
+    values: ['login-cancel', 'login-navigation', 'cdp-form', 'unknown'],
+  },
+  navigationCause: {
+    rows: ['navigation-requested', 'document-request', 'document-commit'],
+    values: ['form', 'script', 'link', 'other', 'unknown'],
+  },
+  requestClass: {
+    rows: ['document-request', 'document-redirect', 'exchange-post'],
+    values: ['document-get', 'document-post', 'fetch-xhr-post', 'other', 'unknown'],
+  },
+  matchResult: {
+    rows: ['document-commit', 'transfer-cleared', 'transfer-applied', 'attempt-refused'],
+    values: [
+      'matched',
+      'no-candidate',
+      'request-mismatch',
+      'document-mismatch',
+      'stale',
+      'incomplete-observation',
+    ],
+  },
+  requestRef: {
+    rows: ['document-request', 'document-redirect', 'document-commit'],
+    values: ['unknown'],
+    maximum: 2000,
+  },
+  manualObservation: { rows: ['confirmation-inputs'], values: ['missing', 'incomplete'] },
+} as const satisfies LoginDiagnosticDetails;
+
 const fields = [
   'level',
   'code',
@@ -52,9 +112,31 @@ const fields = [
 ];
 
 function hasClosedSavedLoginDiagnosticFieldsImpl(record: object) {
-  return Object.keys(record).every(
-    (field) => field === 'at' || field === 'sessionId' || fields.includes(field),
-  );
+  const descriptors = Object.getOwnPropertyDescriptors(record);
+  return Reflect.ownKeys(descriptors).every((field) => {
+    if (typeof field !== 'string' || !Object.hasOwn(descriptors[field], 'value')) return false;
+    if (field === 'at' || field === 'sessionId' || fields.includes(field)) return true;
+    if (!Object.hasOwn(diagnosticDetails, field)) return false;
+    if (
+      descriptors.level?.value !== 'debug' ||
+      descriptors.code?.value !== 'preparation-trace' ||
+      descriptors.operation?.value !== 'login-diagnostic' ||
+      descriptors.outcome?.value !== 'ok'
+    )
+      return false;
+    const detail = diagnosticDetails[field as keyof LoginDiagnosticDetails];
+    if (!detail.rows.some((reason) => reason === descriptors.reason?.value)) return false;
+    if (field === 'nativeGetRegistration' && !Object.hasOwn(descriptors, 'attempt')) return false;
+    const value: unknown = descriptors[field].value;
+    return (
+      detail.values.some((allowed) => allowed === value) ||
+      ('maximum' in detail &&
+        typeof value === 'number' &&
+        Number.isSafeInteger(value) &&
+        value > 0 &&
+        value <= detail.maximum)
+    );
+  });
 }
 
 function findInOrderImpl(diagnostics: readonly LoginDiagnostic[], expected: readonly Expected[]) {
@@ -111,18 +193,31 @@ function verifySavedLoginTraceImpl(
   incomplete(typeof sessionId === 'string' && sessionId.length > 0, 'preparation envelope');
   const documents = new Set<number>();
   const contexts = new Map<number, number>();
-  const attempts = new Map<number, { terminal: boolean; openAtSlice: boolean }>();
+  const attempts = new Map<
+    number,
+    {
+      kind: string;
+      terminal: boolean;
+      openAtSlice: boolean;
+      registration?: LoginDiagnostic['nativeGetRegistration'];
+    }
+  >();
+  const requests = new Set<number>();
   let confirmation: number | undefined;
   let inputsSeen = false;
   let confirmationUnavailable = false;
   const local = (value: number) => Number.isSafeInteger(value) && value > 0;
-  const projection = saved.map(({ at, sessionId: preparation, ...row }, index) => {
+  const projection = saved.map((record, index) => {
+    const { at, sessionId: preparation, ...row } = record;
     incomplete(preparation === sessionId, 'mixed preparations');
     incomplete(typeof at === 'string', 'record time envelope');
     incomplete(row.sequence === index + 1, 'sequence');
-    incomplete(hasClosedSavedLoginDiagnosticFieldsImpl(row), 'closed projection');
+    incomplete(hasClosedSavedLoginDiagnosticFieldsImpl(record), 'closed projection');
     incomplete(
-      row.level === 'debug' && row.code === 'preparation-trace' && row.outcome === 'ok',
+      row.level === 'debug' &&
+        row.code === 'preparation-trace' &&
+        row.operation === 'login-diagnostic' &&
+        row.outcome === 'ok',
       'record envelope',
     );
     incomplete(index === 0 || row.reason !== 'begin', 'duplicate begin');
@@ -130,6 +225,14 @@ function verifySavedLoginTraceImpl(
       !['trace-gap', 'trace-overflow', 'trace-unavailable', 'debug-disabled'].includes(row.reason),
       'recording gap',
     );
+    if (typeof row.requestRef === 'number') {
+      if (row.reason === 'document-request') {
+        incomplete(!requests.has(row.requestRef), 'duplicate request declaration');
+        requests.add(row.requestRef);
+      } else {
+        incomplete(requests.has(row.requestRef), 'request reference');
+      }
+    }
     if (row.document !== undefined) {
       incomplete(local(row.document), 'document reference');
       if (row.reason === 'document-commit' || row.reason === 'document-opened') {
@@ -148,15 +251,24 @@ function verifySavedLoginTraceImpl(
     }
     const candidate = candidates.includes(row.reason);
     const terminal = terminals.includes(row.reason);
-    if (candidate || terminal || row.reason === 'attempt-open')
+    if (candidate || terminal || row.reason === 'attempt-open' || row.nativeGetRegistration)
       incomplete(row.attempt !== undefined && row.document !== undefined, 'attempt reference');
     if (row.attempt !== undefined) {
       if (candidate) {
         incomplete(row.attempt === attempts.size + 1, 'attempt declaration');
-        attempts.set(row.attempt, { terminal: false, openAtSlice: false });
+        attempts.set(row.attempt, { kind: row.reason, terminal: false, openAtSlice: false });
       }
       const attempt = attempts.get(row.attempt);
       incomplete(attempt, 'attempt reference');
+      if (row.nativeGetRegistration !== undefined) {
+        incomplete(
+          attempt.kind === 'native-get' &&
+            (attempt.registration === undefined ||
+              attempt.registration === row.nativeGetRegistration),
+          'native GET registration',
+        );
+        attempt.registration = row.nativeGetRegistration;
+      }
       if (terminal) {
         incomplete(!attempt.terminal && !attempt.openAtSlice, 'duplicate attempt outcome');
         attempt.terminal = true;

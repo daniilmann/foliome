@@ -328,14 +328,78 @@ const decisions = {
 } as const;
 
 type Member<Values extends readonly unknown[]> = Values[number];
+type DiagnosticReason = Member<
+  | typeof globalRows
+  | typeof contextRows
+  | typeof lifecycleRows
+  | typeof attemptRows
+  | typeof documentRows
+>;
+
+const diagnosticDetails = {
+  manualSource: {
+    rows: ['manual-accepted', 'manual-missing'],
+    values: ['input', 'click', 'enter', 'unknown'],
+  },
+  expirySource: { rows: ['attempt-expired'], values: ['observer', 'kernel', 'unknown'] },
+  cancelCause: {
+    rows: ['attempt-reset'],
+    values: ['submit-prevented', 'form-replaced', 'document-or-context-reset', 'unknown'],
+  },
+  nativeGetRegistration: {
+    rows: [
+      'native-get',
+      'navigation-requested',
+      'navigation-start',
+      'document-request',
+      'document-redirect',
+      'document-commit',
+      'transfer-applied',
+      'attempt-refused',
+      'attempt-expired',
+      'attempt-reset',
+    ],
+    values: ['login-cancel', 'login-navigation', 'cdp-form', 'unknown'],
+  },
+  navigationCause: {
+    rows: ['navigation-requested', 'document-request', 'document-commit'],
+    values: ['form', 'script', 'link', 'other', 'unknown'],
+  },
+  requestClass: {
+    rows: ['document-request', 'document-redirect', 'exchange-post'],
+    values: ['document-get', 'document-post', 'fetch-xhr-post', 'other', 'unknown'],
+  },
+  matchResult: {
+    rows: ['document-commit', 'transfer-cleared', 'transfer-applied', 'attempt-refused'],
+    values: [
+      'matched',
+      'no-candidate',
+      'request-mismatch',
+      'document-mismatch',
+      'stale',
+      'incomplete-observation',
+    ],
+  },
+  requestRef: {
+    rows: ['document-request', 'document-redirect', 'document-commit'],
+    values: ['unknown'],
+    maximum: 2000,
+  },
+  manualObservation: { rows: ['confirmation-inputs'], values: ['missing', 'incomplete'] },
+} as const satisfies Record<
+  string,
+  { rows: readonly DiagnosticReason[]; values: readonly string[]; maximum?: number }
+>;
+
+export type LoginDiagnosticDetails = typeof diagnosticDetails;
+type DiagnosticDetails = {
+  readonly [Key in keyof LoginDiagnosticDetails]?:
+    | Member<LoginDiagnosticDetails[Key]['values']>
+    | (LoginDiagnosticDetails[Key] extends { maximum: number } ? number : never);
+};
+
 export type LoginDiagnostic = Readonly<{
-  reason: Member<
-    | typeof globalRows
-    | typeof contextRows
-    | typeof lifecycleRows
-    | typeof attemptRows
-    | typeof documentRows
-  >;
+  reason: DiagnosticReason;
   document?: number;
   context?: number;
   scope?: Member<typeof scopes>;
@@ -347,7 +411,8 @@ export type LoginDiagnostic = Readonly<{
   transferCurrent?: Member<typeof presence>;
   decision?: Member<(typeof decisions)[keyof typeof decisions]>;
   result?: Member<typeof results>;
-}>;
+}> &
+  DiagnosticDetails;
 type DiagnosticTrace = LoginDiagnostic &
   Readonly<{
     level: 'debug';
@@ -402,6 +467,25 @@ function loginDiagnostic(fields: PropertyDescriptorMap): DiagnosticTrace | undef
     reason === 'document-redirect'
   )
     optional.add('attempt');
+
+  for (const [key, detail] of Object.entries(diagnosticDetails)) {
+    if (!Object.hasOwn(fields, key)) continue;
+    if (!includes(detail.rows, reason)) return;
+    const value: unknown = fields[key].value;
+    if (
+      !includes(detail.values, value) &&
+      !(
+        'maximum' in detail &&
+        typeof value === 'number' &&
+        Number.isSafeInteger(value) &&
+        value > 0 &&
+        value <= detail.maximum
+      )
+    )
+      return;
+    if (key === 'nativeGetRegistration' && !Object.hasOwn(fields, 'attempt')) return;
+    optional.add(key);
+  }
 
   const inputs = reason === 'confirmation-inputs';
   const result = reason === 'confirmation-result';
