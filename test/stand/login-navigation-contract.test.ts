@@ -255,8 +255,11 @@ test(
       ],
       ['transfer becomes stale', 'form', 'matched', undefined],
       ['commit without request observation', 'link', 'incomplete-observation', undefined],
+      ['document opened between request and commit', 'form', 'incomplete-observation', undefined],
       ['expired commit with Debug', 'form', 'stale', undefined],
       ['expired commit without Debug', 'form', 'stale', undefined],
+      ['deadline crossed during commit with Debug', 'form', 'matched', undefined],
+      ['deadline crossed during commit without Debug', 'form', 'matched', undefined],
       ['commit of another loader', 'form', 'document-mismatch', undefined],
     ] as const;
     for (const [mode, intent, match, registration] of cases)
@@ -272,9 +275,11 @@ test(
         const stale = mode === 'transfer becomes stale';
         const cancellation = mode === 'cancel then script';
         const foreign = mode === 'commit of another loader';
+        const documentBoundary = mode === 'document opened between request and commit';
         const expired =
           mode === 'expired commit with Debug' || mode === 'expired commit without Debug';
-        const debug = mode !== 'expired commit without Debug';
+        const crossing = mode.startsWith('deadline crossed during commit');
+        const debug = !mode.endsWith('without Debug');
         const missingSecondReason = mode === 'same URL with missing second reason';
         const link = mode === 'standalone link' || orderOnly || missingSecondReason;
         const destination = source + (mismatch ? '/different' : '/account');
@@ -287,6 +292,8 @@ test(
         let suppressedRequest = false;
         let supersededIntent = false;
         let commitDelivered = false;
+        let boundaryFrame: { id: string; loaderId?: string } | undefined;
+        let crossDeadline: (() => void) | undefined;
         let mismatchObserved = false;
         let mismatchDocumentReplaced = false;
         let attached = false;
@@ -294,7 +301,7 @@ test(
         await workerStand(
           t,
           {
-            controlNavigationDeadline: expired,
+            controlNavigationDeadline: expired || crossing,
             confirmation: (result) => outcomes.push(result),
             document(cdp) {
               if (attached) return;
@@ -316,7 +323,40 @@ test(
                   queueMicrotask(() => releaseForm?.());
                 });
               const on = cdp.on.bind(cdp);
+              const documentOpened: ((value: never) => void)[] = [];
+              let collectorCommitRegistered = false;
               cdp.on = ((event: string, listener: (event: never) => void) => {
+                if (documentBoundary && event === 'Page.documentOpened')
+                  documentOpened.push(listener);
+                if ((documentBoundary || crossing) && event === 'Page.frameNavigated') {
+                  const collectorCommit = !collectorCommitRegistered;
+                  collectorCommitRegistered = true;
+                  return on(event, (value) => {
+                    const { frame } = value;
+                    if (!frame.parentId && isDestination(frame.url)) {
+                      if (documentBoundary && collectorCommit) {
+                        assert.ok(boundaryFrame && frame.id === boundaryFrame.id);
+                        assert.notEqual(frame.loaderId, boundaryFrame.loaderId);
+                        assert.ok(
+                          browser.requests.some(
+                            ({ loader, type, url }) =>
+                              loader === frame.loaderId &&
+                              type === 'Document' &&
+                              isDestination(url),
+                          ),
+                        );
+                        assert.equal(documentOpened.length, 2);
+                        for (const deliver of documentOpened) deliver({ frame } as never);
+                      }
+                      if (crossing && !collectorCommit) {
+                        assert.ok(crossDeadline);
+                        crossDeadline();
+                        commitDelivered = true;
+                      }
+                    }
+                    listener(value as never);
+                  });
+                }
                 if (event === 'Page.frameRequestedNavigation')
                   return on(event, (value) => {
                     if (!isDestination(value.url)) return listener(value as never);
@@ -405,6 +445,7 @@ test(
             await fixture.open();
             const page = fixture.sourcePage();
             const client = await fixture.connect();
+            let restoreClock: (() => void) | undefined;
             try {
               await fixture.input();
               if (debug)
@@ -415,6 +456,7 @@ test(
                     ),
                   'trusted input produces the accepted manual mark',
                 );
+              if (documentBoundary) boundaryFrame = await browser.currentFrame();
               const held =
                 missing || cdpFirst
                   ? browser.hold({ binding: (type) => type === 'login-navigation' })
@@ -424,6 +466,23 @@ test(
                 const button = page.getByRole('button', { name: 'Continue', exact: true });
                 const area = await button.boundingBox();
                 assert.ok(area, 'BLOCKED: form submit button is visible');
+                if (crossing) {
+                  // Anchor the new attempt's deadline, then cross it inside the commit listener.
+                  const now = performance.now.bind(performance);
+                  const start = now();
+                  const deadline = start + navigationDeadlineMs;
+                  let commitAt: number | undefined;
+                  let commitReads = 0;
+                  crossDeadline = () => {
+                    commitAt = now();
+                  };
+                  const clock = t.mock.method(performance, 'now', () => {
+                    if (commitAt === undefined) return start;
+                    if (commitReads++ === 0) return deadline - 0.1;
+                    return commitReads === 2 ? deadline : deadline + (now() - commitAt);
+                  });
+                  restoreClock = () => clock.mock.restore();
+                }
                 await page.mouse.click(area.x + area.width / 2, area.y + area.height / 2);
               }
               if (expired) {
@@ -439,6 +498,13 @@ test(
                 return;
               }
               await page.getByRole('heading', { name: 'Account information' }).waitFor();
+              if (crossing) {
+                assert.ok(commitDelivered, 'the installed listener saw the deadline crossing');
+                assert.ok(fixture.expireNavigation);
+                await fixture.expireNavigation();
+                restoreClock?.();
+                restoreClock = undefined;
+              }
               if (foreign) assert.ok(commitDelivered, 'a different loader was delivered at commit');
               if (missingSecondReason)
                 assert.ok(supersededIntent, 'only the prior intent was delivered');
@@ -511,7 +577,7 @@ test(
                 }
                 await confirm;
               } else await fixture.confirm();
-              if (match === 'matched' && !stale) {
+              if (match === 'matched' && !stale && !crossing) {
                 assert.deepEqual(outcomes, ['confirmed'], 'BLOCKED: ordinary native GET succeeds');
                 await until(() => fixture.launches.length === 1, 'one worker after confirmation');
                 content(await client.call('current_task'), 'accepted preparation task');
@@ -530,6 +596,7 @@ test(
               await fixture.close();
               saved = await loginDiagnostics(fixture.paths.data);
             } finally {
+              restoreClock?.();
               browser.release();
             }
           },
@@ -559,6 +626,19 @@ test(
             assert.equal(commit.requestRef, request.requestRef);
             assert.ok(saved.every(({ reason }) => reason !== 'transfer-applied'));
           }
+          return;
+        }
+
+        if (crossing) {
+          if (debug) {
+            findInOrder(saved, [
+              { reason: 'form-matched' },
+              { reason: 'document-commit', matchResult: 'matched' },
+              { reason: 'attempt-expired', decision: 'after-commit' },
+              { reason: 'confirmation-result' },
+            ]);
+            assert.ok(saved.every(({ reason }) => reason !== 'transfer-applied'));
+          } else assert.deepEqual(saved, []);
           return;
         }
 
@@ -595,8 +675,22 @@ test(
           assert.equal(request.navigationCause, 'unknown');
           assert.equal(request.requestClass, 'document-get');
           assert.ok(typeof request.requestRef === 'number' && request.requestRef > 0);
-          assert.equal(commit.requestRef, foreign ? 'unknown' : request.requestRef);
+          assert.equal(
+            commit.requestRef,
+            foreign || documentBoundary ? 'unknown' : request.requestRef,
+          );
         } else assert.equal(commit.requestRef, 'unknown');
+
+        if (documentBoundary) {
+          const trace = verifySavedLoginTrace(saved);
+          findInOrder(trace, [
+            { reason: 'document-request', requestClass: 'document-get' },
+            { reason: 'document-opened' },
+            { reason: 'attempt-reset', decision: 'document-replaced' },
+            { reason: 'document-commit', requestRef: 'unknown' },
+          ]);
+          assert.ok(trace.every(({ reason }) => reason !== 'transfer-applied'));
+        }
 
         const intents = saved.filter(
           ({ reason, sequence }) =>

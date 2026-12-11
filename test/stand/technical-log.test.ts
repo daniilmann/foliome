@@ -750,6 +750,21 @@ test('validates closed login diagnostics through installed consumers on new and 
                 ],
                 'request reference',
               ],
+              [
+                'synthetic-stale-request-document',
+                chain.toSpliced(commitIndex + 1, 0, { ...chain[8], requestRef: 2 }),
+                'request document generation',
+              ],
+              [
+                'synthetic-stale-redirect-document',
+                chain.toSpliced(
+                  commitIndex + 1,
+                  0,
+                  { ...chain[8], ...target, requestRef: 2 },
+                  { ...chain[9], requestRef: 2 },
+                ),
+                'request document generation',
+              ],
             ] as const) {
               log.endSession();
               log.beginSession(session);
@@ -763,6 +778,7 @@ test('validates closed login diagnostics through installed consumers on new and 
               assert.throws(() => verifySavedLoginTrace(savedDiagnostics(written), written), {
                 message: `incomplete saved Debug login trace: ${detail}`,
               });
+              assert.deepEqual(outcomeRows(written), [{ ...savedOutcome, sessionId: session }]);
             }
           }
 

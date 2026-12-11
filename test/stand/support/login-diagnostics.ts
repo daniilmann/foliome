@@ -191,7 +191,7 @@ function verifySavedLoginTraceImpl(
   incomplete(!journal.some(({ code }) => code === 'queue-overflow'), 'journal queue overflow');
   const sessionId = saved[0].sessionId;
   incomplete(typeof sessionId === 'string' && sessionId.length > 0, 'preparation envelope');
-  const documents = new Set<number>();
+  let documentGeneration = 0;
   const contexts = new Map<number, number>();
   const attempts = new Map<
     number,
@@ -229,10 +229,10 @@ function verifySavedLoginTraceImpl(
     if (row.document !== undefined) {
       incomplete(local(row.document), 'document reference');
       if (row.reason === 'document-commit' || row.reason === 'document-opened') {
-        incomplete(row.document === documents.size + 1, 'document declaration');
-        documents.add(row.document);
+        incomplete(row.document === documentGeneration + 1, 'document declaration');
+        documentGeneration = row.document;
       }
-      incomplete(documents.has(row.document), 'document reference');
+      incomplete(row.document <= documentGeneration, 'document reference');
     }
     if (row.context !== undefined) {
       incomplete(local(row.context) && row.document !== undefined, 'context reference');
@@ -279,6 +279,8 @@ function verifySavedLoginTraceImpl(
     }
     if (typeof row.requestRef === 'number') {
       const { requestRef, attempt } = row;
+      if (row.reason !== 'document-commit')
+        incomplete(row.document === documentGeneration, 'request document generation');
       if (row.reason === 'document-request') {
         incomplete(!seenRequests.has(requestRef), 'duplicate request declaration');
         seenRequests.add(requestRef);

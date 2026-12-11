@@ -1624,6 +1624,7 @@ async function createInstalled(options: Options) {
           });
           navigationCdp.on('Page.documentOpened', ({ frame }) => {
             if (frame.id !== frameId || !sourceCurrent()) return;
+            if (navigation) navigation.requestRef = undefined;
             const details: AttemptDiagnosticDetails = { cancelCause: 'document-or-context-reset' };
             endAttempt(nextForm, 'attempt-reset', 'document-replaced', details);
             nextForm = undefined;
@@ -1641,13 +1642,13 @@ async function createInstalled(options: Options) {
             const allowed =
               origin !== undefined && allowsSourceDocument(origin, url.origin, true, loginPolicy);
             const deadline = committedAttempt?.deadline;
+            const expired = allowed && deadline !== undefined && performance.now() >= deadline;
             if (pendingCommit) {
               const requestRef = committedAttempt?.requestRef;
               let matchResult: MatchResult = 'incomplete-observation';
               if (!allowed || (!committedAttempt && attempt?.loaderId))
                 matchResult = 'document-mismatch';
-              else if (deadline !== undefined && performance.now() >= deadline)
-                matchResult = 'stale';
+              else if (expired) matchResult = 'stale';
               else if (requestRef !== undefined && committedAttempt) {
                 if (committedAttempt.matchFailure) matchResult = committedAttempt.matchFailure;
                 else if (
@@ -1681,11 +1682,11 @@ async function createInstalled(options: Options) {
               rejectEvidence(attempt, 'unexpected-origin', 'document-mismatch');
               return;
             }
-            if (attempt.loaderId !== frame.loaderId || attempt.deadline === undefined) {
+            if (!committedAttempt || deadline === undefined) {
               discardNavigation('document-replaced', details);
               return;
             }
-            if (performance.now() >= attempt.deadline) {
+            if (expired) {
               expireAttempt(attempt);
               sourceLoadFailed(openingFallback ?? 'timeout');
               return;
