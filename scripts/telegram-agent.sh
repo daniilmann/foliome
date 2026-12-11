@@ -39,8 +39,8 @@ while true; do
   # claude errors out. Arg order matters: --dangerously-skip-permissions must
   # sit between --channels and the prompt, or --channels consumes the prompt as
   # a (malformed) channel entry.
-  claude --channels plugin:telegram@claude-plugins-official --dangerously-skip-permissions \
-    "Boot Foliome. Run your CLAUDE.md session-start sequence, then stand by for Telegram messages."
+  ENABLE_CLAUDEAI_MCP_SERVERS=false claude --channels plugin:telegram@claude-plugins-official --dangerously-skip-permissions \
+    "Boot Foliome and stand by for Telegram messages in this workspace."
 
   EXIT_CODE=$?
   echo "[$(date)] Session #$SESSION ended (exit code $EXIT_CODE). Restarting in 5s..." >> $LOG

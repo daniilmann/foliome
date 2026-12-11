@@ -99,7 +99,7 @@ node readers/sync-all.js --balances
 Requires Bun and the Claude Code Telegram plugin. See [docs/telegram-setup.md](docs/telegram-setup.md) for full setup.
 
 ```bash
-claude --channels plugin:telegram@claude-plugins-official --dangerously-skip-permissions
+ENABLE_CLAUDEAI_MCP_SERVERS=false claude --channels plugin:telegram@claude-plugins-official --dangerously-skip-permissions
 ```
 
 A Telegram Mini App dashboard is also available — a responsive React SPA with tabs for net worth overview, statements (monthly and financial, viewable and downloadable as issued), transaction analysis, budgets, portfolio holdings, subscriptions, and an agent knowledge base wiki. The Brief tab is the landing page — a personalized daily financial narrative powered by agent memory and live data. Responsive layout adapts from mobile (Telegram WebView) to full-page (desktop browser). The server validates requests via Telegram's HMAC-SHA256 initData, issues session tokens for API calls, and auto-detects the correct bot token. It can also run behind an authenticating reverse proxy (portal mode), which then handles auth instead of Telegram. See [docs/telegram-setup.md](docs/telegram-setup.md#dashboard-mini-app-optional) for setup.
@@ -152,7 +152,7 @@ readers/                        Browser automation primitives
   account-matcher.js            Account matching by last-4 + aliases
   sanitize-text.js              Prompt injection defense (hidden element stripping + boundary markers)
   explore-interactive.js        Interactive visual explorer (step-by-step with annotated screenshots)
-  institutions/                 Per-bank Playwright configs (created by /learn-institution)
+  institutions/                 Per-bank Playwright configs
     templates/                  Anonymized pattern templates covering common login/MFA/download combos
       GUIDE.md                  Pattern lookup tables, obstacle cheat sheet, component index
   tasks/

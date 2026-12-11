@@ -30,7 +30,7 @@ This writes the token to `~/.claude/channels/telegram/.env`.
 
 Start Claude Code with the channel:
 ```bash
-claude --channels plugin:telegram@claude-plugins-official
+ENABLE_CLAUDEAI_MCP_SERVERS=false claude --channels plugin:telegram@claude-plugins-official
 ```
 
 DM your bot on Telegram — it replies with a 6-character code. In the Claude Code session:
@@ -52,7 +52,7 @@ This prevents strangers from interacting with the bot.
 
 ```bash
 cd /path/to/foliome
-claude --channels plugin:telegram@claude-plugins-official --dangerously-skip-permissions
+ENABLE_CLAUDEAI_MCP_SERVERS=false claude --channels plugin:telegram@claude-plugins-official --dangerously-skip-permissions
 ```
 
 Flags:
