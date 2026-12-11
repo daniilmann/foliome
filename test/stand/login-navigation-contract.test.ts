@@ -11,6 +11,7 @@ const { bounded, content, loginOrigin, noRaw, refused, signal, source, until, wo
 const {
   findInOrder,
   loginDiagnostics,
+  verifySavedLoginTrace,
   watchLoginDelivery,
 }: typeof import('./support/login-diagnostics.ts') = require('./support/login-diagnostics.ts');
 const {
@@ -236,19 +237,29 @@ test(
 
 test(
   'distinguishes scripted navigation after form cancellation from a standalone link',
-  { timeout: 360_000 },
+  { timeout: 520_000 },
   async (t) => {
     const cases = [
-      ['cancel then script', 'script', 'no-candidate', 'login-cancel'],
-      ['standalone link', 'link', 'no-candidate', undefined],
+      ['cancel then script', 'script', 'incomplete-observation', 'login-cancel'],
+      ['standalone link', 'link', 'incomplete-observation', undefined],
+      ['same URL with missing second reason', 'script', 'incomplete-observation', undefined],
       ['navigation binding first', 'form', 'matched', 'login-navigation'],
       ['CDP form observation first', 'form', 'matched', 'cdp-form'],
-      ['form observation missing', 'unknown', 'incomplete-observation', undefined],
-      ['different form destination', 'form', 'request-mismatch', undefined],
-      ['transfer becomes stale', 'form', 'stale', undefined],
+      ['form observation missing', undefined, 'incomplete-observation', undefined],
+      ['different form destination', 'form', 'incomplete-observation', 'login-cancel'],
+      [
+        'different destination without CDP form',
+        undefined,
+        'incomplete-observation',
+        'login-cancel',
+      ],
+      ['transfer becomes stale', 'form', 'matched', undefined],
       ['commit without request observation', 'link', 'incomplete-observation', undefined],
+      ['expired commit with Debug', 'form', 'stale', undefined],
+      ['expired commit without Debug', 'form', 'stale', undefined],
+      ['commit of another loader', 'form', 'document-mismatch', undefined],
     ] as const;
-    for (const [mode, cause, match, registration] of cases)
+    for (const [mode, intent, match, registration] of cases)
       await t.test(mode, { timeout: 40_000 }, async (t) => {
         const browser = watchLoginDelivery();
         const outcomes: unknown[] = [];
@@ -256,10 +267,16 @@ test(
         const cdpFirst = mode === 'CDP form observation first';
         const missing = mode === 'form observation missing';
         const orderOnly = mode === 'commit without request observation';
-        const mismatch = mode === 'different form destination';
+        const mismatchWithoutForm = mode === 'different destination without CDP form';
+        const mismatch = mode === 'different form destination' || mismatchWithoutForm;
         const stale = mode === 'transfer becomes stale';
         const cancellation = mode === 'cancel then script';
-        const link = mode === 'standalone link' || orderOnly;
+        const foreign = mode === 'commit of another loader';
+        const expired =
+          mode === 'expired commit with Debug' || mode === 'expired commit without Debug';
+        const debug = mode !== 'expired commit without Debug';
+        const missingSecondReason = mode === 'same URL with missing second reason';
+        const link = mode === 'standalone link' || orderOnly || missingSecondReason;
         const destination = source + (mismatch ? '/different' : '/account');
         const isDestination = (url: string) => url.split('?')[0] === destination;
         let releaseForm: (() => void) | undefined;
@@ -268,11 +285,16 @@ test(
         const chromeNavigationReasons: string[] = [];
         let suppressedForm = false;
         let suppressedRequest = false;
+        let supersededIntent = false;
+        let commitDelivered = false;
+        let mismatchObserved = false;
+        let mismatchDocumentReplaced = false;
         let attached = false;
         let saved: Awaited<ReturnType<typeof loginDiagnostics>> = [];
         await workerStand(
           t,
           {
+            controlNavigationDeadline: expired,
             confirmation: (result) => outcomes.push(result),
             document(cdp) {
               if (attached) return;
@@ -282,11 +304,14 @@ test(
               observe('Page.frameRequestedNavigation', ({ reason, url }) => {
                 if (isDestination(url)) chromeNavigationReasons.push(reason);
               });
-              if (bindingFirst || cancellation)
+              if (bindingFirst || cancellation || mismatch)
                 observe('Runtime.bindingCalled', ({ name, payload }) => {
                   if (name !== '__foliomeLoginObservation') return;
-                  const expected = cancellation ? 'login-cancel' : 'login-navigation';
-                  if (JSON.parse(payload).type !== expected) return;
+                  const observation = JSON.parse(payload);
+                  const expected = cancellation || mismatch ? 'login-cancel' : 'login-navigation';
+                  if (observation.type !== expected) return;
+                  if (mismatch && observation.cause !== 'form-mismatch') return;
+                  mismatchObserved = mismatch;
                   bindingArrived = true;
                   queueMicrotask(() => releaseForm?.());
                 });
@@ -299,8 +324,13 @@ test(
                       releaseForm = () => listener(value as never);
                       return;
                     }
+                    if (missingSecondReason && value.reason === 'anchorClick') {
+                      // Deliver only the earlier synthetic intent, at the same address.
+                      supersededIntent = true;
+                      return listener({ ...value, reason: 'scriptInitiated' } as never);
+                    }
                     if (value.reason !== 'formSubmissionGet') return listener(value as never);
-                    if (missing) {
+                    if (missing || mismatchWithoutForm) {
                       suppressedForm = true;
                       return;
                     }
@@ -312,8 +342,30 @@ test(
                       listener(value as never);
                       if (cdpFirst) browser.release();
                     };
-                    if (bindingFirst && !bindingArrived) releaseForm = deliver;
+                    if ((bindingFirst || mismatch) && !bindingArrived) releaseForm = deliver;
                     else deliver();
+                  });
+                if ((expired || foreign) && event === 'Page.frameNavigated')
+                  return on(event, (value) => {
+                    if (value.frame.parentId || !isDestination(value.frame.url))
+                      return listener(value as never);
+                    commitDelivered = true;
+                    if (foreign)
+                      return listener({
+                        ...value,
+                        frame: { ...value.frame, loaderId: 'independent-fixture-loader' },
+                      } as never);
+                    const now = performance.now();
+                    const clock = t.mock.method(
+                      performance,
+                      'now',
+                      () => now + navigationDeadlineMs,
+                    );
+                    try {
+                      listener(value as never);
+                    } finally {
+                      clock.mock.restore();
+                    }
                   });
                 if (orderOnly && event === 'Network.requestWillBeSent')
                   return on(event, (value) => {
@@ -349,19 +401,20 @@ test(
             },
           },
           async (fixture) => {
-            await fixture.debug();
+            await fixture.debug(debug ? 'debug' : 'error');
             await fixture.open();
             const page = fixture.sourcePage();
             const client = await fixture.connect();
             try {
               await fixture.input();
-              await until(
-                async () =>
-                  (await loginDiagnostics(fixture.paths.data)).some(
-                    ({ reason }) => reason === 'manual-accepted',
-                  ),
-                'trusted input produces the accepted manual mark',
-              );
+              if (debug)
+                await until(
+                  async () =>
+                    (await loginDiagnostics(fixture.paths.data)).some(
+                      ({ reason }) => reason === 'manual-accepted',
+                    ),
+                  'trusted input produces the accepted manual mark',
+                );
               const held =
                 missing || cdpFirst
                   ? browser.hold({ binding: (type) => type === 'login-navigation' })
@@ -373,7 +426,26 @@ test(
                 assert.ok(area, 'BLOCKED: form submit button is visible');
                 await page.mouse.click(area.x + area.width / 2, area.y + area.height / 2);
               }
+              if (expired) {
+                await fixture.ownerPage
+                  .getByText('Страница источника не загрузилась в срок.')
+                  .waitFor();
+                assert.ok(commitDelivered, 'the expired commit reached the installed listener');
+                refused(await client.call('snapshot'), 'session-unavailable');
+                assert.deepEqual(outcomes, []);
+                assert.equal(fixture.launches.length, 0);
+                await fixture.close();
+                saved = await loginDiagnostics(fixture.paths.data);
+                return;
+              }
               await page.getByRole('heading', { name: 'Account information' }).waitFor();
+              if (foreign) assert.ok(commitDelivered, 'a different loader was delivered at commit');
+              if (missingSecondReason)
+                assert.ok(supersededIntent, 'only the prior intent was delivered');
+              if (mismatch) {
+                assert.ok(mismatchObserved, 'the isolated observer reported an actual mismatch');
+                assert.equal(suppressedForm, mismatchWithoutForm);
+              }
               if (cancellation || link)
                 assert.deepEqual(
                   chromeNavigationReasons,
@@ -418,13 +490,37 @@ test(
               }
               refused(await client.call('snapshot'), 'session-unavailable');
               assert.equal(fixture.launches.length, 0);
-              await fixture.confirm();
-              if (match === 'matched') {
+              if (mode === 'different form destination') {
+                let confirmationFinished = false;
+                const confirm = fixture.confirm().finally(() => {
+                  confirmationFinished = true;
+                });
+                void confirm.catch(() => {});
+                await until(
+                  async () =>
+                    confirmationFinished ||
+                    (await loginDiagnostics(fixture.paths.data)).some(
+                      ({ reason }) => reason === 'confirmation-waiting',
+                    ),
+                  'owner confirmation is waiting or has completed',
+                );
+                if (!confirmationFinished && outcomes.length === 0) {
+                  await page.getByRole('link', { name: 'Next document', exact: true }).click();
+                  await page.getByRole('heading', { name: 'Account summary' }).waitFor();
+                  mismatchDocumentReplaced = true;
+                }
+                await confirm;
+              } else await fixture.confirm();
+              if (match === 'matched' && !stale) {
                 assert.deepEqual(outcomes, ['confirmed'], 'BLOCKED: ordinary native GET succeeds');
                 await until(() => fixture.launches.length === 1, 'one worker after confirmation');
                 content(await client.call('current_task'), 'accepted preparation task');
               } else {
-                assert.deepEqual(outcomes, ['manual-not-current'], 'BLOCKED: ordinary refusal');
+                assert.deepEqual(
+                  outcomes,
+                  [mismatchDocumentReplaced ? 'waiting-navigation' : 'manual-not-current'],
+                  'BLOCKED: ordinary refusal',
+                );
                 await fixture.ownerPage
                   .getByText('Завершите вход в окне источника и продолжите.')
                   .waitFor();
@@ -439,101 +535,162 @@ test(
           },
         );
 
-        const ordered = findInOrder(saved, [
+        if (expired) {
+          const realCommit = browser.commits.find(({ url }) => isDestination(url));
+          assert.ok(realCommit, 'Chrome delivered the destination commit');
+          assert.ok(
+            browser.requests.some(
+              ({ url, method, loader, type, order }) =>
+                isDestination(url) &&
+                method === 'GET' &&
+                loader === realCommit.loader &&
+                type === 'Document' &&
+                order < realCommit.order,
+            ),
+          );
+          if (debug) {
+            const [, request, , commit] = findInOrder(saved, [
+              { reason: 'manual-accepted' },
+              { reason: 'document-request', requestClass: 'document-get' },
+              { reason: 'form-matched' },
+              { reason: 'document-commit', matchResult: 'stale' },
+              { reason: 'attempt-expired', decision: 'before-commit' },
+            ]);
+            assert.equal(commit.requestRef, request.requestRef);
+            assert.ok(saved.every(({ reason }) => reason !== 'transfer-applied'));
+          }
+          return;
+        }
+
+        const [manual, commit] = findInOrder(saved, [
           { reason: 'manual-accepted' },
           { reason: 'document-commit' },
           { reason: 'confirmation-result' },
         ]);
-        const [manual, commit, result] = ordered.map((row) => {
-          const record = saved.find((candidate) => candidate === row);
-          assert.ok(record, 'BLOCKED: ordered diagnostic has its saved envelope');
-          return record;
-        });
-        assert.notEqual(commit.document, manual.document, 'BLOCKED: saved destination commit');
-        assert.equal(result.sessionId, manual.sessionId);
-        assert.equal(commit.sessionId, manual.sessionId);
+        assert.notEqual(commit.document, manual.document, 'saved destination commit');
+        if (mismatchDocumentReplaced) {
+          const [, , replacement] = findInOrder(saved, [
+            {
+              reason: 'document-commit',
+              document: commit.document,
+              matchResult: 'incomplete-observation',
+            },
+            { reason: 'confirmation-waiting', document: commit.document },
+            { reason: 'document-commit' },
+          ]);
+          assert.ok(replacement.document, 'saved replacement commit has a document');
+          assert.notEqual(replacement.document, commit.document, 'saved replacement is distinct');
+        }
         const requests = saved.filter(
           ({ reason, sequence }) =>
             reason === 'document-request' &&
             sequence > manual.sequence &&
             sequence < commit.sequence,
         );
-        assert.equal(requests.length, orderOnly ? 0 : 1, 'BLOCKED: saved request delivery');
+        assert.equal(requests.length, orderOnly ? 0 : 1, 'saved request delivery');
         const [request] = requests;
-        if (request) assert.equal(request.sessionId, commit.sessionId);
-        const attempts = saved.filter(({ reason }) => reason === 'native-get');
-        if (registration) {
-          assert.equal(attempts.length, 1, 'BLOCKED: one first registration for this native GET');
-          const [attempt] = attempts;
-          assert.equal(attempt.document, manual.document);
-          assert.equal(attempt.sessionId, manual.sessionId);
+        assert.equal(commit.navigationCause, 'unknown');
+        assert.equal(commit.matchResult, match);
+        if (request) {
+          assert.equal(request.navigationCause, 'unknown');
+          assert.equal(request.requestClass, 'document-get');
+          assert.ok(typeof request.requestRef === 'number' && request.requestRef > 0);
+          assert.equal(commit.requestRef, foreign ? 'unknown' : request.requestRef);
+        } else assert.equal(commit.requestRef, 'unknown');
+
+        const intents = saved.filter(
+          ({ reason, sequence }) =>
+            reason === 'navigation-requested' &&
+            sequence > manual.sequence &&
+            sequence < commit.sequence,
+        );
+        assert.deepEqual(
+          intents.map(({ navigationCause }) => navigationCause),
+          intent ? [intent] : [],
+        );
+        if (cancellation || mode === 'standalone link')
           assert.ok(
-            attempt.attempt && Number.isSafeInteger(attempt.attempt) && attempt.attempt > 0,
+            saved.some(
+              ({ reason, sequence }) =>
+                reason === 'navigation-without-candidate' &&
+                sequence > manual.sequence &&
+                sequence < commit.sequence,
+            ),
+            'saved navigation without a candidate',
           );
-        }
         if (cancellation)
           findInOrder(saved, [
             { reason: 'native-get' },
             { reason: 'attempt-reset', decision: 'form-cancelled' },
+            { reason: 'navigation-requested', navigationCause: 'script' },
             { reason: 'document-request' },
           ]);
-        const matchRow = stale ? findInOrder(saved, [{ reason: 'transfer-cleared' }])[0] : commit;
-        t.diagnostic('checkpoint=ordinary-navigation-outcome-and-saved-trace');
+        if (stale)
+          findInOrder(saved, [
+            { reason: 'transfer-applied' },
+            { reason: 'transfer-cleared', matchResult: 'stale' },
+          ]);
 
-        const project = (row: object | undefined, field: string): unknown =>
-          (row as Readonly<Record<string, unknown>> | undefined)?.[field];
+        const attempts = saved.filter(({ reason }) => reason === 'native-get');
+        if (missing) assert.equal(attempts.length, 0);
         if (registration) {
-          const [attempt] = attempts;
-          assert.deepEqual(
-            [
-              project(manual, 'manualSource'),
-              project(attempt, 'nativeGetRegistration'),
-              project(request, 'requestClass'),
-            ],
-            ['input', registration, 'document-get'],
-            'RED: saved first registration independent of manual source and request class',
+          const [first] = attempts;
+          assert.ok(first?.attempt);
+          assert.equal(first.document, manual.document);
+          assert.equal(manual.manualSource, 'input');
+          assert.equal(first.nativeGetRegistration, registration);
+          const later = saved.filter(
+            (row) => row.attempt === first.attempt && row.sequence > first.sequence,
           );
-          for (const later of saved.filter(
-            (row) => row.attempt === attempt.attempt && row.sequence > attempt.sequence,
-          )) {
-            const repeated = project(later, 'nativeGetRegistration');
-            if (repeated !== undefined) assert.equal(repeated, registration);
-          }
-        }
-        if (missing) {
-          if (attempts.length === 0)
-            assert.ok(
-              saved.every((row) => project(row, 'nativeGetRegistration') === undefined),
-              'RED: without a native GET attempt the trace does not infer a registration',
+          for (const row of later)
+            if (row.nativeGetRegistration !== undefined)
+              assert.equal(row.nativeGetRegistration, registration);
+          if (mismatch) {
+            findInOrder(saved, [
+              {
+                reason: 'native-get',
+                attempt: first.attempt,
+                nativeGetRegistration: 'login-cancel',
+              },
+              {
+                reason: 'attempt-refused',
+                attempt: first.attempt,
+                decision: 'form-mismatch',
+                matchResult: 'request-mismatch',
+              },
+              { reason: 'document-request', requestClass: 'document-get' },
+              { reason: 'document-commit', matchResult: 'incomplete-observation' },
+            ]);
+          } else assert.equal(attempts.length, 1);
+          if (bindingFirst) {
+            // Replay records whose first registration category was lost.
+            const recovered = saved.map((row) =>
+              row.attempt === first.attempt && row.nativeGetRegistration !== undefined
+                ? { ...row, nativeGetRegistration: 'unknown' as const }
+                : row,
             );
-          for (const attempt of attempts)
+            const trace = verifySavedLoginTrace(recovered);
             assert.equal(
-              project(attempt, 'nativeGetRegistration'),
+              trace.find(({ reason }) => reason === 'native-get')?.nativeGetRegistration,
               'unknown',
-              'RED: without a distinguishing observation the registration is unknown',
             );
-        }
-        if (orderOnly) {
-          assert.deepEqual(
-            [project(commit, 'requestRef'), project(commit, 'matchResult')],
-            ['unknown', match],
-            'RED: order does not link a commit',
-          );
-        } else {
-          assert.deepEqual(
-            [
-              project(request, 'navigationCause'),
-              project(request, 'requestClass'),
-              project(matchRow, 'matchResult'),
-            ],
-            [cause, 'document-get', match],
-            'RED: navigation cause, actual request and matching outcome appear in the saved trace',
-          );
-          const reference = project(request, 'requestRef');
-          assert.ok(
-            typeof reference === 'number' && Number.isSafeInteger(reference) && reference > 0,
-          );
-          assert.equal(project(commit, 'requestRef'), reference);
+            const laterIntent = trace.find(
+              ({ reason, attempt }) =>
+                reason === 'navigation-requested' && attempt === first.attempt,
+            );
+            assert.equal(laterIntent?.nativeGetRegistration, 'unknown');
+            assert.throws(
+              () =>
+                verifySavedLoginTrace(
+                  recovered.map((row) =>
+                    row.sequence === laterIntent?.sequence
+                      ? { ...row, nativeGetRegistration: 'cdp-form' }
+                      : row,
+                  ),
+                ),
+              /native GET registration/,
+            );
+          }
         }
       });
   },

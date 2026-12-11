@@ -592,10 +592,22 @@ test('validates closed login diagnostics through installed consumers on new and 
           ...(current ? { navigationCause: success ? 'form' : 'unknown' } : {}),
         },
         {
-          ...attempt,
+          ...source,
           reason: 'document-request',
-          ...(current ? { requestClass: 'document-get', requestRef: 1 } : {}),
+          ...(current ? { requestClass: 'document-get', requestRef: 1 } : { attempt: 1 }),
         },
+        ...(current
+          ? [
+              {
+                ...source,
+                reason: 'document-redirect',
+                decision: 'http-3xx',
+                requestClass: 'document-get',
+                requestRef: 1,
+                ...(success ? { attempt: 1 } : {}),
+              },
+            ]
+          : []),
         {
           ...target,
           reason: 'document-commit',
@@ -658,7 +670,7 @@ test('validates closed login diagnostics through installed consumers on new and 
             { ...chain[6], nativeGetRegistration: rawMarker },
             { ...chain[7], navigationCause: rawMarker },
             { ...chain[8], requestClass: rawMarker },
-            { ...chain[10], matchResult: rawMarker },
+            { ...chain[11], matchResult: rawMarker },
             ...[0, -1, 0.5, Number.MAX_SAFE_INTEGER + 1].map((requestRef) => ({
               ...chain[8],
               requestRef,
@@ -694,6 +706,64 @@ test('validates closed login diagnostics through installed consumers on new and 
               () => verifySavedLoginTrace(broken, rows),
               /incomplete saved Debug login trace/,
             );
+          }
+
+          if (success) {
+            const commitIndex = 10;
+            const commit = chain[commitIndex];
+            const nextCommit = { ...commit, document: 3 };
+            const nextDocument = chain
+              .slice(commitIndex + 1)
+              .map((row) => ({ ...row, document: 3 }));
+            for (const [session, entries, detail] of [
+              [
+                'synthetic-reused-request',
+                [...chain.slice(0, commitIndex + 1), nextCommit, ...nextDocument],
+                'request reference',
+              ],
+              [
+                'synthetic-mismatched-request',
+                chain.toSpliced(
+                  commitIndex,
+                  1,
+                  { ...chain[6], attempt: 2 },
+                  { ...commit, attempt: 2 },
+                  trace(
+                    {
+                      ...target,
+                      reason: 'attempt-reset',
+                      decision: 'document-replaced',
+                      attempt: 2,
+                    },
+                    0,
+                  ),
+                ),
+                'request attempt reference',
+              ],
+              [
+                'synthetic-interrupted-request',
+                [
+                  ...chain.slice(0, commitIndex),
+                  { ...chain[2], ...target },
+                  nextCommit,
+                  ...nextDocument,
+                ],
+                'request reference',
+              ],
+            ] as const) {
+              log.endSession();
+              log.beginSession(session);
+              log.write(confirmation);
+              for (const [index, row] of entries.entries())
+                log.write({ ...row, sequence: index + 1 });
+              await log.drain();
+              const written = (await records(directory)).rows.filter(
+                ({ sessionId }: { sessionId: string }) => sessionId === session,
+              );
+              assert.throws(() => verifySavedLoginTrace(savedDiagnostics(written), written), {
+                message: `incomplete saved Debug login trace: ${detail}`,
+              });
+            }
           }
 
           log.endSession();

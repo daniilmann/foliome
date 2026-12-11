@@ -202,7 +202,8 @@ function verifySavedLoginTraceImpl(
       registration?: LoginDiagnostic['nativeGetRegistration'];
     }
   >();
-  const requests = new Set<number>();
+  const seenRequests = new Set<number>();
+  const pendingRequests = new Map<number, number | undefined>();
   let confirmation: number | undefined;
   let inputsSeen = false;
   let confirmationUnavailable = false;
@@ -225,14 +226,6 @@ function verifySavedLoginTraceImpl(
       !['trace-gap', 'trace-overflow', 'trace-unavailable', 'debug-disabled'].includes(row.reason),
       'recording gap',
     );
-    if (typeof row.requestRef === 'number') {
-      if (row.reason === 'document-request') {
-        incomplete(!requests.has(row.requestRef), 'duplicate request declaration');
-        requests.add(row.requestRef);
-      } else {
-        incomplete(requests.has(row.requestRef), 'request reference');
-      }
-    }
     if (row.document !== undefined) {
       incomplete(local(row.document), 'document reference');
       if (row.reason === 'document-commit' || row.reason === 'document-opened') {
@@ -284,6 +277,26 @@ function verifySavedLoginTraceImpl(
         attempt.openAtSlice = true;
       }
     }
+    if (typeof row.requestRef === 'number') {
+      const { requestRef, attempt } = row;
+      if (row.reason === 'document-request') {
+        incomplete(!seenRequests.has(requestRef), 'duplicate request declaration');
+        seenRequests.add(requestRef);
+        pendingRequests.set(requestRef, attempt);
+      } else {
+        incomplete(pendingRequests.has(requestRef), 'request reference');
+        const requestAttempt = pendingRequests.get(requestRef);
+        incomplete(
+          requestAttempt === undefined || attempt === undefined || requestAttempt === attempt,
+          'request attempt reference',
+        );
+        if (row.reason === 'document-redirect')
+          pendingRequests.set(requestRef, requestAttempt ?? attempt);
+      }
+    }
+    // Validate the commit's ref before retiring the pending refs from the previous document.
+    if (row.reason === 'document-commit' || row.reason === 'document-opened')
+      pendingRequests.clear();
     if (row.reason === 'confirmation-slice' || row.reason === 'confirmation-unavailable') {
       incomplete(confirmation === undefined && row.document !== undefined, 'confirmation slice');
       confirmation = row.document;
