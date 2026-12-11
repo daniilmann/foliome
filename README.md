@@ -30,12 +30,11 @@ DAILY SYNC (automated)
               data/foliome.db  (Layer 2 — SQLite)
               balances · transactions · holdings · statement_balances
                      │
-          ┌──────────┼──────────────┐
-          v          v              v
-       Skills     Dashboard      Wiki
-       /sync      React Mini    Agent memory
-       /brief-me  App served    (goals,
-       /alerts    via Telegram   decisions, findings)
+                ┌────┴──────────────┐
+                v                   v
+             Dashboard             Wiki
+             React Mini App        Agent memory
+             served via Telegram   (goals, decisions, findings)
 ```
 
 **Layer 1 (JSON):** Raw sync output per institution. Human-reviewable, schema-agnostic.
@@ -44,7 +43,7 @@ DAILY SYNC (automated)
 
 ## Your agent builds its own integrations
 
-Foliome ships primitives and a skill (`/learn-institution`) that builds integrations with any institution. The agent visually explores the bank's website, identifies the login flow, MFA pattern, and transaction download path, then writes a deterministic Playwright config. Anonymized templates in `readers/institutions/templates/` cover the most common combinations — the agent checks these first, then verifies against the live site.
+Foliome ships browser automation primitives for building institution integrations. The agent visually explores the bank's website, identifies the login flow, MFA pattern, and transaction download path, then writes a deterministic Playwright config. Anonymized templates in `readers/institutions/templates/` cover the most common combinations — the agent checks these first, then verifies against the live site.
 
 The system handles the full spectrum of bank website complexity:
 
@@ -80,12 +79,7 @@ git clone <repo-url> && cd foliome
 
 ### Add your first bank
 
-```bash
-claude                     # start Claude Code in this directory
-/getting-started           # guided first-bank setup (or /learn-institution for direct control)
-```
-
-The `/getting-started` skill walks you through the entire flow: credentials, bank exploration, first sync, MFA, balance extraction, and import. Takes about 30-45 minutes for the first bank.
+Use the [institution pattern guide](readers/institutions/templates/GUIDE.md) to configure the bank integration.
 
 ### Run
 
@@ -100,30 +94,15 @@ node readers/sync-all.js --bank <name>
 node readers/sync-all.js --balances
 ```
 
-Or use the `/sync` skill from Claude Code — it handles background execution, MFA polling, and progress reporting automatically.
-
 ### Telegram interface (optional)
 
 Requires Bun and the Claude Code Telegram plugin. See [docs/telegram-setup.md](docs/telegram-setup.md) for full setup.
 
 ```bash
-claude --channels plugin:telegram@claude-plugins-official --dangerously-skip-permissions
+ENABLE_CLAUDEAI_MCP_SERVERS=false claude --channels plugin:telegram@claude-plugins-official --dangerously-skip-permissions
 ```
 
 A Telegram Mini App dashboard is also available — a responsive React SPA with tabs for net worth overview, statements (monthly and financial, viewable and downloadable as issued), transaction analysis, budgets, portfolio holdings, subscriptions, and an agent knowledge base wiki. The Brief tab is the landing page — a personalized daily financial narrative powered by agent memory and live data. Responsive layout adapts from mobile (Telegram WebView) to full-page (desktop browser). The server validates requests via Telegram's HMAC-SHA256 initData, issues session tokens for API calls, and auto-detects the correct bot token. It can also run behind an authenticating reverse proxy (portal mode), which then handles auth instead of Telegram. See [docs/telegram-setup.md](docs/telegram-setup.md#dashboard-mini-app-optional) for setup.
-
-## What your agent can do with your data
-
-Once the data layer is synced, a library of skills in `.claude/skills/` provides financial intelligence. All skills work from both desktop (terminal) and mobile (Telegram).
-
-- **Infrastructure** — `/sync` runs all institutions in parallel with MFA handling. `/learn-institution` builds new integrations interactively. `/getting-started` walks new users through their first bank.
-- **Scheduling** — `/foliome-loop` manages recurring tasks (e.g., daily non-MFA sync, weekly morning brief) with cron scheduling, failure tracking, and auto-suspend.
-- **Awareness** — `/morning-brief` generates a daily financial summary. `/spending-alerts` monitors for large charges and low balances. `/payment-reminders` tracks credit card due dates.
-- **Query** — `/brief-me` answers on-demand questions about spending, portfolio, and trends with optional CSV export.
-- **Statements** — a monthly statement of activity, like a bank statement for the whole household: a net-worth bridge that ties to the dollar, spending by category against a typical month and your budgets, recurring charges, cards, every account's opening and closing balance, and every posted transaction by account. Issued statements are frozen; later corrections show up in the next one. Any period can be generated on demand with `/statement` ("statement for Q3"); issue a month on request, or schedule it monthly with `/foliome-loop`. See the [sample](docs/statements-sample.pdf).
-- **Planning (optional)** — `/financial-statement` builds a printable personal financial statement: what you own and owe, monthly cash flow, goals with the monthly action each needs, today's path vs. the plan, and retirement odds. It interviews only for what the data can't show, and reviews progress quarterly. It's an add-on: nothing else in Foliome depends on it, and its one extra dependency (`xlsx`) is optional.
-- **Dashboard** — `/custom-view` builds new dashboard tabs from natural language requests.
-- **Management** — `/category-override` reclassifies transactions via natural language. `/reflect` maintains the agent's knowledge wiki.
 
 ## Transaction classification
 
@@ -140,7 +119,7 @@ Tags sit alongside categories: user-curated labels (a trip, a renovation, a reim
 
 Historical period-end closing balances for "vs. Last Period" comparison. The dashboard shows `current_balance - statement_closing_balance` per account — green if improving, red if worsening.
 
-Statement balances are extracted from whatever source each institution provides — PDF statements, HTML statement pages, dashboard text, CSV balance columns, or not available (investment/education accounts). The extraction method is discovered automatically during `/learn-institution` setup. No manual configuration needed. See the [pattern guide](readers/institutions/templates/GUIDE.md) for details on each extraction method.
+Statement balances are extracted from whatever source each institution provides — PDF statements, HTML statement pages, dashboard text, CSV balance columns, or not available (investment/education accounts). See the [pattern guide](readers/institutions/templates/GUIDE.md) for details on each extraction method.
 
 ## Security model
 
@@ -162,7 +141,6 @@ Foliome does not use Claude's Computer Use (screenshot-per-action). It uses a hy
 ## Project structure
 
 ```
-.claude/skills/                 Agent skills, one folder each (see list above)
 readers/                        Browser automation primitives
   browser-reader.js             Config-driven login/extraction engine
   run.js                        CLI entry point
@@ -174,7 +152,7 @@ readers/                        Browser automation primitives
   account-matcher.js            Account matching by last-4 + aliases
   sanitize-text.js              Prompt injection defense (hidden element stripping + boundary markers)
   explore-interactive.js        Interactive visual explorer (step-by-step with annotated screenshots)
-  institutions/                 Per-bank Playwright configs (created by /learn-institution)
+  institutions/                 Per-bank Playwright configs
     templates/                  Anonymized pattern templates covering common login/MFA/download combos
       GUIDE.md                  Pattern lookup tables, obstacle cheat sheet, component index
   tasks/

@@ -30,7 +30,7 @@ This writes the token to `~/.claude/channels/telegram/.env`.
 
 Start Claude Code with the channel:
 ```bash
-claude --channels plugin:telegram@claude-plugins-official
+ENABLE_CLAUDEAI_MCP_SERVERS=false claude --channels plugin:telegram@claude-plugins-official
 ```
 
 DM your bot on Telegram — it replies with a 6-character code. In the Claude Code session:
@@ -52,7 +52,7 @@ This prevents strangers from interacting with the bot.
 
 ```bash
 cd /path/to/foliome
-claude --channels plugin:telegram@claude-plugins-official --dangerously-skip-permissions
+ENABLE_CLAUDEAI_MCP_SERVERS=false claude --channels plugin:telegram@claude-plugins-official --dangerously-skip-permissions
 ```
 
 Flags:
@@ -69,23 +69,9 @@ Flags:
 - Send charts/images back to Telegram
 - Serve the dashboard Mini App (7 tabs + wiki browser)
 
-## Startup hook and supervisor (optional)
+## Supervisor loop (optional)
 
-For an always-on agent, two pieces keep sessions continuous:
-
-- **SessionStart hook.** Add this to `.claude/settings.json` so every session runs `scripts/agent-startup.sh`, which starts the dashboard server, injects `data/agent-handoff.md`, and lists schedules to register:
-
-  ```json
-  {
-    "hooks": {
-      "SessionStart": [
-        { "hooks": [{ "type": "command", "command": "bash \"$CLAUDE_PROJECT_DIR/scripts/agent-startup.sh\"" }] }
-      ]
-    }
-  }
-  ```
-
-- **Supervisor loop.** `scripts/telegram-agent.sh` launches Claude Code with the Telegram channel and relaunches it whenever the session exits, so a crash or a deliberate restart costs a few seconds, not a dead bot. Run it under your init system (systemd, launchd, or a login item).
+`scripts/telegram-agent.sh` launches Claude Code with the Telegram channel and relaunches it whenever the session exits, so a crash or a deliberate restart costs a few seconds, not a dead bot. Run it under your init system (systemd, launchd, or a login item).
 
 ## Important Notes
 

@@ -259,4 +259,4 @@ The `.gitignore` ensures sensitive files never enter version control:
 - `*-tokens.json` — API token storage files
 - `data/` — all financial data (sync output, database, chrome profiles, downloads)
 - `config/` — all config files (populated from `config-templates/` on setup, contains personal data after customization)
-- `.claude/settings.local.json` — local permission rules with personal IDs
+- `settings.local.json` — local permission settings that may contain personal IDs
