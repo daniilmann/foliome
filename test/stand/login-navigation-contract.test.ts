@@ -234,6 +234,311 @@ test(
   },
 );
 
+test(
+  'distinguishes scripted navigation after form cancellation from a standalone link',
+  { timeout: 360_000 },
+  async (t) => {
+    const cases = [
+      ['cancel then script', 'script', 'no-candidate', 'login-cancel'],
+      ['standalone link', 'link', 'no-candidate', undefined],
+      ['navigation binding first', 'form', 'matched', 'login-navigation'],
+      ['CDP form observation first', 'form', 'matched', 'cdp-form'],
+      ['form observation missing', 'unknown', 'incomplete-observation', undefined],
+      ['different form destination', 'form', 'request-mismatch', undefined],
+      ['transfer becomes stale', 'form', 'stale', undefined],
+      ['commit without request observation', 'link', 'incomplete-observation', undefined],
+    ] as const;
+    for (const [mode, cause, match, registration] of cases)
+      await t.test(mode, { timeout: 40_000 }, async (t) => {
+        const browser = watchLoginDelivery();
+        const outcomes: unknown[] = [];
+        const bindingFirst = mode === 'navigation binding first';
+        const cdpFirst = mode === 'CDP form observation first';
+        const missing = mode === 'form observation missing';
+        const orderOnly = mode === 'commit without request observation';
+        const mismatch = mode === 'different form destination';
+        const stale = mode === 'transfer becomes stale';
+        const cancellation = mode === 'cancel then script';
+        const link = mode === 'standalone link' || orderOnly;
+        const destination = source + (mismatch ? '/different' : '/account');
+        const isDestination = (url: string) => url.split('?')[0] === destination;
+        let releaseForm: (() => void) | undefined;
+        let bindingArrived = false;
+        let bindingBeforeForm: boolean | undefined;
+        const chromeNavigationReasons: string[] = [];
+        let suppressedForm = false;
+        let suppressedRequest = false;
+        let attached = false;
+        let saved: Awaited<ReturnType<typeof loginDiagnostics>> = [];
+        await workerStand(
+          t,
+          {
+            confirmation: (result) => outcomes.push(result),
+            document(cdp) {
+              if (attached) return;
+              attached = true;
+              const observe = cdp.on.bind(cdp);
+              browser.document(cdp);
+              observe('Page.frameRequestedNavigation', ({ reason, url }) => {
+                if (isDestination(url)) chromeNavigationReasons.push(reason);
+              });
+              if (bindingFirst || cancellation)
+                observe('Runtime.bindingCalled', ({ name, payload }) => {
+                  if (name !== '__foliomeLoginObservation') return;
+                  const expected = cancellation ? 'login-cancel' : 'login-navigation';
+                  if (JSON.parse(payload).type !== expected) return;
+                  bindingArrived = true;
+                  queueMicrotask(() => releaseForm?.());
+                });
+              const on = cdp.on.bind(cdp);
+              cdp.on = ((event: string, listener: (event: never) => void) => {
+                if (event === 'Page.frameRequestedNavigation')
+                  return on(event, (value) => {
+                    if (!isDestination(value.url)) return listener(value as never);
+                    if (cancellation && value.reason === 'scriptInitiated' && !bindingArrived) {
+                      releaseForm = () => listener(value as never);
+                      return;
+                    }
+                    if (value.reason !== 'formSubmissionGet') return listener(value as never);
+                    if (missing) {
+                      suppressedForm = true;
+                      return;
+                    }
+                    const deliver = () => {
+                      bindingBeforeForm = browser.bindings.some(
+                        ({ type, delivery }) =>
+                          type === 'login-navigation' && delivery !== undefined,
+                      );
+                      listener(value as never);
+                      if (cdpFirst) browser.release();
+                    };
+                    if (bindingFirst && !bindingArrived) releaseForm = deliver;
+                    else deliver();
+                  });
+                if (orderOnly && event === 'Network.requestWillBeSent')
+                  return on(event, (value) => {
+                    if (value.type !== 'Document' || !isDestination(value.request.url))
+                      return listener(value as never);
+                    suppressedRequest = true;
+                  });
+                return Reflect.apply(on, cdp, [event, listener]);
+              }) as typeof cdp.on;
+            },
+            response({ url }) {
+              if (url === `${source}/overview`) {
+                const script = cancellation
+                  ? 'event.preventDefault(); setTimeout(() => location.assign("/account"), 0);'
+                  : mismatch
+                    ? 'event.currentTarget.action = "/different";'
+                    : '';
+                return {
+                  status: 200,
+                  html: `<form method="get" action="/account">
+                    <label>Password <input type="password" required></label><button>Continue</button>
+                  </form><a href="/account">Open account</a>
+                  ${script ? `<script>document.querySelector('form').addEventListener('submit', event => { ${script} });</script>` : ''}`,
+                };
+              }
+              if (isDestination(url))
+                return {
+                  status: 200,
+                  html: '<h1>Account information</h1><a href="/next">Next document</a>',
+                };
+              if (url === `${source}/next`)
+                return { status: 200, html: '<h1>Account summary</h1>' };
+            },
+          },
+          async (fixture) => {
+            await fixture.debug();
+            await fixture.open();
+            const page = fixture.sourcePage();
+            const client = await fixture.connect();
+            try {
+              await fixture.input();
+              await until(
+                async () =>
+                  (await loginDiagnostics(fixture.paths.data)).some(
+                    ({ reason }) => reason === 'manual-accepted',
+                  ),
+                'trusted input produces the accepted manual mark',
+              );
+              const held =
+                missing || cdpFirst
+                  ? browser.hold({ binding: (type) => type === 'login-navigation' })
+                  : undefined;
+              if (link) await page.getByRole('link', { name: 'Open account', exact: true }).click();
+              else {
+                const button = page.getByRole('button', { name: 'Continue', exact: true });
+                const area = await button.boundingBox();
+                assert.ok(area, 'BLOCKED: form submit button is visible');
+                await page.mouse.click(area.x + area.width / 2, area.y + area.height / 2);
+              }
+              await page.getByRole('heading', { name: 'Account information' }).waitFor();
+              if (cancellation || link)
+                assert.deepEqual(
+                  chromeNavigationReasons,
+                  [cancellation ? 'scriptInitiated' : 'anchorClick'],
+                  'BLOCKED: Chrome distinguished the scripted navigation and the link',
+                );
+              if (missing) {
+                assert.ok(held);
+                await bounded(held, 'native handoff observation withheld');
+                assert.ok(suppressedForm, 'BLOCKED: CDP form notification withheld');
+              }
+              if (orderOnly) assert.ok(suppressedRequest, 'BLOCKED: Document request withheld');
+              if (bindingFirst || cdpFirst) {
+                assert.equal(bindingBeforeForm, bindingFirst, 'BLOCKED: native delivery order');
+                assert.ok(
+                  browser.bindings.some(
+                    ({ type, delivery }) => type === 'login-navigation' && delivery !== undefined,
+                  ),
+                  'BLOCKED: native handoff delivered',
+                );
+              }
+              const commit = browser.commits.find(({ url }) => isDestination(url));
+              assert.ok(commit, 'BLOCKED: destination committed');
+              const request = browser.requests.find(
+                ({ loader, type, url }) =>
+                  loader === commit.loader && type === 'Document' && isDestination(url),
+              );
+              assert.ok(
+                request?.method === 'GET' && request.order < commit.order,
+                'BLOCKED: actual Document GET precedes its commit',
+              );
+              if (stale) {
+                await until(
+                  async () =>
+                    (await loginDiagnostics(fixture.paths.data)).some(
+                      ({ reason }) => reason === 'transfer-applied',
+                    ),
+                  'native transfer before changing documents',
+                );
+                await page.getByRole('link', { name: 'Next document', exact: true }).click();
+                await page.getByRole('heading', { name: 'Account summary' }).waitFor();
+              }
+              refused(await client.call('snapshot'), 'session-unavailable');
+              assert.equal(fixture.launches.length, 0);
+              await fixture.confirm();
+              if (match === 'matched') {
+                assert.deepEqual(outcomes, ['confirmed'], 'BLOCKED: ordinary native GET succeeds');
+                await until(() => fixture.launches.length === 1, 'one worker after confirmation');
+                content(await client.call('current_task'), 'accepted preparation task');
+              } else {
+                assert.deepEqual(outcomes, ['manual-not-current'], 'BLOCKED: ordinary refusal');
+                await fixture.ownerPage
+                  .getByText('Завершите вход в окне источника и продолжите.')
+                  .waitFor();
+                refused(await client.call('snapshot'), 'session-unavailable');
+                assert.equal(fixture.launches.length, 0);
+              }
+              await fixture.close();
+              saved = await loginDiagnostics(fixture.paths.data);
+            } finally {
+              browser.release();
+            }
+          },
+        );
+
+        const ordered = findInOrder(saved, [
+          { reason: 'manual-accepted' },
+          { reason: 'document-commit' },
+          { reason: 'confirmation-result' },
+        ]);
+        const [manual, commit, result] = ordered.map((row) => {
+          const record = saved.find((candidate) => candidate === row);
+          assert.ok(record, 'BLOCKED: ordered diagnostic has its saved envelope');
+          return record;
+        });
+        assert.notEqual(commit.document, manual.document, 'BLOCKED: saved destination commit');
+        assert.equal(result.sessionId, manual.sessionId);
+        assert.equal(commit.sessionId, manual.sessionId);
+        const requests = saved.filter(
+          ({ reason, sequence }) =>
+            reason === 'document-request' &&
+            sequence > manual.sequence &&
+            sequence < commit.sequence,
+        );
+        assert.equal(requests.length, orderOnly ? 0 : 1, 'BLOCKED: saved request delivery');
+        const [request] = requests;
+        if (request) assert.equal(request.sessionId, commit.sessionId);
+        const attempts = saved.filter(({ reason }) => reason === 'native-get');
+        if (registration) {
+          assert.equal(attempts.length, 1, 'BLOCKED: one first registration for this native GET');
+          const [attempt] = attempts;
+          assert.equal(attempt.document, manual.document);
+          assert.equal(attempt.sessionId, manual.sessionId);
+          assert.ok(
+            attempt.attempt && Number.isSafeInteger(attempt.attempt) && attempt.attempt > 0,
+          );
+        }
+        if (cancellation)
+          findInOrder(saved, [
+            { reason: 'native-get' },
+            { reason: 'attempt-reset', decision: 'form-cancelled' },
+            { reason: 'document-request' },
+          ]);
+        const matchRow = stale ? findInOrder(saved, [{ reason: 'transfer-cleared' }])[0] : commit;
+        t.diagnostic('checkpoint=ordinary-navigation-outcome-and-saved-trace');
+
+        const project = (row: object | undefined, field: string): unknown =>
+          (row as Readonly<Record<string, unknown>> | undefined)?.[field];
+        if (registration) {
+          const [attempt] = attempts;
+          assert.deepEqual(
+            [
+              project(manual, 'manualSource'),
+              project(attempt, 'nativeGetRegistration'),
+              project(request, 'requestClass'),
+            ],
+            ['input', registration, 'document-get'],
+            'RED: saved first registration independent of manual source and request class',
+          );
+          for (const later of saved.filter(
+            (row) => row.attempt === attempt.attempt && row.sequence > attempt.sequence,
+          )) {
+            const repeated = project(later, 'nativeGetRegistration');
+            if (repeated !== undefined) assert.equal(repeated, registration);
+          }
+        }
+        if (missing) {
+          if (attempts.length === 0)
+            assert.ok(
+              saved.every((row) => project(row, 'nativeGetRegistration') === undefined),
+              'RED: without a native GET attempt the trace does not infer a registration',
+            );
+          for (const attempt of attempts)
+            assert.equal(
+              project(attempt, 'nativeGetRegistration'),
+              'unknown',
+              'RED: without a distinguishing observation the registration is unknown',
+            );
+        }
+        if (orderOnly) {
+          assert.deepEqual(
+            [project(commit, 'requestRef'), project(commit, 'matchResult')],
+            ['unknown', match],
+            'RED: order does not link a commit',
+          );
+        } else {
+          assert.deepEqual(
+            [
+              project(request, 'navigationCause'),
+              project(request, 'requestClass'),
+              project(matchRow, 'matchResult'),
+            ],
+            [cause, 'document-get', match],
+            'RED: navigation cause, actual request and matching outcome appear in the saved trace',
+          );
+          const reference = project(request, 'requestRef');
+          assert.ok(
+            typeof reference === 'number' && Number.isSafeInteger(reference) && reference > 0,
+          );
+          assert.equal(project(commit, 'requestRef'), reference);
+        }
+      });
+  },
+);
+
 type NativeCase =
   | 'GET'
   | 'POST'

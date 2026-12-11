@@ -2,7 +2,12 @@ const assert: typeof import('node:assert/strict') = require('node:assert/strict'
 const { EventEmitter }: typeof import('node:events') = require('node:events');
 const { test }: typeof import('node:test') = require('node:test');
 const { createContext, runInContext }: typeof import('node:vm') = require('node:vm');
-const { mkdtemp, rm }: typeof import('node:fs/promises') = require('node:fs/promises');
+const {
+  mkdtemp,
+  readFile,
+  readdir,
+  rm,
+}: typeof import('node:fs/promises') = require('node:fs/promises');
 const { tmpdir }: typeof import('node:os') = require('node:os');
 const { join }: typeof import('node:path') = require('node:path');
 
@@ -243,6 +248,7 @@ function sourceBrowser(
           composedPath: () => path,
           ...init,
         });
+        if (init.stoppedBeforeObserver) return dispatched;
         for (const listener of captureListeners.get(type) ?? []) listener(dispatched);
         if (init.stoppedInCapture) dispatched.cancelBubble = true;
         time += 4;
@@ -752,7 +758,11 @@ for (const invalid of [
 
 type CreateKernel = typeof import('../../../core/main.ts').createInstalledKernel;
 
-async function installedBrowser(t: import('node:test').TestContext, createKernel: CreateKernel) {
+async function installedBrowser(
+  t: import('node:test').TestContext,
+  createKernel: CreateKernel,
+  debug = false,
+) {
   const browser = sourceBrowser();
   const ownerFrame = {};
   let ownerRoute: Parameters<OwnerContext['route']>[1];
@@ -864,7 +874,11 @@ async function installedBrowser(t: import('node:test').TestContext, createKernel
       await rm(directory, { recursive: true, force: true });
     }
   });
-  await (await kernel).openSource();
+  const opened = await kernel;
+  if (debug) {
+    assert.ok(await ownerRequest('POST', '/diagnostics/log-level', 'level=debug'));
+  }
+  await opened.openSource();
   return {
     ...browser,
     get source() {
@@ -885,6 +899,18 @@ async function installedBrowser(t: import('node:test').TestContext, createKernel
       return body.toString();
     },
     post: (body: string) => ownerRequest('POST', confirmationPath, body),
+    async savedLoginDiagnostics() {
+      await opened.close();
+      const logs = join(directory, 'logs');
+      const rows: Record<string, unknown>[] = [];
+      for (const file of (await readdir(logs)).filter((name) => name.endsWith('.jsonl')).sort()) {
+        for (const line of (await readFile(join(logs, file), 'utf8')).trim().split('\n')) {
+          const row = JSON.parse(line) as Record<string, unknown>;
+          if (row.operation === 'login-diagnostic') rows.push(row);
+        }
+      }
+      return rows;
+    },
   };
 }
 
@@ -910,6 +936,202 @@ function beginFormReturn(
 }
 
 const nextTurn = () => new Promise<void>((resolve) => setImmediate(resolve));
+
+test('distinguishes first manual evidence, expiry and cancellation by observed cause', async (t) => {
+  const system: typeof import('../../../core/adapters/system/darwin.ts') = require('../../../core/adapters/system/darwin.ts');
+  t.mock.method(system, 'openSystemSocket', async () => ({ ok: true, async close() {} }));
+  const {
+    createInstalledKernel,
+  }: typeof import('../../../core/main.ts') = require('../../../core/main.ts');
+  const {
+    navigationDeadlineMs,
+  }: typeof import('../../../core/adapters/browser/collect-dom.ts') = require('../../../core/adapters/browser/collect-dom.ts');
+
+  async function confirmAndRead(
+    browser: Awaited<ReturnType<typeof installedBrowser>>,
+    body: string,
+    result: 'ok' | 'pending',
+  ) {
+    const page = await browser.post(body);
+    assert.ok(page);
+    if (result === 'ok') assert.doesNotMatch(page, /Вход завершён, продолжить/);
+    else assert.match(page, /Завершите вход в окне источника/);
+    await nextTurn();
+    assert.equal(browser.workerStarts(), result === 'ok' ? 1 : 0);
+
+    const rows = await browser.savedLoginDiagnostics();
+    assert.equal(rows[0]?.reason, 'begin');
+    assert.equal(rows.at(-1)?.reason, 'confirmation-result');
+    assert.equal(rows.at(-1)?.result, result);
+    return rows;
+  }
+
+  for (const source of ['input', 'click', 'enter'] as const) {
+    await t.test(`first manual evidence: ${source}`, async (t) => {
+      const browser = await installedBrowser(t, createInstalledKernel, true);
+      const body = await browser.confirmationBody();
+      const newGeneration = source === 'enter';
+      if (newGeneration) browser.commit(sourceUrl, 'second-login-document', [browser.password]);
+      const { dispatch, form } = browser.source;
+      dispatch('input', browser.password, { isTrusted: false });
+      if (source === 'input') dispatch('input', browser.password);
+      else if (source === 'click') dispatch('click', new Button(form));
+      else dispatch('keydown', browser.password, { key: 'Enter' });
+      beginFormReturn(browser);
+      browser.commit(returnUrl, 'returned');
+
+      const rows = await confirmAndRead(browser, body, 'ok');
+      const readyRows = rows.filter(({ reason }) => reason === 'observer-ready');
+      const ready = readyRows[newGeneration ? 1 : 0];
+      assert.ok(ready);
+      if (newGeneration) {
+        assert.ok(readyRows[0]);
+        assert.notEqual(ready.document, readyRows[0].document);
+      }
+      assert.deepEqual(
+        rows
+          .filter(({ reason }) => reason === 'manual-accepted')
+          .map(({ manualSource, document, context, scope }) => ({
+            manualSource,
+            document,
+            context,
+            scope,
+          })),
+        [{ manualSource: source, document: ready.document, context: ready.context, scope: 'main' }],
+        'the persisted accepted row keeps the first source and its observing generation',
+      );
+    });
+  }
+
+  await t.test('suppressed input leaves the manual source unknown', async (t) => {
+    const browser = await installedBrowser(t, createInstalledKernel, true);
+    const body = await browser.confirmationBody();
+    browser.source.dispatch('input', browser.password, { stoppedBeforeObserver: true });
+
+    const rows = await confirmAndRead(browser, body, 'pending');
+    const ready = rows.find(({ reason }) => reason === 'observer-ready');
+    assert.ok(ready);
+    assert.deepEqual(
+      rows
+        .filter(
+          ({ reason }) =>
+            typeof reason === 'string' &&
+            [
+              'manual-input',
+              'manual-click',
+              'manual-enter',
+              'manual-accepted',
+              'manual-missing',
+            ].includes(reason),
+        )
+        .map(({ reason, document, manualSource }) => ({ reason, document, manualSource })),
+      [{ reason: 'manual-missing', document: ready.document, manualSource: 'unknown' }],
+      'a ready observer records missing evidence without inferring an undelivered gesture',
+    );
+  });
+
+  for (const scenario of [
+    {
+      branch: 'observer expiry',
+      reason: 'attempt-expired',
+      decision: 'before-commit',
+      expirySource: 'observer',
+    },
+    {
+      branch: 'kernel expiry',
+      reason: 'attempt-expired',
+      decision: 'after-commit',
+      expirySource: 'kernel',
+    },
+    {
+      branch: 'prevented submission',
+      reason: 'attempt-reset',
+      decision: 'form-cancelled',
+      cancelCause: 'submit-prevented',
+    },
+    {
+      branch: 'replacement form',
+      reason: 'attempt-reset',
+      decision: 'form-cancelled',
+      cancelCause: 'form-replaced',
+    },
+    {
+      branch: 'document replacement',
+      reason: 'attempt-reset',
+      decision: 'document-replaced',
+      cancelCause: 'document-or-context-reset',
+    },
+    {
+      branch: 'abort without a cause',
+      reason: 'attempt-reset',
+      decision: 'form-cancelled',
+      cancelCause: 'unknown',
+    },
+  ] as const) {
+    const { branch, ...expected } = scenario;
+    await t.test(branch, async (t) => {
+      const browser = await installedBrowser(t, createInstalledKernel, true);
+      const body = await browser.confirmationBody();
+      const { dispatch, form, navigate, expireTask } = browser.source;
+      const button = new Button(form);
+      dispatch('click', button);
+      dispatch('submit', form, {
+        submitter: button,
+        preventedByPage: branch === 'prevented submission',
+      });
+      browser.requested();
+
+      switch (branch) {
+        case 'observer expiry':
+          expireTask();
+          break;
+        case 'kernel expiry':
+          t.mock.timers.enable({ apis: ['setTimeout'] });
+          try {
+            // Commit the matching request without a navigation binding so the kernel owns expiry.
+            browser.start(submitUrl, 'returned');
+            browser.request(submitUrl, 'POST', 'returned');
+            browser.commit(submitUrl, 'returned');
+            t.mock.timers.tick(navigationDeadlineMs);
+          } finally {
+            t.mock.timers.reset();
+          }
+          break;
+        case 'prevented submission':
+          navigate(button);
+          break;
+        case 'replacement form':
+          dispatch('submit', new Form([new Input('password')], form.ownerDocument));
+          break;
+        case 'document replacement':
+          browser.commit(returnUrl, 'replacement');
+          break;
+        case 'abort without a cause':
+          navigate(button).abort();
+          break;
+      }
+
+      const rows = await confirmAndRead(browser, body, 'pending');
+      const candidate = rows.find(({ reason }) => reason === 'native-post');
+      assert.ok(candidate);
+      const terminals = rows.filter(
+        ({ reason, attempt }) =>
+          attempt === candidate.attempt &&
+          (reason === 'attempt-expired' ||
+            reason === 'attempt-reset' ||
+            reason === 'attempt-refused' ||
+            reason === 'transfer-applied'),
+      );
+      assert.deepEqual(
+        terminals.map((row) =>
+          Object.fromEntries(Object.keys(expected).map((field) => [field, row[field]])),
+        ),
+        [expected],
+        'the saved terminal row identifies the observed cause for the same attempt',
+      );
+    });
+  }
+});
 
 test('подтверждение владельца привязано к согласованному переходу и актуальному документу', async (t) => {
   const system: typeof import('../../../core/adapters/system/darwin.ts') = require('../../../core/adapters/system/darwin.ts');
