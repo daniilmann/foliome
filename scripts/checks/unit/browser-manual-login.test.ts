@@ -649,7 +649,7 @@ test('traces observer readiness and one manual evidence outcome per context and 
         browser.releaseInitialCheckpoint();
         check('affected initial checkpoint rejected', [
           row('manual-input'),
-          row('manual-accepted'),
+          { ...row('manual-accepted'), manualSource: 'input' },
           row('observer-unavailable'),
         ]);
         continue;
@@ -679,7 +679,9 @@ test('traces observer readiness and one manual evidence outcome per context and 
         'login-pending',
       );
       assert.deepEqual(pending, ['active-login-and-manual-not-current']);
-      check('ready without manual evidence', [{ reason: 'manual-missing', document: 1 }]);
+      check('ready without manual evidence', [
+        { reason: 'manual-missing', document: 1, manualSource: 'unknown' },
+      ]);
 
       dispatch('change', browser.password);
       assert.equal(manual(), false);
@@ -692,7 +694,10 @@ test('traces observer readiness and one manual evidence outcome per context and 
       };
       gesture();
       assert.equal(manual(), true);
-      check('first eligible gesture', [row(`manual-${kind}`), row('manual-accepted')]);
+      check('first eligible gesture', [
+        row(`manual-${kind}`),
+        { ...row('manual-accepted'), manualSource: kind },
+      ]);
       gesture();
       gesture();
       assert.equal(manual(), true);

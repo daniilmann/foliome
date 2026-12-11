@@ -46,6 +46,7 @@ type Collector = Awaited<ReturnType<typeof prepareDomCollector>>;
 type ConfirmationResult =
   'confirmed' | 'login-pending' | 'refused' | import('./browser/collect-dom.ts').LoginPendingReason;
 type DiagnosticDecision = NonNullable<LoginDiagnostic['decision']>;
+type AttemptDiagnosticDetails = Pick<LoginDiagnostic, 'cancelCause' | 'expirySource'>;
 type AttemptDiagnostic = {
   attempt: number;
   document: number;
@@ -623,6 +624,7 @@ async function createInstalled(options: Options) {
               activeLogin: 'unavailable',
               directCurrent: 'unavailable',
               transferCurrent: 'unavailable',
+              manualObservation: 'incomplete',
               decision: unavailableInputs ?? decision,
             });
           reportOpenAttempts?.();
@@ -807,6 +809,7 @@ async function createInstalled(options: Options) {
             reason: LoginDiagnostic['reason'],
             decision?: DiagnosticDecision,
             destination = false,
+            details?: AttemptDiagnosticDetails,
           ) => {
             const reference = attempt.diagnostic;
             if (!reference) return;
@@ -817,6 +820,7 @@ async function createInstalled(options: Options) {
                 attempt: reference.attempt,
                 document,
                 ...(decision && { decision }),
+                ...details,
               });
           };
           const candidate = (
@@ -855,12 +859,23 @@ async function createInstalled(options: Options) {
             attempt: Navigation | undefined,
             reason: 'attempt-reset' | 'attempt-refused' | 'attempt-expired' | 'transfer-applied',
             decision?: DiagnosticDecision,
+            details?: AttemptDiagnosticDetails,
           ) => {
             if (!attempt?.diagnostic || attempt.diagnostic.terminal) return;
             attempt.diagnostic.terminal = true;
-            attemptEvent(attempt, reason, decision, reason === 'transfer-applied');
+            if (reason === 'attempt-reset') {
+              const cancelCause =
+                details?.cancelCause ??
+                (decision === 'source-context-replaced' || decision === 'target-context-replaced'
+                  ? 'document-or-context-reset'
+                  : 'unknown');
+              attemptEvent(attempt, reason, decision, false, { cancelCause });
+            } else attemptEvent(attempt, reason, decision, reason === 'transfer-applied', details);
           };
-          const expireAttempt = (attempt: Navigation) =>
+          const expireAttempt = (
+            attempt: Navigation,
+            expirySource: NonNullable<LoginDiagnostic['expirySource']> = 'kernel',
+          ) =>
             endAttempt(
               attempt,
               'attempt-expired',
@@ -869,6 +884,7 @@ async function createInstalled(options: Options) {
                 : attempt.committed
                   ? 'after-commit'
                   : 'before-commit',
+              { expirySource },
             );
           closeLoginDiagnostic = () => {
             endAttempt(navigation, 'attempt-reset', 'session-closed');
@@ -961,10 +977,13 @@ async function createInstalled(options: Options) {
             if (attempt.transferred) localCollector.finishLoginNavigation(undefined);
             settleObservation(attempt, false);
           };
-          const discardNavigation = (decision: DiagnosticDecision = 'document-replaced') => {
+          const discardNavigation = (
+            decision: DiagnosticDecision = 'document-replaced',
+            details?: AttemptDiagnosticDetails,
+          ) => {
             clearDeadline();
             if (navigation) {
-              endAttempt(navigation, 'attempt-reset', decision);
+              endAttempt(navigation, 'attempt-reset', decision, details);
               rejectEvidence(navigation);
             }
             navigation = undefined;
@@ -1246,8 +1265,11 @@ async function createInstalled(options: Options) {
                 candidate(attempt, evidence.method === 'GET' ? 'native-get' : 'native-post');
                 if (evidence.cause === 'form-mismatch')
                   endAttempt(attempt, 'attempt-refused', evidence.cause);
-                else if (evidence.cause === 'deadline') expireAttempt(attempt);
-                else endAttempt(attempt, 'attempt-reset', 'form-cancelled');
+                else if (evidence.cause === 'deadline') expireAttempt(attempt, 'observer');
+                else
+                  endAttempt(attempt, 'attempt-reset', 'form-cancelled', {
+                    cancelCause: evidence.cancelCause,
+                  });
               };
               if (nextForm && matchingSubmission(nextForm)) {
                 cancelled(nextForm);
@@ -1498,13 +1520,14 @@ async function createInstalled(options: Options) {
           });
           navigationCdp.on('Page.documentOpened', ({ frame }) => {
             if (frame.id !== frameId || !sourceCurrent()) return;
-            endAttempt(nextForm, 'attempt-reset', 'document-replaced');
+            const details: AttemptDiagnosticDetails = { cancelCause: 'document-or-context-reset' };
+            endAttempt(nextForm, 'attempt-reset', 'document-replaced', details);
             nextForm = undefined;
             clearExchange();
             if (sourceNavigationPending() && navigation) {
-              endAttempt(navigation, 'attempt-reset', 'document-replaced');
+              endAttempt(navigation, 'attempt-reset', 'document-replaced', details);
               rejectEvidence(navigation);
-            } else discardNavigation();
+            } else discardNavigation('document-replaced', details);
           });
           navigationCdp.on('Page.frameNavigated', ({ frame }) => {
             if (frame.id !== frameId || frame.parentId || !sourceCurrent()) return;
@@ -1514,9 +1537,13 @@ async function createInstalled(options: Options) {
               diagnose({ ...pendingCommit, ...(reference && { attempt: reference.attempt }) });
               pendingCommit = undefined;
             }
+            const details: AttemptDiagnosticDetails | undefined =
+              frame.loaderId !== currentLoader
+                ? { cancelCause: 'document-or-context-reset' }
+                : undefined;
             currentLoader = frame.loaderId;
             clearExchange();
-            endAttempt(nextForm, 'attempt-reset', 'document-replaced');
+            endAttempt(nextForm, 'attempt-reset', 'document-replaced', details);
             nextForm = undefined;
             localCollector.finishLoginNavigation(undefined);
             const attempt = navigation;
@@ -1527,7 +1554,7 @@ async function createInstalled(options: Options) {
               return;
             }
             if (attempt.loaderId !== frame.loaderId || attempt.deadline === undefined) {
-              discardNavigation();
+              discardNavigation('document-replaced', details);
               return;
             }
             if (performance.now() >= attempt.deadline) {
@@ -1542,7 +1569,7 @@ async function createInstalled(options: Options) {
               else reconcile(attempt);
               if (attempt.matching && (attempt.confirmed || mayTransfer(attempt))) return;
             }
-            discardNavigation();
+            discardNavigation('document-replaced', details);
           });
           const trackedExchange = (id: string) => {
             if (navigation?.exchange?.id === id) return navigation.exchange;
