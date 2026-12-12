@@ -1654,189 +1654,267 @@ test(
   },
 );
 
+const frozenConfirmationCases = [
+  {
+    name: 'active login',
+    reason: 'active-login',
+    flags: ['yes', 'yes', 'no'],
+    text: 'В окне источника ещё видна форма входа',
+  },
+  {
+    name: 'no current manual mark',
+    reason: 'manual-not-current',
+    flags: ['no', 'no', 'no'],
+    text: 'Foliome не связал ручной ввод с открытым документом',
+  },
+  {
+    name: 'active login and no mark',
+    reason: 'active-login-and-manual-not-current',
+    flags: ['yes', 'no', 'no'],
+    text: 'В окне источника ещё видна форма входа',
+  },
+  {
+    name: 'navigation pending',
+    reason: 'waiting-navigation',
+    flags: ['unavailable', 'unavailable', 'unavailable'],
+    text: 'Страница источника ещё загружается',
+  },
+  {
+    name: 'agreed login page',
+    reason: 'waiting-login-origin',
+    flags: ['unavailable', 'unavailable', 'unavailable'],
+    text: 'Вход открыт на странице авторизации',
+  },
+  { name: 'current direct mark', reason: 'confirmed', flags: ['no', 'yes', 'no'] },
+  { name: 'current transferred mark', reason: 'confirmed', flags: ['no', 'no', 'yes'] },
+  {
+    name: 'manual delivery after cut',
+    reason: 'manual-not-current',
+    flags: ['no', 'no', 'no'],
+    text: 'Foliome не связал ручной ввод с открытым документом',
+  },
+] as const;
+
+async function runConfirmation(
+  t: import('node:test').TestContext,
+  scenario: { name: string; reason: string; text?: string },
+  debug: boolean,
+) {
+  const account = `${source}/account`;
+  const late = scenario.name === 'manual delivery after cut';
+  const other = scenario.name === 'other preparation';
+  const stale = scenario.name === 'stale transfer';
+  const get = scenario.name === 'native GET';
+  const post = scenario.name === 'current transferred mark' || stale;
+  const cancel = scenario.name === 'cancelled submit';
+  const timer = scenario.name === 'timer without a form';
+  const redirect = scenario.name === 'redirect without evidence';
+  const browser = watchLoginDelivery();
+  const outcomes: unknown[] = [];
+  let saved: Awaited<ReturnType<typeof loginDiagnostics>> = [];
+  let previous: Awaited<ReturnType<typeof traces>> = [];
+  let visible = '';
+  let afterCut = false;
+  let previousClosed = false;
+  let manualCount = 0;
+  await workerStand(
+    t,
+    {
+      confirmation: (result) => outcomes.push(result),
+      document(cdp) {
+        browser.document(cdp);
+        if (!late) return;
+        const send = cdp.send.bind(cdp);
+        cdp.send = ((method: string, params?: { expression?: string }) => {
+          if (
+            !afterCut &&
+            method === 'Runtime.evaluate' &&
+            params?.expression?.includes('.loginActive(')
+          ) {
+            const manual = browser.bindings.find(({ type }) => type === 'manual');
+            assert.ok(
+              manual && manual.delivery === undefined,
+              'BLOCKED: first trusted manual notification is still held at the frozen check',
+            );
+            browser.release();
+            assert.ok(
+              manual.delivery !== undefined,
+              'BLOCKED: late manual notification reached the collector during verification',
+            );
+            afterCut = true;
+          }
+          return Reflect.apply(send, cdp, [method, params]);
+        }) as CDPSession['send'];
+      },
+      response({ url, method }) {
+        if (scenario.name === 'navigation pending' && url === `${source}/next`)
+          return { stall: true };
+        if (scenario.name === 'no current manual mark' && url === `${source}/next`)
+          return { status: 200, html: '<h1>Account dashboard</h1>' };
+        if (scenario.name === 'agreed login page') {
+          if (url === `${source}/overview`)
+            return { status: 302, location: `${loginOrigin}/login` };
+          if (url === `${loginOrigin}/login`) return { status: 200, html: loginForm };
+        }
+        if (url === `${source}/overview`) {
+          if (redirect) return { status: 302, location: account };
+          if (other && previousClosed) return { status: 200, html: '<h1>Account dashboard</h1>' };
+          if (timer)
+            return {
+              status: 200,
+              html: '<h1>Account dashboard</h1><p role="status">Waiting</p><script>setTimeout(() => {document.querySelector("p").textContent = "Timer completed"}, 0)</script>',
+            };
+          if (get)
+            return {
+              status: 200,
+              html: '<form action="/account" method="get"><label>Password <input type="password" required></label><button>Continue</button></form>',
+            };
+          if (cancel)
+            return {
+              status: 200,
+              html: `${loginForm}<p role="status"></p><script>document.querySelector("form").addEventListener("submit", event => {event.preventDefault(); document.querySelector("p").textContent = "Submission cancelled"});</script>`,
+            };
+          if (post) return { status: 200, html: loginForm };
+        }
+        if (post && url === `${source}/finish` && method === 'POST')
+          return { status: 303, location: account };
+        if (url.split('?')[0] === account)
+          return {
+            status: 200,
+            html: stale
+              ? '<h1>Account dashboard</h1><a href="/next">Next page</a>'
+              : '<h1>Account dashboard</h1>',
+          };
+        if (stale && url === `${source}/next`)
+          return { status: 200, html: '<h1>Account summary</h1>' };
+      },
+    },
+    async (fixture) => {
+      if (debug) await fixture.debug();
+      await fixture.open();
+      if (other) {
+        await fixture.finishInput();
+        await until(
+          () =>
+            browser.bindings.some(
+              ({ type, delivery }) => type === 'manual' && delivery !== undefined,
+            ),
+          'the previous preparation receives trusted input',
+        );
+        const firstPage = fixture.sourcePage();
+        await fixture.revoke();
+        assert.equal(firstPage.isClosed(), true);
+        previousClosed = true;
+        await fixture.open();
+      }
+      const page = fixture.sourcePage();
+      const client = await fixture.connect();
+      try {
+        if (scenario.name === 'current direct mark' || late) {
+          const held = late ? browser.hold({ binding: (type) => type === 'manual' }) : undefined;
+          await fixture.finishInput();
+          if (held) await bounded(held, 'genuine first manual notification is held');
+        } else if (scenario.name !== 'active login and no mark' && !other && !timer && !redirect) {
+          await fixture.input();
+        }
+        if (scenario.name === 'no current manual mark' || scenario.name === 'navigation pending') {
+          await page.getByRole('link', { name: 'Next page' }).click({ noWaitAfter: true });
+          await until(
+            () =>
+              fixture.requests.some(({ url, accepted }) => url === `${source}/next` && accepted),
+            'next navigation reached Chrome',
+          );
+          if (scenario.name === 'no current manual mark')
+            await page.getByRole('heading', { name: 'Account dashboard' }).waitFor();
+        }
+        if (scenario.name === 'agreed login page') assert.ok(page.url() === `${loginOrigin}/login`);
+        if (post || get) {
+          await page.getByRole('button', { name: 'Continue', exact: true }).click();
+          await page.getByRole('heading', { name: 'Account dashboard' }).waitFor();
+          assert.ok(
+            browser.requests.some(
+              ({ url, redirect, method }) =>
+                method === 'GET' &&
+                (post ? url === account && redirect === 303 : url.split('?')[0] === account),
+            ),
+            'BLOCKED: trusted form return occurred',
+          );
+        }
+        if (stale) {
+          await until(() => {
+            const commit = browser.commits.find(({ url }) => url === account);
+            return (
+              commit !== undefined &&
+              browser.bindings.some(
+                ({ type, delivery }) =>
+                  type === 'initial-checkpoint' && (delivery ?? 0) > commit.order,
+              )
+            );
+          }, 'the transfer target observer is ready');
+          await page.getByRole('link', { name: 'Next page', exact: true }).click();
+          await page.getByRole('heading', { name: 'Account summary' }).waitFor();
+        }
+        if (cancel) {
+          await page.getByRole('button', { name: 'Continue', exact: true }).click();
+          await page
+            .getByRole('status')
+            .getByText('Submission cancelled', { exact: true })
+            .waitFor();
+          assert.ok(fixture.requests.every(({ url }) => url !== `${source}/finish`));
+        }
+        if (timer) {
+          await page.getByRole('status').getByText('Timer completed', { exact: true }).waitFor();
+          assert.equal(await page.locator('form').count(), 0);
+        }
+        if (other || redirect)
+          await page.getByRole('heading', { name: 'Account dashboard' }).waitFor();
+        refused(await client.call('snapshot'), 'session-unavailable');
+        assert.equal(fixture.launches.length, 0);
+        await fixture.confirm();
+        assert.deepEqual(outcomes, [scenario.reason]);
+        if (scenario.reason === 'confirmed') {
+          await until(
+            () => fixture.launches.length === 1,
+            'exactly one worker runs after the ordinary confirmation',
+          );
+          content(await client.call('current_task'), 'current task after confirmation');
+          assert.equal(
+            await fixture.ownerPage.getByRole('button', { name: confirmLabel }).count(),
+            0,
+          );
+        } else {
+          await visiblePending(fixture.ownerPage);
+          refused(await client.call('current_task'), 'session-unavailable');
+          refused(await client.call('snapshot'), 'session-unavailable');
+          assert.equal(fixture.launches.length, 0);
+          assert.deepEqual(savedSnapshots(fixture.paths.database), []);
+        }
+        visible = await fixture.ownerPage.locator('body').innerText();
+        if (scenario.text !== undefined) assert.ok(visible.includes(scenario.text));
+        if (late) {
+          assert.equal(afterCut, true, 'BLOCKED: late manual was delivered after the cut');
+          manualCount = browser.bindings.filter(({ type }) => type === 'manual').length;
+        }
+        t.diagnostic('checkpoint=ordinary-confirmation-window-and-admission');
+        await fixture.close();
+        saved = await loginDiagnostics(fixture.paths.data);
+        previous = await traces(fixture.paths.data);
+      } finally {
+        browser.release();
+      }
+    },
+  );
+  return { saved, previous, visible, manualCount };
+}
+
 test(
   'traces the frozen confirmation inputs and preserves every ordinary login outcome',
   matrix,
   async (t) => {
-    const account = `${source}/account`;
-    const cases = [
-      {
-        name: 'active login',
-        reason: 'active-login',
-        flags: ['yes', 'yes', 'no'],
-        text: 'В окне источника ещё видна форма входа',
-      },
-      {
-        name: 'no current manual mark',
-        reason: 'manual-not-current',
-        flags: ['no', 'no', 'no'],
-        text: 'Foliome не связал ручной ввод с открытым документом',
-      },
-      {
-        name: 'active login and no mark',
-        reason: 'active-login-and-manual-not-current',
-        flags: ['yes', 'no', 'no'],
-        text: 'В окне источника ещё видна форма входа',
-      },
-      {
-        name: 'navigation pending',
-        reason: 'waiting-navigation',
-        flags: ['unavailable', 'unavailable', 'unavailable'],
-        text: 'Страница источника ещё загружается',
-      },
-      {
-        name: 'agreed login page',
-        reason: 'waiting-login-origin',
-        flags: ['unavailable', 'unavailable', 'unavailable'],
-        text: 'Вход открыт на странице авторизации',
-      },
-      { name: 'current direct mark', reason: 'confirmed', flags: ['no', 'yes', 'no'] },
-      { name: 'current transferred mark', reason: 'confirmed', flags: ['no', 'no', 'yes'] },
-      {
-        name: 'manual delivery after cut',
-        reason: 'manual-not-current',
-        flags: ['no', 'no', 'no'],
-        text: 'Foliome не связал ручной ввод с открытым документом',
-      },
-    ] as const;
-    for (const scenario of cases)
+    for (const scenario of frozenConfirmationCases)
       await t.test(scenario.name, timeout, async (t) => {
-        async function run(debug: boolean) {
-          const browser = watchLoginDelivery();
-          const outcomes: unknown[] = [];
-          let saved: Awaited<ReturnType<typeof loginDiagnostics>> = [];
-          let previous: Awaited<ReturnType<typeof traces>> = [];
-          let visible = '';
-          let afterCut = false;
-          await workerStand(
-            t,
-            {
-              confirmation: (result) => outcomes.push(result),
-              document(cdp) {
-                browser.document(cdp);
-                if (scenario.name !== 'manual delivery after cut') return;
-                const send = cdp.send.bind(cdp);
-                cdp.send = ((method: string, params?: { expression?: string }) => {
-                  if (
-                    method === 'Runtime.evaluate' &&
-                    params?.expression?.includes('.loginActive(')
-                  ) {
-                    const manual = browser.bindings.find(({ type }) => type === 'manual');
-                    assert.ok(
-                      manual && manual.delivery === undefined,
-                      'BLOCKED: first trusted manual notification is still held at the frozen check',
-                    );
-                    browser.release();
-                    assert.ok(
-                      manual.delivery !== undefined,
-                      'BLOCKED: late manual notification reached the collector during verification',
-                    );
-                    afterCut = true;
-                  }
-                  return Reflect.apply(send, cdp, [method, params]);
-                }) as CDPSession['send'];
-              },
-              response({ url, method }) {
-                if (scenario.name === 'navigation pending' && url === `${source}/next`)
-                  return { stall: true };
-                if (scenario.name === 'no current manual mark' && url === `${source}/next`)
-                  return { status: 200, html: '<h1>Account dashboard</h1>' };
-                if (scenario.name === 'agreed login page') {
-                  if (url === `${source}/overview`)
-                    return { status: 302, location: `${loginOrigin}/login` };
-                  if (url === `${loginOrigin}/login`) return { status: 200, html: loginForm };
-                }
-                if (scenario.name === 'current transferred mark') {
-                  if (url === `${source}/overview`) return { status: 200, html: loginForm };
-                  if (url === `${source}/finish` && method === 'POST')
-                    return { status: 303, location: account };
-                  if (url === account) return { status: 200, html: '<h1>Account dashboard</h1>' };
-                }
-              },
-            },
-            async (fixture) => {
-              if (debug) await fixture.debug();
-              await fixture.open();
-              const page = fixture.sourcePage();
-              const client = await fixture.connect();
-              try {
-                if (
-                  scenario.name === 'current direct mark' ||
-                  scenario.name === 'manual delivery after cut'
-                ) {
-                  const held =
-                    scenario.name === 'manual delivery after cut'
-                      ? browser.hold({ binding: (type) => type === 'manual' })
-                      : undefined;
-                  await fixture.finishInput();
-                  if (held) await bounded(held, 'genuine first manual notification is held');
-                } else if (scenario.name !== 'active login and no mark') await fixture.input();
-                if (
-                  scenario.name === 'no current manual mark' ||
-                  scenario.name === 'navigation pending'
-                ) {
-                  await page.getByRole('link', { name: 'Next page' }).click({ noWaitAfter: true });
-                  await until(
-                    () =>
-                      fixture.requests.some(
-                        ({ url, accepted }) => url === `${source}/next` && accepted,
-                      ),
-                    'next navigation reached Chrome',
-                  );
-                  if (scenario.name === 'no current manual mark')
-                    await page.getByRole('heading', { name: 'Account dashboard' }).waitFor();
-                }
-                if (scenario.name === 'agreed login page')
-                  assert.ok(page.url() === `${loginOrigin}/login`);
-                if (scenario.name === 'current transferred mark') {
-                  await page.getByRole('button', { name: 'Continue', exact: true }).click();
-                  await page.getByRole('heading', { name: 'Account dashboard' }).waitFor();
-                  assert.ok(
-                    browser.requests.some(
-                      ({ url, redirect }) => url === account && redirect === 303,
-                    ),
-                    'BLOCKED: trusted form return occurred',
-                  );
-                }
-                refused(await client.call('snapshot'), 'session-unavailable');
-                assert.equal(fixture.launches.length, 0);
-                await fixture.confirm();
-                assert.deepEqual(outcomes, [scenario.reason]);
-                if (scenario.reason === 'confirmed') {
-                  await until(
-                    () => fixture.launches.length === 1,
-                    'exactly one worker runs after the ordinary confirmation',
-                  );
-                  content(await client.call('current_task'), 'current task after confirmation');
-                  assert.equal(
-                    await fixture.ownerPage.getByRole('button', { name: confirmLabel }).count(),
-                    0,
-                  );
-                } else {
-                  await visiblePending(fixture.ownerPage);
-                  refused(await client.call('current_task'), 'session-unavailable');
-                  refused(await client.call('snapshot'), 'session-unavailable');
-                  assert.equal(fixture.launches.length, 0);
-                  assert.deepEqual(savedSnapshots(fixture.paths.database), []);
-                }
-                visible = await fixture.ownerPage.locator('body').innerText();
-                if ('text' in scenario) assert.ok(visible.includes(scenario.text));
-                if (scenario.name === 'manual delivery after cut')
-                  assert.equal(afterCut, true, 'BLOCKED: late manual was delivered after the cut');
-                t.diagnostic('checkpoint=ordinary-confirmation-window-and-admission');
-                await fixture.close();
-                saved = await loginDiagnostics(fixture.paths.data);
-                previous = await traces(fixture.paths.data);
-              } finally {
-                browser.release();
-              }
-            },
-          );
-          return { saved, previous, visible };
-        }
-
-        const full = await run(true);
-        const off = await run(false);
+        const full = await runConfirmation(t, scenario, true);
+        const off = await runConfirmation(t, scenario, false);
         assert.equal(full.visible, off.visible, 'Debug preserves the owner window');
         assert.deepEqual(off.saved, []);
         const result = scenario.reason === 'confirmed' ? 'ok' : 'pending';
@@ -1892,6 +1970,136 @@ test(
             { reason: 'manual-after-slice', document: slice.document },
           ]);
           assert.ok(slice.sequence < late.sequence && late.sequence < flags.sequence);
+        }
+      });
+  },
+);
+
+test(
+  'preserves confirmation outcomes across fresh Chrome preparations',
+  { timeout: 1_100_000 },
+  async (t) => {
+    const cases = [
+      ...frozenConfirmationCases.map((scenario) => ({
+        ...scenario,
+        manualObservation:
+          scenario.name === 'navigation pending'
+            ? 'incomplete'
+            : scenario.name === 'manual delivery after cut'
+              ? 'missing'
+              : undefined,
+      })),
+      { name: 'native GET', reason: 'confirmed', flags: ['no', 'no', 'yes'] },
+      { name: 'cancelled submit', reason: 'active-login', flags: ['yes', 'yes', 'no'] },
+      { name: 'stale transfer', reason: 'manual-not-current', flags: ['no', 'no', 'no'] },
+      {
+        name: 'other preparation',
+        reason: 'manual-not-current',
+        flags: ['no', 'no', 'no'],
+        manualObservation: 'missing',
+      },
+      {
+        name: 'timer without a form',
+        reason: 'manual-not-current',
+        flags: ['no', 'no', 'no'],
+        manualObservation: 'missing',
+      },
+      {
+        name: 'redirect without evidence',
+        reason: 'manual-not-current',
+        flags: ['no', 'no', 'no'],
+        manualObservation: 'missing',
+      },
+    ] as const;
+    for (const scenario of cases)
+      await t.test(scenario.name, { timeout: 75_000 }, async (t) => {
+        const late = scenario.name === 'manual delivery after cut';
+        const other = scenario.name === 'other preparation';
+        const stale = scenario.name === 'stale transfer';
+        const full = await runConfirmation(t, scenario, true);
+        const fresh = await runConfirmation(t, scenario, true);
+        const off = await runConfirmation(t, scenario, false);
+        assert.equal(full.visible, fresh.visible, 'fresh Chrome preserves the owner window');
+        assert.equal(full.visible, off.visible, 'Debug preserves the owner window');
+        assert.deepEqual(off.saved, []);
+        if (late)
+          assert.deepEqual([full.manualCount, fresh.manualCount, off.manualCount], [1, 1, 1]);
+        const result = scenario.reason === 'confirmed' ? 'ok' : 'pending';
+        const observations: unknown[] = [];
+        for (const evidence of [full, fresh]) {
+          const begin = evidence.saved.findLast(({ reason }) => reason === 'begin');
+          assert.ok(begin, 'saved preparation begins');
+          const current = evidence.saved.filter(({ sessionId }) => sessionId === begin.sessionId);
+          const results = current.filter(({ reason }) => reason === 'confirmation-result');
+          assert.equal(results.length, 1, 'one saved result for the preparation');
+          if (other) {
+            assert.ok(
+              evidence.saved.some(
+                ({ reason, sessionId }) =>
+                  sessionId !== begin.sessionId && reason === 'manual-accepted',
+              ),
+            );
+            assert.ok(current.every(({ reason }) => reason !== 'manual-accepted'));
+          }
+          // Validate existing local references with the legacy projection.
+          const chain = verifySavedLoginTrace(
+            current.slice(0, results[0].sequence).map((row) => {
+              const projection = { ...row } as typeof row & { manualObservation?: unknown };
+              if (row.reason === 'confirmation-inputs') {
+                observations.push(projection.manualObservation);
+                delete projection.manualObservation;
+              }
+              return projection;
+            }),
+            evidence.previous,
+          );
+          if (stale)
+            findInOrder(chain, [{ reason: 'transfer-applied' }, { reason: 'transfer-cleared' }]);
+          const [activeLogin, directCurrent, transferCurrent] = scenario.flags;
+          const [slice, flags, decision] = findInOrder(chain, [
+            {
+              reason:
+                activeLogin === 'unavailable' ? 'confirmation-unavailable' : 'confirmation-slice',
+            },
+            {
+              reason: 'confirmation-inputs',
+              activeLogin,
+              directCurrent,
+              transferCurrent,
+              ...(activeLogin === 'unavailable' && { decision: scenario.reason }),
+            },
+            {
+              reason: 'confirmation-result',
+              result,
+              ...(result === 'pending' && { decision: scenario.reason }),
+            },
+          ]);
+          assert.equal(flags.document, slice.document);
+          assert.equal(decision.document, slice.document);
+          if ('manualObservation' in scenario && scenario.manualObservation === 'missing') {
+            findInOrder(chain, [
+              { reason: 'observer-ready', document: slice.document, scope: 'main' },
+              { reason: 'confirmation-slice', document: slice.document },
+              { reason: 'manual-missing', document: slice.document },
+            ]);
+            assert.ok(chain.every(({ reason }) => reason !== 'manual-accepted'));
+          }
+          const lateRows = chain.filter(({ reason }) => reason === 'manual-after-slice');
+          if (late) {
+            assert.equal(lateRows.length, 1);
+            assert.equal(lateRows[0].document, slice.document);
+            assert.ok(
+              slice.sequence < lateRows[0].sequence && lateRows[0].sequence < flags.sequence,
+            );
+          } else assert.equal(lateRows.length, 0);
+        }
+        if ('manualObservation' in scenario && scenario.manualObservation !== undefined) {
+          t.diagnostic('checkpoint=ordinary-confirmation-and-saved-slices-with-debug-on-and-off');
+          assert.deepEqual(
+            observations,
+            [scenario.manualObservation, scenario.manualObservation],
+            'RED: saved confirmation inputs distinguish missing manual evidence from incomplete observation',
+          );
         }
       });
   },

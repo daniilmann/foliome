@@ -133,7 +133,11 @@ export type LoginSubmission = LoginForm &
   (
     | { type: 'login-submit'; edited: boolean }
     | { type: 'login-navigation' | 'login-unconfirmed' }
-    | { type: 'login-cancel'; cause?: 'form-mismatch' | 'deadline' }
+    | {
+        type: 'login-cancel';
+        cause?: 'form-mismatch' | 'deadline';
+        cancelCause?: 'submit-prevented' | 'form-replaced';
+      }
     | {
         type: 'login-async-return';
         destination: string;
@@ -841,13 +845,15 @@ function observationScript(origin: string, loginOrigin?: string, diagnostic = fa
           event.timeStamp - submit.timeStamp >= ${navigationDeadline} ||
           !['push', 'replace'].includes(event.navigationType) ||
           event.signal.aborted) {
-        report({ type: 'login-cancel', url, method, number });
+        report({ type: 'login-cancel', url, method, number,
+          ...(${diagnostic} && sourceForm && sourceForm !== form && { cancelCause: 'form-replaced' }) });
         return;
       }
       const cancel = () => report({ type: 'login-cancel', url, method, number });
       if (submit.defaultPrevented) {
         if (candidate.dispatchEnd === undefined || event.userInitiated !== false || navigationSource) {
-          cancel();
+          report({ type: 'login-cancel', url, method, number,
+            ...(${diagnostic} && { cancelCause: 'submit-prevented' }) });
           return;
         }
         event.signal.addEventListener('abort', cancel, { once: true });
@@ -976,7 +982,9 @@ function observationScript(origin: string, loginOrigin?: string, diagnostic = fa
           }
           if (type === 'submit') {
             if (submission) report({ type: 'login-cancel', url: submission.url,
-              method: submission.method, number: submission.number });
+              method: submission.method, number: submission.number,
+              ...(${diagnostic} && target instanceof HTMLFormElement && target !== submission.form &&
+                { cancelCause: 'form-replaced' }) });
             submission = undefined;
             const gesture = action;
             action = undefined;
@@ -1856,11 +1864,12 @@ async function prepare(
     location: ContextDiagnostic | undefined,
     reason: LoginDiagnostic['reason'],
     once = false,
+    manualSource?: LoginDiagnostic['manualSource'],
   ) => {
     if (!location || (once && location.seen.has(reason))) return;
     if (once) location.seen.add(reason);
     const { document, context, scope } = location;
-    diagnostic({ reason, document, context, scope });
+    diagnostic({ reason, document, context, scope, ...(manualSource && { manualSource }) });
   };
   const contextLocation = (frameId: string): ContextDiagnostic | undefined => {
     if (!config.onLoginDiagnostic || observedDocument === 0) return;
@@ -2152,13 +2161,15 @@ async function prepare(
         if (data.type === 'manual' && location && location.document !== observedDocument) {
           contextRow(location, 'manual-stale-context', true);
         } else if (data.type === 'manual' && location) {
-          if (data.gesture === 'input' || data.gesture === 'click' || data.gesture === 'enter')
-            contextRow(location, `manual-${data.gesture}`, true);
+          const { gesture } = data;
+          const observed = gesture === 'input' || gesture === 'click' || gesture === 'enter';
+          if (observed) contextRow(location, `manual-${gesture}`, true);
           if (context.mainLoaderId === mainLoaderId) {
             if (confirmationSliced && !location.seen.has('manual-after-slice')) {
               location.seen.add('manual-after-slice');
               diagnostic({ reason: 'manual-after-slice', document: location.document });
-            } else if (!confirmationSliced) contextRow(location, 'manual-accepted', true);
+            } else if (!confirmationSliced)
+              contextRow(location, 'manual-accepted', true, observed ? gesture : 'unknown');
           }
         }
       } else if (submission) {
@@ -2220,9 +2231,16 @@ async function prepare(
         const evidence: LoginSubmission =
           type === 'login-submit'
             ? { ...form, type, edited: data.edited === true }
-            : type === 'login-cancel' &&
-                (data.cause === 'form-mismatch' || data.cause === 'deadline')
-              ? { ...form, type, cause: data.cause }
+            : type === 'login-cancel'
+              ? {
+                  ...form,
+                  type,
+                  ...((data.cause === 'form-mismatch' || data.cause === 'deadline') && {
+                    cause: data.cause,
+                  }),
+                  ...((data.cancelCause === 'submit-prevented' ||
+                    data.cancelCause === 'form-replaced') && { cancelCause: data.cancelCause }),
+                }
               : { ...form, type };
         if (evidence.type === 'login-navigation') handoff = evidence;
         else if (
@@ -2620,7 +2638,13 @@ async function prepare(
       emit('start');
       phaseStartedAt = performance.now();
       const sliceDocument = observedDocument;
+      const readyAtConfirmation = new Set<NamedContext>();
       if (finish && sliceDocument > 0) {
+        for (const context of contexts.values()) {
+          const location = context.diagnostic;
+          if (location?.document === sliceDocument && location.seen.has('observer-ready'))
+            readyAtConfirmation.add(context);
+        }
         confirmationSliced = true;
         diagnostic({ reason: 'confirmation-slice', document: sliceDocument });
       }
@@ -2813,13 +2837,24 @@ async function prepare(
             initial.frame.loaderId === transferredAtConfirmation;
           const manualHere = directCurrent || transferCurrent;
           if (sliceDocument > 0) {
-            if (!manualHere) diagnostic({ reason: 'manual-missing', document: sliceDocument });
+            if (!manualHere)
+              diagnostic({
+                reason: 'manual-missing',
+                document: sliceDocument,
+                manualSource: 'unknown',
+              });
+            const observersReady = [...visited.values()].every(({ context }) =>
+              readyAtConfirmation.has(context),
+            );
             diagnostic({
               reason: 'confirmation-inputs',
               document: sliceDocument,
               activeLogin: activeLogin ? 'yes' : 'no',
               directCurrent: directCurrent ? 'yes' : 'no',
               transferCurrent: transferCurrent ? 'yes' : 'no',
+              ...(!observersReady
+                ? { manualObservation: 'incomplete' }
+                : !manualHere && { manualObservation: 'missing' }),
             });
           }
           if (activeLogin || !manualHere) {

@@ -544,3 +544,267 @@ test('verifies saved login trace continuity and rejects incomplete or mixed reco
     });
   });
 });
+
+test('validates closed login diagnostics through installed consumers on new and previous records', async () => {
+  const {
+    rawMarker,
+  }: typeof import('./support/worker-preparation.ts') = require('./support/worker-preparation.ts');
+  type SavedDiagnostic = import('./support/login-diagnostics.ts').SavedDiagnostic;
+
+  const source = { document: 1 };
+  const target = { document: 2 };
+  const context = { ...source, context: 1, scope: 'main' };
+  const attempt = { ...source, attempt: 1 };
+  const trace = <Row extends object>(row: Row, index: number) => ({
+    level: 'debug',
+    code: 'preparation-trace',
+    operation: 'login-diagnostic',
+    outcome: 'ok',
+    sequence: index + 1,
+    ...row,
+  });
+
+  for (const current of [false, true]) {
+    for (const success of [true, false]) {
+      const outcome = success ? 'ok' : 'pending';
+      const confirmation = {
+        level: 'debug',
+        code: 'preparation-trace',
+        operation: 'login-confirmation',
+        outcome,
+        ...(success ? {} : { reason: 'manual-not-current' }),
+      };
+      const chain = [
+        { reason: 'begin' },
+        { reason: 'observer-installed' },
+        { ...source, reason: 'document-commit', direct: 'none', transfer: 'none' },
+        { ...context, reason: 'observer-waiting' },
+        { ...context, reason: 'observer-ready' },
+        { ...context, reason: 'manual-accepted', ...(current ? { manualSource: 'enter' } : {}) },
+        {
+          ...attempt,
+          reason: 'native-get',
+          ...(current ? { nativeGetRegistration: success ? 'login-navigation' : 'unknown' } : {}),
+        },
+        {
+          ...attempt,
+          reason: 'navigation-requested',
+          ...(current ? { navigationCause: success ? 'form' : 'unknown' } : {}),
+        },
+        {
+          ...source,
+          reason: 'document-request',
+          ...(current ? { requestClass: 'document-get', requestRef: 1 } : { attempt: 1 }),
+        },
+        ...(current
+          ? [
+              {
+                ...source,
+                reason: 'document-redirect',
+                decision: 'http-3xx',
+                requestClass: 'document-get',
+                requestRef: 1,
+                ...(success ? { attempt: 1 } : {}),
+              },
+            ]
+          : []),
+        {
+          ...target,
+          reason: 'document-commit',
+          attempt: 1,
+          direct: 'stale',
+          transfer: 'none',
+          ...(current ? { requestRef: 1 } : {}),
+        },
+        {
+          ...target,
+          attempt: 1,
+          ...(success
+            ? { reason: 'transfer-applied' }
+            : { reason: 'attempt-refused', decision: 'form-mismatch' }),
+          ...(current ? { matchResult: success ? 'matched' : 'document-mismatch' } : {}),
+        },
+        { ...target, reason: 'confirmation-slice' },
+        {
+          ...target,
+          reason: 'confirmation-inputs',
+          activeLogin: 'no',
+          directCurrent: 'no',
+          transferCurrent: success ? 'yes' : 'no',
+        },
+        {
+          ...target,
+          reason: 'confirmation-result',
+          result: outcome,
+          ...(success ? {} : { decision: 'manual-not-current' }),
+        },
+      ].map(trace);
+
+      await withLog(async ({ log, directory, unavailable }) => {
+        log.beginSession('synthetic-record-envelope');
+        log.setLevel('debug');
+        log.write(confirmation);
+        for (const row of chain) {
+          assert.doesNotThrow(
+            () => log.write(row),
+            `${current ? 'new diagnostic' : 'previous fixture'} ${outcome}: journal must save ${row.reason}`,
+          );
+        }
+        if (current) {
+          const invalid = [
+            ...[
+              'url',
+              'urlHash',
+              'requestId',
+              'sessionId',
+              'dom',
+              'fieldName',
+              'value',
+              'cdpEvent',
+              'bankData',
+              'password',
+              'confirmationCode',
+              'sessionData',
+            ].map((field) => ({ ...chain[5], [field]: rawMarker })),
+            { ...chain[5], manualSource: rawMarker },
+            { ...chain[6], nativeGetRegistration: rawMarker },
+            { ...chain[7], navigationCause: rawMarker },
+            { ...chain[8], requestClass: rawMarker },
+            { ...chain[11], matchResult: rawMarker },
+            ...[0, -1, 0.5, Number.MAX_SAFE_INTEGER + 1].map((requestRef) => ({
+              ...chain[8],
+              requestRef,
+            })),
+          ];
+          for (const row of invalid)
+            assert.throws(() => log.write(row), { message: 'invalid technical log record' });
+        }
+        await log.drain();
+        const { rows, bytes } = await records(directory);
+        const saved = savedDiagnostics(rows);
+        const evidence = verifySavedLoginTrace(saved, rows);
+        assert.deepEqual(evidence, chain);
+        assert.ok(!bytes.includes(rawMarker));
+        assert.ok(!JSON.stringify(evidence).includes('synthetic-record-envelope'));
+        assert.ok(!JSON.stringify(evidence).includes('2026-01-02T03:04:05.000Z'));
+        const outcomeRows = (journal: readonly { operation?: string }[]) =>
+          journal.filter(({ operation }) => operation === 'login-confirmation');
+        const savedOutcome = {
+          ...confirmation,
+          at: '2026-01-02T03:04:05.000Z',
+          sessionId: 'synthetic-record-envelope',
+        };
+        assert.deepEqual(outcomeRows(rows), [savedOutcome]);
+
+        if (current) {
+          const resequence = (entries: SavedDiagnostic[]) =>
+            entries.map((row, index) => ({ ...row, sequence: index + 1 }));
+          const missing = saved.toSpliced(8, 1);
+          const ambiguous = saved.toSpliced(8, 0, saved[8]);
+          for (const broken of [missing, resequence(missing), resequence(ambiguous)]) {
+            assert.throws(
+              () => verifySavedLoginTrace(broken, rows),
+              /incomplete saved Debug login trace/,
+            );
+          }
+
+          if (success) {
+            const commitIndex = 10;
+            const commit = chain[commitIndex];
+            const nextCommit = { ...commit, document: 3 };
+            const nextDocument = chain
+              .slice(commitIndex + 1)
+              .map((row) => ({ ...row, document: 3 }));
+            for (const [session, entries, detail] of [
+              [
+                'synthetic-reused-request',
+                [...chain.slice(0, commitIndex + 1), nextCommit, ...nextDocument],
+                'request reference',
+              ],
+              [
+                'synthetic-mismatched-request',
+                chain.toSpliced(
+                  commitIndex,
+                  1,
+                  { ...chain[6], attempt: 2 },
+                  { ...commit, attempt: 2 },
+                  trace(
+                    {
+                      ...target,
+                      reason: 'attempt-reset',
+                      decision: 'document-replaced',
+                      attempt: 2,
+                    },
+                    0,
+                  ),
+                ),
+                'request attempt reference',
+              ],
+              [
+                'synthetic-interrupted-request',
+                [
+                  ...chain.slice(0, commitIndex),
+                  { ...chain[2], ...target },
+                  nextCommit,
+                  ...nextDocument,
+                ],
+                'request reference',
+              ],
+              [
+                'synthetic-stale-request-document',
+                chain.toSpliced(commitIndex + 1, 0, { ...chain[8], requestRef: 2 }),
+                'request document generation',
+              ],
+              [
+                'synthetic-stale-redirect-document',
+                chain.toSpliced(
+                  commitIndex + 1,
+                  0,
+                  { ...chain[8], ...target, requestRef: 2 },
+                  { ...chain[9], requestRef: 2 },
+                ),
+                'request document generation',
+              ],
+            ] as const) {
+              log.endSession();
+              log.beginSession(session);
+              log.write(confirmation);
+              for (const [index, row] of entries.entries())
+                log.write({ ...row, sequence: index + 1 });
+              await log.drain();
+              const written = (await records(directory)).rows.filter(
+                ({ sessionId }: { sessionId: string }) => sessionId === session,
+              );
+              assert.throws(() => verifySavedLoginTrace(savedDiagnostics(written), written), {
+                message: `incomplete saved Debug login trace: ${detail}`,
+              });
+              assert.deepEqual(outcomeRows(written), [{ ...savedOutcome, sessionId: session }]);
+            }
+          }
+
+          log.endSession();
+          log.beginSession('synthetic-disk-loss');
+          log.write(confirmation);
+          for (const row of chain.slice(0, -1)) log.write(row);
+          await log.drain();
+          const blocker = join(directory, 'synthetic-blocker');
+          await writeFile(blocker, '');
+          log.write(chain.at(-1));
+          await log.drain();
+          assert.deepEqual(unavailable, ['log-unavailable']);
+          await rm(blocker);
+
+          const written = (await records(directory)).rows.filter(
+            ({ sessionId }: { sessionId: string }) => sessionId === 'synthetic-disk-loss',
+          );
+          assert.throws(() => verifySavedLoginTrace(savedDiagnostics(written), written), {
+            message: 'incomplete saved Debug login trace: confirmation result',
+          });
+          assert.deepEqual(outcomeRows(written), [
+            { ...savedOutcome, sessionId: 'synthetic-disk-loss' },
+          ]);
+        }
+      });
+    }
+  }
+});

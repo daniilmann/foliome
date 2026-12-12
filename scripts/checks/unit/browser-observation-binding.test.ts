@@ -760,7 +760,7 @@ test('traces document generations and the exact causes of lost login evidence', 
           const inChild = reason === 'frame-detached';
           report(inChild ? childId : mainId, 'manual');
           check('accepted manual evidence', [
-            { reason: 'manual-accepted', ...(inChild ? child : main) },
+            { reason: 'manual-accepted', ...(inChild ? child : main), manualSource: 'unknown' },
           ]);
         } else {
           // This is the existing collector port used once navigation has matched.
@@ -851,7 +851,9 @@ test('traces document generations and the exact causes of lost login evidence', 
           check('replacement checkpoint', [{ reason: readiness, ...replacement }], otherReadiness);
           report(nextId, 'manual');
           assert.equal(marked(), true);
-          check('manual evidence in replacement', [{ reason: 'manual-accepted', ...replacement }]);
+          check('manual evidence in replacement', [
+            { reason: 'manual-accepted', ...replacement, manualSource: 'unknown' },
+          ]);
         }
         if (reason === 'observer-resumed' || reason === 'observer-restored') {
           report(mainId, 'initial-checkpoint');

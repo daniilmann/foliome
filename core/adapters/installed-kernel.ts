@@ -46,10 +46,18 @@ type Collector = Awaited<ReturnType<typeof prepareDomCollector>>;
 type ConfirmationResult =
   'confirmed' | 'login-pending' | 'refused' | import('./browser/collect-dom.ts').LoginPendingReason;
 type DiagnosticDecision = NonNullable<LoginDiagnostic['decision']>;
+type AttemptDiagnosticDetails = Pick<
+  LoginDiagnostic,
+  'cancelCause' | 'expirySource' | 'navigationCause' | 'requestClass' | 'matchResult'
+>;
+type MatchResult = NonNullable<LoginDiagnostic['matchResult']>;
+type NavigationCause = NonNullable<LoginDiagnostic['navigationCause']>;
+type NativeGetRegistration = NonNullable<LoginDiagnostic['nativeGetRegistration']>;
 type AttemptDiagnostic = {
   attempt: number;
   document: number;
   kind: 'native-get' | 'native-post' | 'async-candidate';
+  nativeGetRegistration?: NativeGetRegistration;
   terminal?: true;
   waiting?: 'form-evidence-missing' | 'target-context-waiting' | 'exchange-part-missing';
 };
@@ -623,6 +631,7 @@ async function createInstalled(options: Options) {
               activeLogin: 'unavailable',
               directCurrent: 'unavailable',
               transferCurrent: 'unavailable',
+              manualObservation: 'incomplete',
               decision: unavailableInputs ?? decision,
             });
           reportOpenAttempts?.();
@@ -764,6 +773,8 @@ async function createInstalled(options: Options) {
             returnRequest?: { url: string; afterResponse: boolean };
             startedUrl?: string;
             documentRequestedAt?: number;
+            requestRef?: number;
+            matchFailure?: MatchResult;
             submission?: FormRequest;
             submissionNumber?: number;
             committed: boolean;
@@ -787,19 +798,44 @@ async function createInstalled(options: Options) {
           >();
           let refusedRequestId: string | undefined;
           let attemptNumber = 0;
+          let requestNumber = 0;
           let pendingCommit: LoginDiagnostic | undefined;
           let navigationListenersReady = false;
+          const attemptFields = (reason: LoginDiagnostic['reason'], attempt?: Navigation) => {
+            const reference = attempt?.diagnostic;
+            if (!reference) return {};
+            switch (reason) {
+              case 'native-get':
+              case 'navigation-requested':
+              case 'navigation-start':
+              case 'document-request':
+              case 'document-redirect':
+              case 'document-commit':
+              case 'transfer-applied':
+              case 'attempt-refused':
+              case 'attempt-expired':
+              case 'attempt-reset':
+                if (reference.kind === 'native-get')
+                  return {
+                    attempt: reference.attempt,
+                    nativeGetRegistration: reference.nativeGetRegistration ?? 'unknown',
+                  };
+            }
+            return { attempt: reference.attempt };
+          };
           const navigationEvent = (
             reason: LoginDiagnostic['reason'],
             attempt?: Navigation,
             decision?: DiagnosticDecision,
+            details?: AttemptDiagnosticDetails & Pick<LoginDiagnostic, 'requestRef'>,
           ) => {
             if (diagnosticDocument !== undefined)
               diagnose({
                 reason,
                 document: diagnosticDocument,
-                ...(attempt?.diagnostic && { attempt: attempt.diagnostic.attempt }),
+                ...attemptFields(reason, attempt),
                 ...(decision && { decision }),
+                ...details,
               });
           };
           const attemptEvent = (
@@ -807,6 +843,7 @@ async function createInstalled(options: Options) {
             reason: LoginDiagnostic['reason'],
             decision?: DiagnosticDecision,
             destination = false,
+            details?: AttemptDiagnosticDetails,
           ) => {
             const reference = attempt.diagnostic;
             if (!reference) return;
@@ -814,14 +851,20 @@ async function createInstalled(options: Options) {
             if (document !== undefined)
               diagnose({
                 reason,
-                attempt: reference.attempt,
+                ...attemptFields(reason, attempt),
                 document,
                 ...(decision && { decision }),
+                ...details,
               });
           };
           const candidate = (
             attempt: Navigation,
-            reason: 'native-get' | 'native-post' | 'async-candidate',
+            ...[reason, registration]:
+              | [
+                  reason: 'native-get' | 'native-post',
+                  registration: Exclude<NativeGetRegistration, 'unknown'>,
+                ]
+              | [reason: 'async-candidate']
           ) => {
             if (
               attempt.diagnostic ||
@@ -834,6 +877,7 @@ async function createInstalled(options: Options) {
               attempt: ++attemptNumber,
               document: diagnosticDocument,
               kind: reason,
+              ...(reason === 'native-get' && { nativeGetRegistration: registration }),
             };
             attemptEvent(attempt, reason);
           };
@@ -855,12 +899,31 @@ async function createInstalled(options: Options) {
             attempt: Navigation | undefined,
             reason: 'attempt-reset' | 'attempt-refused' | 'attempt-expired' | 'transfer-applied',
             decision?: DiagnosticDecision,
+            details?: AttemptDiagnosticDetails,
           ) => {
             if (!attempt?.diagnostic || attempt.diagnostic.terminal) return;
             attempt.diagnostic.terminal = true;
-            attemptEvent(attempt, reason, decision, reason === 'transfer-applied');
+            if (reason === 'attempt-reset') {
+              const cancelCause =
+                details?.cancelCause ??
+                (decision === 'source-context-replaced' || decision === 'target-context-replaced'
+                  ? 'document-or-context-reset'
+                  : 'unknown');
+              attemptEvent(attempt, reason, decision, false, { cancelCause });
+            } else if (reason === 'transfer-applied')
+              attemptEvent(attempt, reason, decision, true, { matchResult: 'matched' });
+            else if (reason === 'attempt-refused')
+              attemptEvent(attempt, reason, decision, false, {
+                matchResult:
+                  details?.matchResult ?? attempt.matchFailure ?? 'incomplete-observation',
+              });
+            else attemptEvent(attempt, reason, decision, false, details);
           };
-          const expireAttempt = (attempt: Navigation) =>
+          const expireAttempt = (
+            attempt: Navigation,
+            expirySource: NonNullable<LoginDiagnostic['expirySource']> = 'kernel',
+          ) => {
+            attempt.matchFailure ??= 'stale';
             endAttempt(
               attempt,
               'attempt-expired',
@@ -869,7 +932,9 @@ async function createInstalled(options: Options) {
                 : attempt.committed
                   ? 'after-commit'
                   : 'before-commit',
+              { expirySource },
             );
+          };
           closeLoginDiagnostic = () => {
             endAttempt(navigation, 'attempt-reset', 'session-closed');
             endAttempt(nextForm, 'attempt-reset', 'session-closed');
@@ -919,6 +984,8 @@ async function createInstalled(options: Options) {
             onLoginDiagnostic: (event) => {
               if (event.reason === 'document-commit' && navigationListenersReady)
                 pendingCommit = event;
+              else if (event.reason === 'transfer-cleared' && event.transfer === 'lost')
+                diagnose({ ...event, matchResult: 'stale' });
               else diagnose(event);
             },
             onLoginSubmission: (evidence) => observeSubmission(evidence),
@@ -955,16 +1022,21 @@ async function createInstalled(options: Options) {
           const rejectEvidence = (
             attempt: Navigation,
             decision: DiagnosticDecision = 'form-mismatch',
+            matchFailure?: MatchResult,
           ) => {
+            attempt.matchFailure ??= matchFailure;
             endAttempt(attempt, 'attempt-refused', decision);
             attempt.matching = false;
             if (attempt.transferred) localCollector.finishLoginNavigation(undefined);
             settleObservation(attempt, false);
           };
-          const discardNavigation = (decision: DiagnosticDecision = 'document-replaced') => {
+          const discardNavigation = (
+            decision: DiagnosticDecision = 'document-replaced',
+            details?: AttemptDiagnosticDetails,
+          ) => {
             clearDeadline();
             if (navigation) {
-              endAttempt(navigation, 'attempt-reset', decision);
+              endAttempt(navigation, 'attempt-reset', decision, details);
               rejectEvidence(navigation);
             }
             navigation = undefined;
@@ -1064,6 +1136,11 @@ async function createInstalled(options: Options) {
             form: FormRequest | undefined,
             request: Navigation['firstRequest'],
           ) => !!form && form.url === request?.url && form.method === request.method;
+          const classifyDocumentRequest = (method: string): LoginDiagnostic['requestClass'] => {
+            if (method === 'GET') return 'document-get';
+            if (method === 'POST') return 'document-post';
+            return typeof method === 'string' && method.length > 0 ? 'other' : 'unknown';
+          };
           const asyncCandidate = (attempt: Navigation) =>
             !!attempt.exchange &&
             !attempt.exchange.failed &&
@@ -1155,9 +1232,15 @@ async function createInstalled(options: Options) {
                 (attempt.startedUrl !== undefined && attempt.startedUrl !== returnRequest.url) ||
                 attempt.firstRequest?.url !== returnRequest.url ||
                 attempt.firstRequest.method !== 'GET'
-              )
-                rejectEvidence(attempt, refusal);
-              else if (status === 'matched' && asyncCandidate(attempt)) {
+              ) {
+                rejectEvidence(
+                  attempt,
+                  refusal,
+                  refusal === 'exchange-ambiguous-post'
+                    ? 'incomplete-observation'
+                    : 'request-mismatch',
+                );
+              } else if (status === 'matched' && asyncCandidate(attempt)) {
                 attempt.confirmed = true;
                 if (attempt.diagnostic) attempt.diagnostic.waiting = undefined;
                 attemptEvent(attempt, 'exchange-matched');
@@ -1168,7 +1251,7 @@ async function createInstalled(options: Options) {
             const match = matchesSubmission(attempt);
             if (!match) {
               if (attempt.submission && attempt.firstRequest && attempt.formRequest)
-                rejectEvidence(attempt);
+                rejectEvidence(attempt, 'form-mismatch', 'request-mismatch');
               else if (attempt.diagnostic && (exchange || asyncReturn))
                 waitingAttempt(attempt, 'exchange-part-missing');
               else if (attempt.committed) waitingAttempt(attempt, 'form-evidence-missing');
@@ -1243,11 +1326,20 @@ async function createInstalled(options: Options) {
               attempt?.from === sourceLoaderId && attempt.submissionNumber === number;
             if (evidence.type === 'login-cancel') {
               const cancelled = (attempt: Navigation) => {
-                candidate(attempt, evidence.method === 'GET' ? 'native-get' : 'native-post');
-                if (evidence.cause === 'form-mismatch')
-                  endAttempt(attempt, 'attempt-refused', evidence.cause);
-                else if (evidence.cause === 'deadline') expireAttempt(attempt);
-                else endAttempt(attempt, 'attempt-reset', 'form-cancelled');
+                candidate(
+                  attempt,
+                  evidence.method === 'GET' ? 'native-get' : 'native-post',
+                  'login-cancel',
+                );
+                if (evidence.cause === 'form-mismatch') {
+                  endAttempt(attempt, 'attempt-refused', evidence.cause, {
+                    matchResult: 'request-mismatch',
+                  });
+                } else if (evidence.cause === 'deadline') expireAttempt(attempt, 'observer');
+                else
+                  endAttempt(attempt, 'attempt-reset', 'form-cancelled', {
+                    cancelCause: evidence.cancelCause,
+                  });
               };
               if (nextForm && matchingSubmission(nextForm)) {
                 cancelled(nextForm);
@@ -1263,7 +1355,11 @@ async function createInstalled(options: Options) {
             }
             if (evidence.type === 'login-navigation') {
               if (navigation && matchingSubmission(navigation)) {
-                candidate(navigation, evidence.method === 'GET' ? 'native-get' : 'native-post');
+                candidate(
+                  navigation,
+                  evidence.method === 'GET' ? 'native-get' : 'native-post',
+                  'login-navigation',
+                );
                 reconcile(navigation);
               }
               return;
@@ -1333,6 +1429,17 @@ async function createInstalled(options: Options) {
                   ? 'POST'
                   : undefined;
             const requested = address(event.url);
+            let navigationCause: NavigationCause = 'unknown';
+            if (method) navigationCause = 'form';
+            else if (event.reason === 'scriptInitiated') navigationCause = 'script';
+            else if (event.reason === 'anchorClick') navigationCause = 'link';
+            else if (
+              event.reason === 'httpHeaderRefresh' ||
+              event.reason === 'metaTagRefresh' ||
+              event.reason === 'pageBlockInterstitial' ||
+              event.reason === 'reload'
+            )
+              navigationCause = 'other';
             if (
               manualLogin &&
               event.reason === 'scriptInitiated' &&
@@ -1340,6 +1447,7 @@ async function createInstalled(options: Options) {
               requested
             ) {
               if (navigation?.returnRequest && !navigation.committed) {
+                navigationEvent('navigation-requested', undefined, undefined, { navigationCause });
                 rejectEvidence(navigation);
                 clearExchange();
                 return;
@@ -1355,7 +1463,7 @@ async function createInstalled(options: Options) {
                   url: requested,
                   afterResponse: attempt.exchange?.responseAt !== undefined,
                 };
-                navigationEvent('navigation-requested', attempt);
+                navigationEvent('navigation-requested', attempt, undefined, { navigationCause });
                 startDeadline(attempt);
                 reconcile(attempt);
                 return;
@@ -1367,13 +1475,13 @@ async function createInstalled(options: Options) {
               endAttempt(nextForm, 'attempt-reset', 'form-replaced');
               nextForm = undefined;
               if (navigation && !navigation.deadline) discardNavigation();
-              navigationEvent('navigation-requested');
+              navigationEvent('navigation-requested', undefined, undefined, { navigationCause });
               return;
             }
             const attempt = formAttempt('formRequest');
             attempt.formRequest = { url: requested, method };
-            candidate(attempt, method === 'GET' ? 'native-get' : 'native-post');
-            attemptEvent(attempt, 'navigation-requested');
+            candidate(attempt, method === 'GET' ? 'native-get' : 'native-post', 'cdp-form');
+            attemptEvent(attempt, 'navigation-requested', undefined, false, { navigationCause });
             if (attempt.submission) attemptEvent(attempt, 'form-evidence');
             reconcile(attempt);
           });
@@ -1389,11 +1497,10 @@ async function createInstalled(options: Options) {
             navigationEvent('navigation-start', attempt);
             if (attempt.startedUrl && attempt.exchange) rejectEvidence(attempt);
             attempt.startedUrl = address(event.url);
-            if (
-              event.navigationType !== 'differentDocument' ||
-              (attempt.formRequest && attempt.formRequest.url !== address(event.url))
-            )
-              rejectEvidence(attempt);
+            if (event.navigationType !== 'differentDocument')
+              rejectEvidence(attempt, 'form-mismatch', 'document-mismatch');
+            else if (attempt.formRequest && attempt.formRequest.url !== address(event.url))
+              rejectEvidence(attempt, 'form-mismatch', 'request-mismatch');
             else reconcile(attempt);
           });
           navigationCdp.on('Network.requestWillBeSent', (event) => {
@@ -1439,7 +1546,9 @@ async function createInstalled(options: Options) {
                 exchangeObservations.set(exchange, { owner });
                 if (owner) {
                   candidate(owner, 'async-candidate');
-                  attemptEvent(owner, 'exchange-post');
+                  attemptEvent(owner, 'exchange-post', undefined, false, {
+                    requestClass: 'fetch-xhr-post',
+                  });
                 }
                 recentExchange = exchange;
                 exchangeTimer = setTimeout(() => {
@@ -1465,6 +1574,7 @@ async function createInstalled(options: Options) {
             }
             if (event.loaderId === currentLoader) return;
             const attempt = beginNavigation(event.loaderId);
+            const requestClass = classifyDocumentRequest(event.request.method);
             if (!attempt.requestId) {
               if (!attempt.exchange && !attempt.formRequest && event.initiator?.type === 'script')
                 attachExchange(attempt);
@@ -1474,7 +1584,21 @@ async function createInstalled(options: Options) {
               };
               attempt.requestId = event.requestId;
               attempt.documentRequestedAt = event.timestamp;
-              navigationEvent('document-request', attempt);
+              if (
+                !event.redirectResponse &&
+                typeof event.loaderId === 'string' &&
+                event.loaderId.length > 0 &&
+                typeof event.requestId === 'string' &&
+                event.requestId.length > 0 &&
+                requestNumber < 2_000
+              )
+                attempt.requestRef = ++requestNumber;
+              // Page.frameRequestedNavigation has no loader or request identifier.
+              navigationEvent('document-request', attempt, undefined, {
+                navigationCause: 'unknown',
+                requestClass,
+                requestRef: attempt.requestRef ?? 'unknown',
+              });
               if (
                 !attempt.matching ||
                 (!attempt.formRequest &&
@@ -1484,13 +1608,15 @@ async function createInstalled(options: Options) {
               )
                 navigationEvent('navigation-without-candidate');
             } else if (attempt.requestId !== event.requestId || !event.redirectResponse) {
-              rejectEvidence(attempt);
+              attempt.requestRef = undefined;
+              rejectEvidence(attempt, 'form-mismatch', 'request-mismatch');
               return;
             } else
               navigationEvent(
                 'document-redirect',
                 attempt,
                 httpClass(event.redirectResponse.status),
+                { requestClass, requestRef: attempt.requestRef ?? 'unknown' },
               );
             if (!allowed || refusedRequestId === event.requestId)
               sourceLoadFailed('unexpected-origin');
@@ -1498,39 +1624,69 @@ async function createInstalled(options: Options) {
           });
           navigationCdp.on('Page.documentOpened', ({ frame }) => {
             if (frame.id !== frameId || !sourceCurrent()) return;
-            endAttempt(nextForm, 'attempt-reset', 'document-replaced');
+            if (navigation) navigation.requestRef = undefined;
+            const details: AttemptDiagnosticDetails = { cancelCause: 'document-or-context-reset' };
+            endAttempt(nextForm, 'attempt-reset', 'document-replaced', details);
             nextForm = undefined;
             clearExchange();
             if (sourceNavigationPending() && navigation) {
-              endAttempt(navigation, 'attempt-reset', 'document-replaced');
+              endAttempt(navigation, 'attempt-reset', 'document-replaced', details);
               rejectEvidence(navigation);
-            } else discardNavigation();
+            } else discardNavigation('document-replaced', details);
           });
           navigationCdp.on('Page.frameNavigated', ({ frame }) => {
             if (frame.id !== frameId || frame.parentId || !sourceCurrent()) return;
+            const attempt = navigation;
+            const committedAttempt = attempt?.loaderId === frame.loaderId ? attempt : undefined;
+            const origin = httpsRequestOrigin(frame.url);
+            const allowed =
+              origin !== undefined && allowsSourceDocument(origin, url.origin, true, loginPolicy);
+            const deadline = committedAttempt?.deadline;
+            const expired = allowed && deadline !== undefined && performance.now() >= deadline;
             if (pendingCommit) {
-              const reference =
-                navigation?.loaderId === frame.loaderId ? navigation?.diagnostic : undefined;
-              diagnose({ ...pendingCommit, ...(reference && { attempt: reference.attempt }) });
+              const requestRef = committedAttempt?.requestRef;
+              let matchResult: MatchResult = 'incomplete-observation';
+              if (!allowed || (!committedAttempt && attempt?.loaderId))
+                matchResult = 'document-mismatch';
+              else if (expired) matchResult = 'stale';
+              else if (requestRef !== undefined && committedAttempt) {
+                if (committedAttempt.matchFailure) matchResult = committedAttempt.matchFailure;
+                else if (
+                  origin === url.origin &&
+                  deadline !== undefined &&
+                  committedAttempt.confirmed &&
+                  committedAttempt.matching
+                )
+                  matchResult = 'matched';
+              }
+              diagnose({
+                ...pendingCommit,
+                ...attemptFields('document-commit', committedAttempt),
+                requestRef: requestRef ?? 'unknown',
+                navigationCause: 'unknown',
+                matchResult,
+              });
               pendingCommit = undefined;
             }
+            const details: AttemptDiagnosticDetails | undefined =
+              frame.loaderId !== currentLoader
+                ? { cancelCause: 'document-or-context-reset' }
+                : undefined;
             currentLoader = frame.loaderId;
             clearExchange();
-            endAttempt(nextForm, 'attempt-reset', 'document-replaced');
+            endAttempt(nextForm, 'attempt-reset', 'document-replaced', details);
             nextForm = undefined;
             localCollector.finishLoginNavigation(undefined);
-            const attempt = navigation;
-            const origin = httpsRequestOrigin(frame.url);
             if (!attempt) return;
-            if (!origin || !allowsSourceDocument(origin, url.origin, true, loginPolicy)) {
-              rejectEvidence(attempt, 'unexpected-origin');
+            if (!allowed) {
+              rejectEvidence(attempt, 'unexpected-origin', 'document-mismatch');
               return;
             }
-            if (attempt.loaderId !== frame.loaderId || attempt.deadline === undefined) {
-              discardNavigation();
+            if (!committedAttempt || deadline === undefined) {
+              discardNavigation('document-replaced', details);
               return;
             }
-            if (performance.now() >= attempt.deadline) {
+            if (expired) {
               expireAttempt(attempt);
               sourceLoadFailed(openingFallback ?? 'timeout');
               return;
@@ -1542,7 +1698,7 @@ async function createInstalled(options: Options) {
               else reconcile(attempt);
               if (attempt.matching && (attempt.confirmed || mayTransfer(attempt))) return;
             }
-            discardNavigation();
+            discardNavigation('document-replaced', details);
           });
           const trackedExchange = (id: string) => {
             if (navigation?.exchange?.id === id) return navigation.exchange;
