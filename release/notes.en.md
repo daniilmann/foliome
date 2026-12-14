@@ -1,5 +1,5 @@
-# Foliome 1.0.31
+# Foliome 1.0.32
 
-The Debug log records the path from sign-in observation to the confirmation result. Entries use fixed categories and session-local counters for document changes, manual sign-in evidence, and navigation decisions. Enable Debug before opening preparation.
+The Debug log distinguishes cancellation from expiry and records whether a request could be linked to navigation between documents. To collect this trace, enable Debug before opening preparation.
 
-Update from v1.0.28 through the existing application update. The sign-in flow still uses one confirmation after you complete sign-in. This release adds evidence for investigating the pending sign-in issue.
+Update from v1.0.31 through the existing in-app update. After completing sign-in in the source window, use the existing confirmation once.
